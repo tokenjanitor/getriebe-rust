@@ -20,12 +20,13 @@ time.
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |
+| Model syntax for milestone, interleaved routing and critical section | Rare, and BPMN has no construct for them |
 
 **Dropped:** the complex gateway with a free activation condition (only its n-out-of-m case is well defined, and that
 is the partial join) and recursion (needs dynamic instantiation of nets).
 
-Milestone, interleaved routing and critical section have no BPMN construct. They are easy in a net, so extensions that
-fit BPMN will be designed for them.
+Milestone, interleaved routing and critical section have no BPMN construct and are rarely used. The net can express them
+(a lock place, a state place with a read arc), so only their model syntax is deferred.
 
 ## Consequences
 
