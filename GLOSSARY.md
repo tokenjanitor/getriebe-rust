@@ -1,0 +1,51 @@
+# Statur
+
+A small persistent workflow engine. A Petri-net core executes process models written in a BPMN 2.0 workflow layer.
+
+## Language
+
+### Net layer
+
+**Place**:
+A node of the net that holds tokens.
+_Avoid_: State, condition
+
+**Transition**:
+A node of the net that consumes tokens from its input places and produces tokens in its output places when it fires.
+_Avoid_: Step, action
+
+**Token**:
+A unit of control flow in a place. A token carries an identity, so that tokens of parallel branches stay distinguishable.
+
+**Marking**:
+The distribution of tokens over the places of a net at one moment: a map from places to token counts.
+_Avoid_: State
+
+**Firing**:
+One execution of an enabled transition. A firing is atomic and runs as one transaction.
+_Avoid_: Step, tick
+
+**Inbox place**:
+A place into which the environment puts tokens for external events (messages, timer expirations).
+_Avoid_: Queue, mailbox
+
+### Workflow layer
+
+**Process model**:
+A description in BPMN 2.0 terms, translated into a net when it is deployed. Names in the net stay traceable to the model.
+_Avoid_: Workflow definition, template
+
+**Process instance**:
+One execution of a process model.
+_Avoid_: Case, job
+
+**Scope**:
+A properly nested part of a process model (a sub-process or the process itself) that can be cancelled as a whole.
+
+**Scope cancel**:
+The removal of all tokens that lie inside one scope. It is the only form of cancellation in the core.
+_Avoid_: Reset (reserved for the net-level mechanism), abort
+
+**Partial join**:
+A join that fires once a given number of its incoming branches have arrived and ignores the later ones.
+_Avoid_: Discriminator (the special case n = 1), complex gateway
