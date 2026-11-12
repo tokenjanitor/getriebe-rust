@@ -49,3 +49,21 @@ _Avoid_: Reset (reserved for the net-level mechanism), abort
 **Partial join**:
 A join that fires once a given number of its incoming branches have arrived and ignores the later ones.
 _Avoid_: Discriminator (the special case n = 1), complex gateway
+
+### Durability
+
+**Outbox**:
+The rows written in a firing's transaction that describe external effects to run after the commit.
+_Avoid_: Queue, event table
+
+**Effect**:
+Work outside the engine that a firing requests through the outbox. An effect has a stable id, and its result returns as a token in an inbox place.
+_Avoid_: Side task, callback
+
+**Journal**:
+The record of fired transitions with their bindings, written in the firing's transaction and used for audit.
+_Avoid_: Event log, history
+
+**Store contract**:
+The guarantees the engine assumes from its storage: atomic commit, durability and isolation per process instance through a version check.
+_Avoid_: Persistence layer
