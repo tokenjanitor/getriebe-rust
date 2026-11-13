@@ -13,7 +13,7 @@ const WORK: usize = 1;
 const JOIN: usize = 4;
 
 fn entry(transition: usize, consumed: Vec<Vec<u64>>) -> JournalEntry {
-    JournalEntry {
+    JournalEntry::Fire {
         transition,
         binding: Binding { consumed },
     }
@@ -29,7 +29,7 @@ fn example_net_runs_durably_through_the_driver() {
     let mut versions = Vec::new();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-        let id = store.create(&net, &example::initial_counts()).unwrap();
+        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
         let end = driver::run(&mut store, &net, id, |c| versions.push(c.version)).unwrap();
         assert_eq!(end, 3);
         id
@@ -43,7 +43,8 @@ fn example_net_runs_durably_through_the_driver() {
         instance.marking.token_slice(),
         &[Token {
             id: 4,
-            place: example::DONE
+            place: example::DONE,
+            time: 0
         }]
     );
     let none = vec![];
@@ -88,7 +89,7 @@ fn example_net_runs_durably_through_the_driver() {
     assert_eq!(driver::fire_next(&mut store, &net, id).unwrap(), None);
 
     let mut model = ModelStore::new();
-    let mid = model.create(&net, &example::initial_counts()).unwrap();
+    let mid = model.create(&net, &example::initial_counts(), 0).unwrap();
     driver::run(&mut model, &net, mid, |_| {}).unwrap();
     assert_eq!(
         model.load(&net, mid).unwrap(),
@@ -106,7 +107,7 @@ fn recovery_finishes_unfinished_instances() {
     {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         for steps in 0..4 {
-            let id = store.create(&net, &example::initial_counts()).unwrap();
+            let id = store.create(&net, &example::initial_counts(), 0).unwrap();
             for _ in 0..steps {
                 driver::fire_next(&mut store, &net, id).unwrap();
             }
@@ -131,7 +132,7 @@ fn a_stale_version_is_rejected() {
     let scratch = Scratch::new("stale_version");
     let net = example::net();
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let id = store.create(&net, &example::initial_counts()).unwrap();
+    let id = store.create(&net, &example::initial_counts(), 0).unwrap();
     let seen = store.load(&net, id).unwrap();
     let b = seen.marking.lowest_binding(&net, SPLIT).unwrap();
     store
@@ -179,7 +180,7 @@ fn ids_above_the_stored_range_are_rejected() {
     let net = example::net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        store.create(&net, &example::initial_counts()).unwrap()
+        store.create(&net, &example::initial_counts(), 0).unwrap()
     };
     // Move the instance to the end of the id range behind the store's back.
     let max = i64::MAX;
@@ -210,7 +211,7 @@ fn corrupt_data_are_reported() {
     let net = example::net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        store.create(&net, &example::initial_counts()).unwrap()
+        store.create(&net, &example::initial_counts(), 0).unwrap()
     };
     let raw = rusqlite::Connection::open(scratch.db()).unwrap();
     raw.execute_batch(&format!(
@@ -220,6 +221,6 @@ fn corrupt_data_are_reported() {
     drop(raw);
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     assert!(matches!(store.load(&net, id), Err(StoreError::Corrupt(_))));
-    let other = statur_core::net::Net::new(2, vec![]).unwrap();
+    let other = statur_core::net::Net::new(2, vec![], vec![]).unwrap();
     assert!(matches!(store.load(&other, id), Err(StoreError::WrongNet)));
 }

@@ -58,7 +58,12 @@ pub fn check<S: Store + ?Sized>(
             journal.len()
         )));
     }
-    match Marking::replay(net, &instance.counts, &journal) {
+    match Marking::replay(
+        net,
+        &instance.counts,
+        instance.marking.start_time(),
+        &journal,
+    ) {
         Ok(m) if m == instance.marking => Ok(instance),
         Ok(_) => Err(StoreError::Corrupt(format!(
             "replay of the journal of instance {id} differs from its marking"

@@ -18,9 +18,10 @@ fn random_net(rng: &mut Rng) -> Net {
                 .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
                 .collect(),
             post: (0..places).map(|_| rng.index(3)).collect(),
+            requests: Vec::new(),
         })
         .collect();
-    Net::new(places, transitions).unwrap()
+    Net::new(places, Vec::new(), transitions).unwrap()
 }
 
 /// A random binding that enables `t` in `m`, if there is one.
@@ -122,11 +123,12 @@ fn random_call(
         if rng.chance(10) {
             counts.push(1);
         }
-        let what = format!("create {counts:?}");
+        let start = rng.below(1_000_000);
+        let what = format!("create {counts:?} at {start}");
         return (
             what,
-            outcome(&model.create(net, &counts)),
-            outcome(&sqlite.create(net, &counts)),
+            outcome(&model.create(net, &counts, start)),
+            outcome(&sqlite.create(net, &counts, start)),
         );
     }
     let id: InstanceId = if rng.chance(3) {

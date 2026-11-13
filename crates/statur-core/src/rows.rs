@@ -35,9 +35,78 @@ pub open spec fn rows_ok(places: usize, s: Seq<Token>, next: u64) -> bool {
     &&& forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]).id < next && s[i].place < places
 }
 
-/// The marking the rows stand for.
-pub open spec fn rows_view(places: nat, s: Seq<Token>, next: nat) -> SpecMarking {
-    SpecMarking { tokens: Seq::new(places, |p: int| ids_in(s, p)), next }
+/// The timestamp of the last row of `s` with id `id` (0 if there is none).
+pub open spec fn time_of(s: Seq<Token>, id: TokenId) -> Time
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else if s.last().id as nat == id {
+        s.last().time as nat
+    } else {
+        time_of(s.drop_last(), id)
+    }
+}
+
+/// The marking the rows stand for, with the start time `start`.
+pub open spec fn rows_view(places: nat, s: Seq<Token>, start: nat, next: nat) -> SpecMarking {
+    let tokens = Seq::new(places, |p: int| ids_in(s, p));
+    SpecMarking { tokens, time: Map::new(union_all(tokens), |id: TokenId| time_of(s, id)), start, next }
+}
+
+/// In sorted rows, the timestamp of an id is that of its row.
+pub proof fn lemma_time_of_sorted(s: Seq<Token>, i: int)
+    requires
+        sorted(s),
+        0 <= i < s.len(),
+    ensures
+        time_of(s, s[i].id as nat) == s[i].time,
+    decreases s.len(),
+{
+    if i < s.len() - 1 {
+        assert(s[i].id < s[s.len() - 1].id);
+        let d = s.drop_last();
+        assert(d[i] == s[i]);
+        assert(sorted(d)) by {
+            assert forall|a: int, c: int| 0 <= a < c < d.len() implies #[trigger] d[a].id < #[trigger] d[c].id by {
+                assert(d[a] == s[a] && d[c] == s[c]);
+            }
+        }
+        lemma_time_of_sorted(d, i);
+    }
+}
+
+/// Appending a row with id `k.id` sets the timestamp of that id and keeps the others.
+pub proof fn lemma_time_of_push(s: Seq<Token>, k: Token, id: TokenId)
+    ensures
+        time_of(s.push(k), id) == if k.id as nat == id {
+            k.time as nat
+        } else {
+            time_of(s, id)
+        },
+{
+    assert(s.push(k).drop_last() =~= s);
+}
+
+/// `time_of` of two concatenated row sequences, for an id without a row in the second.
+pub proof fn lemma_time_of_concat(s1: Seq<Token>, s2: Seq<Token>, id: TokenId)
+    requires
+        forall|i: int| 0 <= i < s2.len() ==> (#[trigger] s2[i]).id as nat != id,
+    ensures
+        time_of(s1 + s2, id) == time_of(s1, id),
+    decreases s2.len(),
+{
+    if s2.len() == 0 {
+        assert(s1 + s2 =~= s1);
+    } else {
+        let d2 = s2.drop_last();
+        assert((s1 + s2).drop_last() =~= s1 + d2);
+        assert((s1 + s2).last() == s2[s2.len() - 1]);
+        assert forall|i: int| 0 <= i < d2.len() implies (#[trigger] d2[i]).id as nat != id by {
+            assert(d2[i] == s2[i]);
+        }
+        lemma_time_of_concat(s1, d2, id);
+    }
 }
 
 /// Membership in `ids_in`: an id is there exactly when some row of place `p` carries it.
@@ -149,14 +218,14 @@ pub proof fn lemma_ids_in_concat(s1: Seq<Token>, s2: Seq<Token>, p: int)
 }
 
 /// Well-formed rows stand for a marking.
-pub proof fn lemma_rows_marking(net: SpecNet, places: usize, s: Seq<Token>, next: u64)
+pub proof fn lemma_rows_marking(net: SpecNet, places: usize, s: Seq<Token>, start: nat, next: u64)
     requires
         rows_ok(places, s, next),
         net.places == places as nat,
     ensures
-        is_marking(net, rows_view(places as nat, s, next as nat)),
+        is_marking(net, rows_view(places as nat, s, start, next as nat)),
 {
-    let m = rows_view(places as nat, s, next as nat);
+    let m = rows_view(places as nat, s, start, next as nat);
     assert forall|p: int, id: TokenId| 0 <= p < m.tokens.len() && #[trigger] m.tokens[p].contains(id) implies id
         < m.next by {
         let i = lemma_ids_in_index(s, p, id);
@@ -242,46 +311,49 @@ pub proof fn lemma_sorted_eq(s1: Seq<Token>, s2: Seq<Token>)
 }
 
 
-/// Row `i` of `s` is the `i`-th id issued from `next`, in the place whose block of `w` contains `i`.
-pub open spec fn issued_at(s: Seq<Token>, w: Seq<nat>, next: nat, i: int) -> bool {
+/// Row `i` of `s` is the `i`-th id issued from `next`, in the place whose block of `w` contains `i`, stamped `time`.
+pub open spec fn issued_at(s: Seq<Token>, w: Seq<nat>, next: nat, time: nat, i: int) -> bool {
     &&& s[i].id == next + i
     &&& s[i].place < w.len()
+    &&& s[i].time == time
     &&& offset(w, s[i].place as int) <= i < offset(w, s[i].place as int) + w[s[i].place as int]
 }
 
-/// The rows issued for weights `w` from `next`.
-pub open spec fn issued(s: Seq<Token>, w: Seq<nat>, next: nat) -> bool {
+/// The rows issued for weights `w` from `next`, stamped `time`.
+pub open spec fn issued_rows(s: Seq<Token>, w: Seq<nat>, next: nat, time: nat) -> bool {
     &&& s.len() == total(w)
-    &&& forall|i: int| 0 <= i < s.len() ==> issued_at(s, w, next, i)
+    &&& forall|i: int| 0 <= i < s.len() ==> issued_at(s, w, next, time, i)
 }
 
-/// Issued rows are sorted, lie in `next .. next + total(w)`, and hold exactly the fresh ids of each place.
-pub proof fn lemma_issued(s: Seq<Token>, w: Seq<nat>, next: nat)
+/// Issued rows are sorted, lie in `next .. next + total(w)`, carry `time`, and hold exactly the fresh ids of each
+/// place.
+pub proof fn lemma_issued(s: Seq<Token>, w: Seq<nat>, next: nat, time: nat)
     requires
-        issued(s, w, next),
+        issued_rows(s, w, next, time),
     ensures
         sorted(s),
-        forall|i: int| 0 <= i < s.len() ==> next <= (#[trigger] s[i]).id < next + total(w) && s[i].place < w.len(),
+        forall|i: int| 0 <= i < s.len() ==> next <= (#[trigger] s[i]).id < next + total(w) && s[i].place < w.len()
+            && s[i].time == time,
         forall|p: int| 0 <= p < w.len() ==> #[trigger] ids_in(s, p) == fresh(w, next, p),
 {
     lemma_fresh(w, next);
     assert forall|a: int, c: int| 0 <= a < c < s.len() implies #[trigger] s[a].id < #[trigger] s[c].id by {
-        assert(issued_at(s, w, next, a) && issued_at(s, w, next, c));
+        assert(issued_at(s, w, next, time, a) && issued_at(s, w, next, time, c));
     }
     assert forall|i: int| 0 <= i < s.len() implies next <= (#[trigger] s[i]).id < next + total(w) && s[i].place
-        < w.len() by {
-        assert(issued_at(s, w, next, i));
+        < w.len() && s[i].time == time by {
+        assert(issued_at(s, w, next, time, i));
     }
     assert forall|p: int| 0 <= p < w.len() implies #[trigger] ids_in(s, p) == fresh(w, next, p) by {
         assert forall|id: TokenId| #[trigger] ids_in(s, p).contains(id) <==> fresh(w, next, p).contains(id) by {
             if ids_in(s, p).contains(id) {
                 let i = lemma_ids_in_index(s, p, id);
-                assert(issued_at(s, w, next, i));
+                assert(issued_at(s, w, next, time, i));
             }
             if fresh(w, next, p).contains(id) {
                 let i = id - next;
                 lemma_offset_mono(w, p + 1, w.len() as int);
-                assert(issued_at(s, w, next, i));
+                assert(issued_at(s, w, next, time, i));
                 let q = s[i].place as int;
                 if q < p {
                     lemma_offset_mono(w, q + 1, p);

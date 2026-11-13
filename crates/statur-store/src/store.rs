@@ -1,6 +1,8 @@
 //! The store interface: process instances with a version, their markings and their journals.
 
-use statur_core::net::{Binding, FireError, Firing, Id, JournalEntry, Marking, MarkingError, Net};
+use statur_core::net::{
+    Binding, FireError, Firing, Id, JournalEntry, Marking, MarkingError, Net, Timestamp,
+};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -11,7 +13,7 @@ pub type InstanceId = u64;
 /// `seq` is the firing that moved the instance from version `seq - 1` to `seq`.
 pub type Version = u64;
 
-/// The highest token id, place, transition, count or version the store keeps. The SQLite store keeps them in
+/// The highest token id, place, transition, count, version or timestamp the store keeps. The SQLite store keeps them in
 /// `INTEGER` columns (`i64`); the model store applies the same limit so that both behave alike.
 pub const MAX_STORED: u64 = i64::MAX as u64;
 
@@ -37,8 +39,14 @@ pub struct Commit {
 /// A store keeps no nets; the caller passes the net of an instance to every call that needs it. Every write is
 /// atomic: it takes effect completely or not at all (STORE-001).
 pub trait Store {
-    /// Creates a process instance with the initial marking of `counts` at version 0. NET-005
-    fn create(&mut self, net: &Net, counts: &[usize]) -> Result<InstanceId, StoreError>;
+    /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0. NET-005,
+    /// NET-008
+    fn create(
+        &mut self,
+        net: &Net,
+        counts: &[usize],
+        start: Timestamp,
+    ) -> Result<InstanceId, StoreError>;
 
     /// The ids of all process instances, in increasing order.
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError>;
@@ -46,11 +54,13 @@ pub trait Store {
     /// Loads instance `id` with its marking.
     fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError>;
 
-    /// The journal of instance `id`, in firing order.
+    /// The journal of instance `id`, in firing order. The stores write only firings so far.
     fn journal(&mut self, id: InstanceId) -> Result<Vec<JournalEntry>, StoreError>;
 
     /// Fires transition `t` of instance `id` with `binding`, if the instance still has `version` (FIRE-001,
-    /// STORE-003; of FIRE-002 the tokens, the journal entry and the version, as M1 has no outbox or instance data). On success the consumed tokens are gone, the produced tokens are stored, the journal
+    /// STORE-003; of FIRE-002 the tokens, the journal entry and the version: the store keeps no outbox entries or
+    /// instance data yet, so the outputs of the firing are returned but not stored). On success the consumed tokens
+    /// are gone, the produced tokens are stored, the journal
     /// has the entry with `seq = version + 1`, and the instance has version `version + 1`. On an error nothing
     /// changed.
     fn fire(
@@ -78,7 +88,9 @@ pub enum StoreError {
     NotEnabled,
     /// The net core cannot issue the ids the firing or the initial marking needs.
     IdsExhausted,
-    /// A token id, place, transition, count or version is above `MAX_STORED`.
+    /// The deadline of a timer request lies above the range of a timestamp. NET-008
+    DeadlineOverflow,
+    /// A token id, place, transition, count, version or timestamp is above `MAX_STORED`.
     OutOfRange,
     /// The stored data violate an invariant of the store.
     Corrupt(String),
@@ -109,6 +121,7 @@ impl fmt::Display for StoreError {
             StoreError::WrongNet => write!(f, "the counts do not fit the net"),
             StoreError::NotEnabled => write!(f, "the binding does not enable the transition"),
             StoreError::IdsExhausted => write!(f, "token ids exhausted"),
+            StoreError::DeadlineOverflow => write!(f, "a timer deadline is out of range"),
             StoreError::OutOfRange => write!(f, "a value is above the range of the store"),
             StoreError::Corrupt(what) => write!(f, "corrupt store: {what}"),
             StoreError::Profile {
@@ -140,6 +153,7 @@ impl From<FireError> for StoreError {
         match e {
             FireError::NotEnabled => StoreError::NotEnabled,
             FireError::IdsExhausted => StoreError::IdsExhausted,
+            FireError::DeadlineOverflow => StoreError::DeadlineOverflow,
         }
     }
 }
