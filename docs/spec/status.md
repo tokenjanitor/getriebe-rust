@@ -35,3 +35,6 @@ One row per requirement id. Status values: proven, checked, tested, assumed, ope
 | TRANS-005 | translation.md | open | - |
 | TRANS-006 | translation.md | open | - |
 | TRANS-007 | translation.md | open | - |
+| LANG-001 | notation.md | open | - |
+| LANG-002 | notation.md | open | - |
+| LANG-003 | notation.md | open | - |
