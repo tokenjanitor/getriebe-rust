@@ -40,13 +40,13 @@ asking for a merge. Call cargo through the scripts or with the pinned toolchain 
   `docs/constructs.md` (supported and deferred BPMN constructs, deviations, translation scheme per construct),
   `docs/architecture.md` (short overview) and `docs/roadmap.md` (milestones and their acceptance tests).
 - The formal artifact decides; the prose explains. If they differ, the prose is wrong. `docs/spec/status.md` lists each
-  requirement id with a status (proven, checked, tested, assumed, open) and where the proof or test lives; CI checks that
-  every id is listed and every proof refers to an id.
+  requirement id with a status (proven, checked, tested, assumed, open) and where the proof or test lives;
+  `scripts/check-status.sh` checks in every gate that every id is listed and every proof or test refers to a defined id.
 - A feature is done when the spec has an entry, the glossary knows new terms, `docs/constructs.md` names the construct,
   an ADR exists if the decision is hard to reverse, surprising and a real trade-off, and the status table shows the
   proof status.
 - The documentation stands on its own: it cites primary sources and links to nothing private.
-- Example models live as files under `examples/` and are compiled (and verified where possible) in CI; the docs show
-  excerpts of those files.
+- Example models live as files under `examples/` and are compiled (and verified where possible) by the gates; the docs
+  show excerpts of those files.
 - A handbook, tutorials and how-tos will be written later, from the implementation. Aim for high quality.
 

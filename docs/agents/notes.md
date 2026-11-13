@@ -9,5 +9,7 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **`cargo verus verify` prints nothing about verification when nothing changed.** Results are cached in `target/`;
   a cached run ends with `Finished` and exit code 0, without a `verification results` line. A changed source file is
   verified again. The first run also verifies `vstd` (about 30 s).
+- **`cargo fmt` does not format code inside `verus! { ... }`.** The fmt step of the gates leaves it as written; keep
+  it tidy by hand.
 - **Plain `cargo build` erases the proofs.** A green build or test run says nothing about the contracts; only
   `scripts/verify.sh` (or S1) checks them.

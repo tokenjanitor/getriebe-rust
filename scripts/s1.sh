@@ -15,7 +15,7 @@ for arg in "$@"; do
 done
 
 # Paths whose change can change the verification result of statur-core.
-VERIFY_PATHS='^(crates/statur-core/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|verus-version$|scripts/(lib|verify)\.sh$)'
+VERIFY_PATHS='^(crates/statur-core/|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|verus-version$|scripts/(lib|s1|verify)\.sh$)'
 
 # Prints why verification is needed, or nothing. Verification is needed when the merge base cannot be found.
 verify_reason() {

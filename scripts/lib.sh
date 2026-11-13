@@ -33,8 +33,8 @@ use_pinned_verus() {
   want="$(tr -d '[:space:]' < verus-version)"
   command -v verus >/dev/null 2>&1 && command -v cargo-verus >/dev/null 2>&1 ||
     die "verus and cargo-verus $want must be on PATH, or VERUS_DIR must point to the Verus release folder"
-  have="$(verus --version 2>/dev/null | sed -n 's/^ *Version: *//p')"
-  [ "$have" = "$want" ] || die "Verus $want is required (verus-version), found: ${have:-unknown}"
+  have="$(verus --version 2>/dev/null | sed -n 's/^ *Version: *//p')" || have=""
+  [ "$have" = "$want" ] || die "Verus $want is required (verus-version), found: ${have:-none (does verus --version run?)}"
 }
 
 GATE_STEPS=()

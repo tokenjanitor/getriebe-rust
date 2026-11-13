@@ -4,7 +4,8 @@
 # - every id defined in docs/spec/*.md (a line starting with `- **AREA-NNN**`) is defined once and listed once, with
 #   the file that defines it;
 # - every listed id is defined, and its status is one of proven, checked, tested, assumed, open;
-# - a row with status proven, checked or tested names its evidence, and every evidence path exists;
+# - a row with status proven, checked or tested names its evidence, and every evidence path exists (evidence is a
+#   comma-separated list of repository paths, each optionally followed by `::item`);
 # - every mention of an id elsewhere (proofs, tests, models, docs, examples) refers to a defined id. Only ids whose
 #   area is used by some definition count as mentions.
 #
@@ -65,7 +66,7 @@ FILENAME ~ /^docs\/spec\/[^\/]+\.md$/ && match($0, "^- \\*\\*" idre "\\*\\*") {
 {
   s = $0; off = 0
   while (match(s, idre)) {
-    pre = substr($0, off + RSTART - 1, 1); post = substr($0, off + RSTART + RLENGTH, 1)
+    pre = (off + RSTART > 1) ? substr($0, off + RSTART - 1, 1) : ""; post = substr($0, off + RSTART + RLENGTH, 1)
     if (pre !~ /[A-Za-z0-9_-]/ && post !~ /[A-Za-z0-9_]/) {
       nm++; m_id[nm] = substr(s, RSTART, RLENGTH); m_at[nm] = FILENAME ":" FNR
     }
@@ -87,7 +88,7 @@ END {
     n = split(ev[id], items, ",")
     for (i = 1; i <= n; i++) {
       path = trim(items[i]); sub(/(::|#| ).*/, "", path)
-      if (path ~ /\// && system("test -e \"" path "\"") != 0)
+      if (system("test -e \"" path "\"") != 0)
         err(listed[id] ": evidence " path " of " id " does not exist")
     }
   }
@@ -98,4 +99,4 @@ END {
   total = 0; for (id in defined) total++
   print "status check: " total " requirement ids, all listed"
 }
-' "$STATUS" "${files[@]}"
+' "$STATUS" ${files[@]+"${files[@]}"}
