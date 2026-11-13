@@ -9,6 +9,8 @@
 module full {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 2,
@@ -27,6 +29,8 @@ module full {
 module effects {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -45,6 +49,8 @@ module effects {
 module messages {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -55,6 +61,27 @@ module messages {
     MAX_REPORTS = 1,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// Two instances; one requests an effect and sends two messages, so that an
+/// effect result races message deliveries, with two shell workers. For TLC.
+module mixed {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1, 2),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 2,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
     BUGS = Set()
   ).* from "./protocol"
 }

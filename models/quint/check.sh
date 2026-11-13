@@ -22,7 +22,7 @@ APALACHE_STEPS=${APALACHE_STEPS:-4}
 APALACHE_CONFIGS=${APALACHE_CONFIGS:-"effects full"}
 SIM_STEPS=${SIM_STEPS:-40}
 SIM_SAMPLES=${SIM_SAMPLES:-2000}
-TLC_CONFIGS=${TLC_CONFIGS:-"effects messages"}
+TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed"}
 # Liveness checking slows TLC down several times; by default only for effects.
 TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects"}
 
@@ -45,7 +45,7 @@ quick() {
   echo "== scenarios"
   "${QUINT[@]}" test scenarios.qnt --main=scenarios --max-samples=1 || fail "scenarios"
   echo "== simulation"
-  for m in full effects messages; do
+  for m in full effects messages mixed; do
     "${QUINT[@]}" run checks.qnt --main="$m" --invariant=Safety \
       --max-steps="$SIM_STEPS" --max-samples="$SIM_SAMPLES" >/dev/null || fail "simulation of $m"
     echo "ok $m"

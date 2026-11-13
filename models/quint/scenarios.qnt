@@ -11,6 +11,8 @@
 module scenarios {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 2,
@@ -132,6 +134,7 @@ module scenarios {
       .then(dispatch(a0, 1))
       .then(tick).then(tick)
       .then(expire(a0))
+      .then(dispatch(a0, 2))
       .then(tick).then(tick)
       .then(expire(a0))
       .expect(and {
@@ -186,6 +189,16 @@ module scenarios {
       .then(fire("a", "send", ""))
       .then(fire("a", "send", ""))
       .then(deliver(a1).fail())
+
+  /// 8b. A sender that set a timer before it sends: the message still carries
+  ///     sequence number 0 for its receiver and is delivered.
+  run sequencePerReceiverTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(fire("a", "send", ""))
+      .expect(db.outbox.get(a1).seq == 0)
+      .then(deliver(a1))
+      .expect(and { Safety, messages("b").length() == 1 })
 
   /// 9. Wake-up race: a message for b arrives, then the process crashes and the
   ///    hint that b has work is lost. The restart scan finds b again, and b

@@ -26,6 +26,10 @@ module protocol {
   /// Shell workers that may run firings at the same time, also on the same
   /// instance. The version check is the safety net (CONC-001, CONC-002).
   const WORKERS: Set[int]
+  /// The instances that may request effects and the instances that may send
+  /// messages; smaller sets keep a configuration small.
+  const EFFECT_INSTANCES: Set[str]
+  const SENDERS: Set[str]
   /// Budgets per instance for the firings that write outbox entries.
   const MAX_EFFECTS: int
   /// Messages per sender and receiver.
@@ -194,10 +198,12 @@ module protocol {
   pure def appendRec(s: Inst, r: JournalRecord): Inst =
     { version: s.version + 1, journal: s.journal.append(r), m: applyRec(s.m, r) }
 
-  /// The outbox entry a firing creates, if any.
-  pure def entryFor(i: str, r: JournalRecord): Entry =
+  /// The outbox entry a firing of instance `s` creates, if any. A message gets
+  /// the next sequence number of the sender for that receiver.
+  pure def entryFor(s: Inst, i: str, r: JournalRecord): Entry =
     if (r.kind == "effect") { ...noEntry, kind: "effect", owner: i, open: true, attempt: 0 }
-    else if (r.kind == "send") { ...noEntry, kind: "message", owner: i, target: r.target, open: true, seq: r.entry._2 }
+    else if (r.kind == "send")
+      { ...noEntry, kind: "message", owner: i, target: r.target, open: true, seq: s.m.seqOut.get(r.target) }
     else { ...noEntry, kind: "timer", owner: i, deadline: r.deadline, open: true }
 
   pure def createsEntry(r: JournalRecord): bool = Set("effect", "send", "timer").contains(r.kind)
@@ -231,8 +237,10 @@ module protocol {
     val v = s.version
     val newId = (i, s.m.nEntries)
     val effects =
-      if (s.m.nEffects < MAX_EFFECTS) Set(mkRec(v, "effect", "", noToken, "", -1, newId)) else Set()
-    val sends = others(i).filter(j => s.m.seqOut.get(j) < MAX_MESSAGES)
+      if (EFFECT_INSTANCES.contains(i) and s.m.nEffects < MAX_EFFECTS)
+        Set(mkRec(v, "effect", "", noToken, "", -1, newId))
+      else Set()
+    val sends = others(i).filter(j => SENDERS.contains(i) and s.m.seqOut.get(j) < MAX_MESSAGES)
       .map(j => mkRec(v, "send", "", noToken, j, -1, newId))
     val timers =
       if (s.m.nTimers < MAX_TIMERS) DEADLINES.map(d => mkRec(v, "timer", "", noToken, "", d, newId)) else Set()
@@ -389,7 +397,7 @@ module protocol {
       err == "none" or ghost.storeErrors < MAX_STORE_ERRORS,
       db' = if (applied)
               { store: db.store.set(i, appendRec(s, r)),
-                outbox: if (createsEntry(r)) db.outbox.put(r.entry, entryFor(i, r)) else db.outbox }
+                outbox: if (createsEntry(r)) db.outbox.put(r.entry, entryFor(s, i, r)) else db.outbox }
             else db,
       env' = env,
       if (err == "none") all {
@@ -541,8 +549,11 @@ module protocol {
   }
 
   /// The clock advances only while a lease or a timer is still pending, so the
-  /// state space stays finite.
+  /// state space stays finite. Handing out an attempt takes less than a lease:
+  /// the clock waits while a written lease is not handed out yet (a crash can
+  /// still lose the hand-out).
   action tick: bool = all {
+    shell.toDispatch == Set() or bug("slow_dispatch"),
     db.outbox.keys().exists(id => {
       val e = db.outbox.get(id)
       e.open and ((e.kind == "timer" and e.deadline > env.now)
@@ -591,12 +602,17 @@ module protocol {
     }
   }
 
-  /// The delivery worker closes the sender entry of a delivered message.
+  /// The delivery worker closes the sender entry of a delivered message. The
+  /// last open entry of the sender may have kept it from completing, so the
+  /// sender gets a ready hint.
   action closeDelivered(id: Id, outcome: str): bool = all {
     not(shell.halted),
     shell.toClose.contains((id, outcome)),
     db' = { ...db, outbox: closeEntry(id, outcome) },
-    shell' = { ...shell, toClose: shell.toClose.exclude(Set((id, outcome))) },
+    shell' = { ...shell,
+               toClose: shell.toClose.exclude(Set((id, outcome))),
+               // Defect close_without_hint: the sender is not woken.
+               ready: if (bug("close_without_hint")) shell.ready else shell.ready.union(Set(entryOf(id).owner)) },
     env' = env,
     ghost' = ghost,
   }
@@ -672,11 +688,14 @@ module protocol {
   /// Everything committed has been carried out and answered.
   val resolved: bool = allEntriesClosed and allInboxesEmpty and noWorkInProgress
 
-  /// Stuttering is allowed only in a resolved state. A state in which no other
-  /// action is enabled and that is not resolved is therefore a deadlock, which
-  /// TLC reports. Because every run of the model is finite, this checks that
-  /// every run ends resolved (FIRE-006, CONC-002, CONC-006, CONC-008).
-  action quiescent: bool = all { resolved, db' = db, shell' = shell, env' = env, ghost' = ghost }
+  /// Resolved, and no instance has anything left to fire: every instance has
+  /// done all its work, so no ready hint can have been lost on the way.
+  val final: bool = resolved and INSTANCES.forall(i => enabledFirings(i) == Set())
+
+  /// Stuttering is allowed only in a final state. A state in which no other
+  /// action is enabled and that is not final is therefore a deadlock, which TLC
+  /// reports (FIRE-006, CONC-002, CONC-006, CONC-008).
+  action quiescent: bool = all { final, db' = db, shell' = shell, env' = env, ghost' = ghost }
 
   // ---------------------------------------------------------------------------
   // Next-state relation
@@ -783,6 +802,14 @@ module protocol {
           and journalOf(i)[a].entry == journalOf(i)[b].entry) implies a == b))),
   }
 
+  /// FIRE-006: an effect fails only after at least one attempt was handed to a
+  /// worker, unless every attempt was lost to a crash or a store error.
+  val EffectHandedOutBeforeFailure: bool = db.outbox.keys().forall(id => {
+    val e = db.outbox.get(id)
+    (e.kind == "effect" and e.outcome == "failed") implies
+      (env.issued.exists(k => k._1 == id) or ghost.crashes + ghost.storeErrors >= MAX_ATTEMPTS)
+  })
+
   /// FIRE-007: at most one result or failure token per effect, from the attempt
   /// that was current when it was accepted.
   val AtMostOneResultPerEffect: bool = db.outbox.keys().forall(id => {
@@ -829,9 +856,9 @@ module protocol {
   })
 
   /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
-  /// ends in a resolved state and stays there. TLC checks this; it also rules
+  /// ends in a final state and stays there. TLC checks this; it also rules
   /// out cycles that the deadlock check alone would miss.
-  temporal EventuallyResolved = weakFair(step, (db, shell, env, ghost)) implies eventually(always(resolved))
+  temporal EventuallyResolved = weakFair(step, (db, shell, env, ghost)) implies eventually(always(final))
 
   /// All invariants together.
   val Safety: bool = and {
@@ -841,6 +868,7 @@ module protocol {
     NoReplyAfterStoreError,
     ReplayEqualsMarking,
     OutboxEntryRecoverable,
+    EffectHandedOutBeforeFailure,
     EffectIdStable,
     AtMostOneResultPerEffect,
     AttemptsBounded,

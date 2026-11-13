@@ -21,3 +21,5 @@ reply_before_commit       NothingUncommittedVisible   effects
 dispatch_before_lease     NothingUncommittedVisible   effects
 check_then_clear          terminal                    effects
 discard_on_conflict       terminal                    effects
+slow_dispatch             EffectHandedOutBeforeFailure effects
+close_without_hint        terminal                    mixed

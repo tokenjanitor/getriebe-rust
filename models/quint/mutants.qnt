@@ -8,6 +8,8 @@
 module effects_no_version_check {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -25,6 +27,8 @@ module effects_no_version_check {
 module effects_dispatch_before_commit {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -42,6 +46,8 @@ module effects_dispatch_before_commit {
 module effects_reply_after_store_error {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -59,6 +65,8 @@ module effects_reply_after_store_error {
 module effects_accept_stale_result {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -76,6 +84,8 @@ module effects_accept_stale_result {
 module effects_accept_duplicate_result {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -93,6 +103,8 @@ module effects_accept_duplicate_result {
 module effects_unbounded_retry {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -110,6 +122,8 @@ module effects_unbounded_retry {
 module effects_restart_skips_leased {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -127,6 +141,8 @@ module effects_restart_skips_leased {
 module effects_new_id_on_retry {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -144,6 +160,8 @@ module effects_new_id_on_retry {
 module messages_consume_any {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -161,6 +179,8 @@ module messages_consume_any {
 module effects_timer_early {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -178,6 +198,8 @@ module effects_timer_early {
 module effects_complete_with_open_entry {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -195,6 +217,8 @@ module effects_complete_with_open_entry {
 module effects_lose_last_commit {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -212,6 +236,8 @@ module effects_lose_last_commit {
 module effects_inbox_unjournaled {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -229,6 +255,8 @@ module effects_inbox_unjournaled {
 module messages_close_before_deliver {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -246,6 +274,8 @@ module messages_close_before_deliver {
 module messages_no_dedup {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -263,6 +293,8 @@ module messages_no_dedup {
 module messages_no_order_check {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -280,6 +312,8 @@ module messages_no_order_check {
 module messages_no_restart_scan {
   import protocol(
     INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
@@ -297,6 +331,8 @@ module messages_no_restart_scan {
 module effects_reply_before_commit {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -314,6 +350,8 @@ module effects_reply_before_commit {
 module effects_dispatch_before_lease {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -331,6 +369,8 @@ module effects_dispatch_before_lease {
 module effects_check_then_clear {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -348,6 +388,8 @@ module effects_check_then_clear {
 module effects_discard_on_conflict {
   import protocol(
     INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
@@ -359,5 +401,43 @@ module effects_discard_on_conflict {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     BUGS = Set("discard_on_conflict")
+  ).* from "./protocol"
+}
+
+module effects_slow_dispatch {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1, 2),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    BUGS = Set("slow_dispatch")
+  ).* from "./protocol"
+}
+
+module mixed_close_without_hint {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1, 2),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 2,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
+    BUGS = Set("close_without_hint")
   ).* from "./protocol"
 }

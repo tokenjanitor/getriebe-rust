@@ -35,7 +35,7 @@ Commands, run from any directory:
 
 The protocol model has its own checks, outside the gates for now: `models/quint/check.sh quick` (type check,
 scenarios, simulation, mutants; about a minute) and `models/quint/check.sh full` (Apalache, TLC and mutants under TLC;
-about an hour). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
+about two hours). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
 
 Budgets assume a warm build cache; the gates print their times and warn when a budget is exceeded. The first run
 downloads and builds the dependencies and takes longer.
