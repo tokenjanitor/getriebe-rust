@@ -19,7 +19,7 @@ that every id mentioned in a proof, test or document is defined.
 | FIRE-001 | firing.md | open | - |
 | FIRE-002 | firing.md | open | - |
 | FIRE-003 | firing.md | open | - |
-| FIRE-004 | firing.md | open | - |
+| FIRE-004 | firing.md | proven | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay |
 | FIRE-005 | firing.md | open | - |
 | FIRE-006 | firing.md | open | - |
 | FIRE-007 | firing.md | open | - |
@@ -32,11 +32,11 @@ that every id mentioned in a proof, test or document is defined.
 | STORE-006 | firing.md | assumed | - |
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | - |
-| NET-001 | net.md | open | - |
-| NET-002 | net.md | open | - |
-| NET-003 | net.md | open | - |
-| NET-004 | net.md | open | - |
-| NET-005 | net.md | open | - |
+| NET-001 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/rows.rs::lemma_rows_marking |
+| NET-002 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_enabled_iff_binding, crates/statur-core/src/net.rs::Marking::is_enabled, crates/statur-core/src/net.rs::Marking::lowest_binding |
+| NET-003 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_effect, crates/statur-core/src/net.rs::Marking::fire |
+| NET-004 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_deterministic, crates/statur-core/src/net.rs::lemma_marking_canonical, crates/statur-core/src/net.rs::Marking::fire |
+| NET-005 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::fire |
 | TRANS-001 | translation.md | open | - |
 | TRANS-002 | translation.md | open | - |
 | TRANS-003 | translation.md | open | - |

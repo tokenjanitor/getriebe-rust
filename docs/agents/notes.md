@@ -13,3 +13,11 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   it tidy by hand.
 - **Plain `cargo build` erases the proofs.** A green build or test run says nothing about the contracts; only
   `scripts/verify.sh` (or S1) checks them.
+- **Partial verification needs `cargo verus focus`.** `cargo verus verify -- --verify-module m` is refused; use
+  `cargo verus focus -p statur-core -- --verify-module m` while working on one module, and the full run before a commit.
+- **`vstd::set::Set` is finite.** In the pinned `vstd`, `Set::new` returns an `Option`; infinite sets are `ISet`. Build
+  ranges with `Set::range(lo, hi)` (lemma `range_set_properties`).
+- **Loops forget what is not in the invariant.** Ghost values bound before a `while` (for example `let ghost w = ...`)
+  keep their name, but facts about them must be repeated in the invariant.
+- **`use_type_invariant` needs a tracked or exec value.** A `proof fn` that relies on a type invariant takes its
+  argument as `tracked`; exec values can be passed there.
