@@ -8,8 +8,29 @@ verified core. The repository is in an early stage.
 - Code, comments and documentation are written in English.
 - The repository must be publishable at any time. Do not add references to private repositories, local paths, ticket
   systems or internal tooling.
-- Domain vocabulary lives in `GLOSSARY.md` and design decisions in `docs/adr/` (both are created when the first term or
-  decision is settled).
+- Domain vocabulary lives in `GLOSSARY.md` and design decisions in `docs/adr/`.
+- Pitfalls go to `docs/agents/notes.md`; read it before you start.
+
+## Building and gates
+
+Commands and requirements are in `README.md`. Run `scripts/s0.sh` before every commit and `scripts/s1.sh` before
+asking for a merge. Call cargo through the scripts or with the pinned toolchain first on `PATH`.
+
+- `statur-core` stays inside the Rust subset that Verus supports and does no I/O. Every trusted shortcut
+  (`external_body`, `assume`, `admit`) carries a comment that says why it is needed.
+- Tests run in S0 and must stay fast. Slow tests are marked `#[ignore]`; they run outside S0 and S1.
+- A proof, model or test names the requirement ids it establishes in a comment (for example `// NET-003`), and its
+  path appears as evidence in `docs/spec/status.md`. `scripts/check-status.sh` rejects ids that are not defined.
+- New checks start outside the merge gate; flakiness is a bug.
+
+## Pull requests
+
+- Changes reach `main` only through a pull request whose head passes S1.
+- Before the merge, the change is reviewed against the rules of this repository and the task it implements, in a fresh
+  agent run, not by the agent that wrote it.
+- The maintainer approves before the merge if the change adds or changes a statement of the specification, adds a
+  trusted shortcut, changes an ADR or the store contract, or adds a dependency. Anything else an agent may merge after
+  a green S1 and a review.
 
 ## Documentation
 
