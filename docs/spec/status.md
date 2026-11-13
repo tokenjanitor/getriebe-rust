@@ -24,6 +24,11 @@ One row per requirement id. Status values: proven, checked, tested, assumed, ope
 | STORE-001 | firing.md | assumed | - |
 | STORE-002 | firing.md | assumed | - |
 | STORE-003 | firing.md | assumed | - |
+| STORE-004 | firing.md | open | - |
+| STORE-005 | firing.md | open | - |
+| STORE-006 | firing.md | assumed | - |
+| STORE-007 | firing.md | assumed | - |
+| STORE-008 | firing.md | assumed | - |
 | NET-001 | net.md | open | - |
 | NET-002 | net.md | open | - |
 | NET-003 | net.md | open | - |

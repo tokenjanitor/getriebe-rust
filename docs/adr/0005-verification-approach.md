@@ -36,7 +36,7 @@ compiles to TLA+, so the model is not locked in.
 Each item is assumed, not proven:
 
 - the store contract (atomic commit, durability, isolation per process instance), including the file system it relies
-  on;
+  on; the assumptions of the embedded store are listed in [ADR 0006](0006-embedded-store-sqlite.md);
 - the Rust compiler and standard library;
 - Verus, its translation to SMT, the `vstd` axioms and the Z3 solver;
 - for the protocol model: Quint and the model checkers Apalache and TLC.

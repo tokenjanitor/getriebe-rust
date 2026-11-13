@@ -18,5 +18,17 @@
 The engine assumes the following from its storage. These are trusted assumptions.
 
 - **STORE-001** A commit is atomic.
-- **STORE-002** A committed transaction survives a crash.
+- **STORE-002** A committed transaction survives a crash of the process. In the `durable` profile it also survives a
+  crash of the operating system and a power loss, provided the storage device honours flushes.
 - **STORE-003** Writes to one process instance are isolated by a version check: a write with a stale version fails.
+- **STORE-004** A reply to a firing request leaves the store only after the transaction that contains the firing has
+  committed.
+- **STORE-005** An error from a commit or a sync stops the engine: no further replies, recovery at the next start.
+
+The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
+[ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:
+
+- **STORE-006** SQLite implements atomic commit, WAL and durability as documented for the chosen settings.
+- **STORE-007** `fsync` on Linux and `F_FULLFSYNC` on macOS reach the storage medium before they return, and the
+  storage device does not lie about flushes.
+- **STORE-008** The file system is local and supports POSIX locks; no other process writes to the database file.
