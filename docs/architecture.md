@@ -23,8 +23,10 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 - **Store** (crate `statur-store`): satisfies the store contract (see [spec](spec/firing.md)). The embedded
   implementation is SQLite in WAL mode behind one writer thread ([ADR 0006](adr/0006-embedded-store-sqlite.md)); an
   in-memory model store serves as test oracle.
-- **Shell:** asynchronous input and output (workers, timer service, delivery of messages between instances). Not proven,
-  tested; a [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
+- **Shell:** input and output around the net core (scheduler, firing workers, effect handlers with leases, timer
+  service, later delivery of messages between instances). Its logic is a state machine without input and output of
+  its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)). Not proven, tested; a
+  [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
 - **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See

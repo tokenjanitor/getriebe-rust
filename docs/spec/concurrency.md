@@ -13,6 +13,25 @@
   in commit order; messages of one sender to one instance arrive in the sender's order. No global order, no order between
   instances or between different senders.
 - **CONC-008** External work is handed out with a lease. An expired lease re-issues the work with the same effect id.
-  After a bounded number of retries a failure token enters the instance.
-- **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable, and the wall
-  clock is never read on the firing path. A deadline is stored as data.
+  The attempt limit and the lease duration come from the request, or from the configuration of the shell where the
+  request names none, and are stored in the outbox entry when it is created. After the last attempt expires, a failure
+  token enters the instance.
+- **CONC-009** Every change that can enable a transition of an instance (an inbox token, the closing of an outbox
+  entry) sets the ready hint of the instance. A worker that finds nothing to fire clears the hint first and then reads
+  the instance again. At start the shell scans all instances and all open outbox entries.
+- **CONC-010** An attempt is handed to its handler right after its lease has committed, and well within the lease: if
+  less than a configured margin of the lease is left when the shell would hand it out, it lets the lease expire
+  instead.
+
+## Time
+
+Timestamps and deadlines are milliseconds of the injected clock.
+
+- **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable and read
+  only by the timer service, by the expiry of leases and by the transactions that write a result or failure token or
+  create an instance; the firing path never reads it. A deadline is stored as data in the outbox entry (NET-008).
+- **TIME-002** The timer service writes the timer token and closes the timer entry in one transaction (STORE-010), not
+  before the deadline and at most once. The timer token carries the deadline as its timestamp, so a chain of timers
+  does not drift by the time the engine was down.
+- **TIME-003** A result or failure token carries the time of the injected clock read for the transaction that writes
+  it, and the start time of an instance is the time read for the transaction that creates it.

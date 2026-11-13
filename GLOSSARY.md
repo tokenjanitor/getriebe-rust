@@ -29,8 +29,25 @@ One execution of an enabled transition. A firing is atomic and runs as one trans
 _Avoid_: Step, tick
 
 **Inbox place**:
-A place into which the environment puts tokens for external events (messages, timer expirations).
+A place into which only the environment puts tokens, for external events (effect results and failures, timer
+expirations, messages). No transition has an arc into it.
 _Avoid_: Queue, mailbox
+
+**Request**:
+An entry in a transition's ordered list of effects and timers. A firing hands one output per request to the shell,
+which turns it into an outbox entry.
+_Avoid_: Command, call
+
+**Timestamp**:
+The time a token carries: for a token written into an inbox place the time of the injected clock (for a timer token
+its deadline), for a token of the initial marking the start time of the instance, and for a token a firing produces
+the time of the firing, which is the latest timestamp among the consumed tokens.
+_Avoid_: Creation time (a produced token keeps the time of the firing, not of its commit)
+
+**Deadline**:
+The time at which a timer expires: the time of the firing that requested it plus the duration of the request. It is
+stored in the outbox entry; no clock is read to compute it.
+_Avoid_: Due date, expiry (used for leases)
 
 ### Workflow layer
 
@@ -53,15 +70,49 @@ _Avoid_: Reset (reserved for the net-level mechanism), abort
 A join that fires once a given number of its incoming branches have arrived and ignores the later ones.
 _Avoid_: Discriminator (the special case n = 1), complex gateway
 
+### Data
+
+**Instance data**:
+The named, typed variables of a process instance, declared by its net version. Firings and accepted effect results
+write them; the journal records the written values.
+_Avoid_: Process variables, payload, context
+
+**Data function**:
+The deterministic function of a transition, outside the net core, that computes the writes of a firing from the
+instance data, without a clock or input and output.
+_Avoid_: Script, handler (reserved for external work)
+
 ### Durability
 
 **Outbox**:
 The rows written in a firing's transaction that describe external effects to run after the commit.
 _Avoid_: Queue, event table
 
+**Outbox entry**:
+One row of the outbox: an effect or a timer (later a message) with its id, state, inbox places and, for an effect, its
+inputs, attempt and lease.
+
 **Effect**:
 Work outside the engine that a firing requests through the outbox. An effect has a stable id, and its result returns as a token in an inbox place.
 _Avoid_: Side task, callback
+
+**Effect id**:
+The id of an outbox entry, derived from the instance, the journal position of the firing that created it and the index
+of its request. Every attempt and every token that answers the entry carries it; the receiver deduplicates on it.
+_Avoid_: Request id, correlation id (reserved for messages)
+
+**Attempt**:
+One hand-out of an effect to a worker, numbered from 1. Only a result of the current attempt is accepted.
+_Avoid_: Try, retry (an attempt after the first)
+
+**Lease**:
+The time an attempt may take, recorded at the outbox entry with the attempt number before the attempt is handed out.
+When it expires, the effect is handed out again with the same effect id, up to the attempt limit.
+_Avoid_: Lock, timeout
+
+**Failure token**:
+The token that enters the failure place of an effect when its last attempt has expired without a result.
+_Avoid_: Error token, exception
 
 **Journal**:
 The record of every change of a process instance's marking: fired transitions with their bindings and tokens written
@@ -87,12 +138,36 @@ The synchronous loop of the first milestone that runs a process instance through
 _Avoid_: Runner, engine (the whole system)
 
 **Net core**:
-The pure part of the engine that computes a firing: from a marking, a transition and inbox tokens it derives the new marking, the outbox entries and the journal record. It is proven.
+The pure part of the engine that computes a firing: from a marking, a transition and a binding it derives the new marking, the outputs of the requests and the journal record; it also adds the tokens written into inbox places. It is proven.
 _Avoid_: Kernel (reserved for the proof checker of a prover), core (alone, ambiguous with the supported constructs)
 
 **Shell**:
 The part of the engine around the net core that talks to the outside world: store access, the transaction of a firing, effects, timers, workers and message delivery. It is tested, not proven.
 _Avoid_: Runtime, wrapper, host
+
+**Store thread**:
+The thread that owns the only writing connection of the embedded store. It takes write requests from a bounded queue
+and replies only after the commit.
+_Avoid_: Writer, database thread
+
+**Group commit**:
+Several firings committed in one transaction of the store thread, each under its own savepoint, so that one sync
+covers them all.
+_Avoid_: Batch (alone)
+
+**Ready hint**:
+A volatile mark that an instance may have an enabled transition. It is set by every change that can enable one and
+cleared before the instance is read again; the marking stays the truth.
+_Avoid_: Wake-up flag, dirty bit
+
+**Handler**:
+The code that carries out an effect, called by the shell in the same process through a trait. It may run long, hang,
+or report late or twice.
+_Avoid_: Callback, external worker
+
+**Timer service**:
+The part of the shell that reads the injected clock, waits for deadlines and writes timer tokens.
+_Avoid_: Scheduler (the part that chooses which instance fires next)
 
 **Protocol model**:
 An abstract model of how shell, store, workers and crashes interact over time, checked by a model checker against the durability and ordering guarantees.

@@ -10,6 +10,7 @@ its status and where the proof or test lives.
 |---|---|
 | [net.md](net.md) | `NET`: places, transitions, tokens, markings, firing |
 | [firing.md](firing.md) | `FIRE`, `STORE`: the transaction of a firing, durability, recovery |
+| [data.md](data.md) | `DATA`: instance data, its types, writes and replay |
 | [concurrency.md](concurrency.md) | `CONC`, `TIME`: serialization, scheduling, messaging, ordering, time |
 | [translation.md](translation.md) | `TRANS`: process models to nets, deployment, completion |
 | [notation.md](notation.md) | `LANG`: the text notation for process models |
