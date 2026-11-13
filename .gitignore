@@ -1,0 +1,17 @@
+# Cargo build output, including the partial results Verus caches there
+/target/
+
+# Verus logs and solver dumps (written with --log or --log-all)
+.verus-log/
+*.smt2
+
+# SQLite databases and their side files
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal

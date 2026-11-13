@@ -1,6 +1,9 @@
 # Requirement status
 
-One row per requirement id. Status values: proven, checked, tested, assumed, open. CI is to check that every id in the specification is listed here and every proof or test refers to an id.
+One row per requirement id. Status values: proven, checked, tested, assumed, open. Evidence names the proof, model or
+test as a repository path, optionally followed by `::item`. `scripts/check-status.sh` (part of every gate) checks that
+every id in the specification is listed here once, that proven, checked and tested rows name existing evidence, and
+that every id mentioned in a proof, test or document is defined.
 
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|

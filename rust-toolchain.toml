@@ -1,0 +1,6 @@
+# One toolchain for building and verifying: the Rust release that the pinned Verus version requires
+# (see `verus-version`). Upgraded together with Verus.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy", "rustc-dev", "rust-src", "llvm-tools"]
+profile = "minimal"
