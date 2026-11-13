@@ -1,9 +1,11 @@
 //! The SQLite store: one database file in WAL mode, one writing connection, one transaction per firing (ADR 0006).
 
 use crate::profile::{self, Profile};
-use crate::store::{Commit, Instance, InstanceId, Store, StoreError, Version, check_next, stored};
+use crate::store::{
+    Commit, Instance, InstanceId, Store, StoreError, Version, check_ids_storable, to_stored,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use statur_core::net::{Binding, FireError, Id, JournalEntry, Marking, MarkingError, Net, Token};
+use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Token};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
@@ -54,8 +56,10 @@ impl SqliteStore {
     ///
     /// The lock is an exclusive `flock` on the file `<path>.lock` beside the database. SQLite keeps its own POSIX
     /// locks on the database file; a separate lock file keeps the two kinds of lock apart. The lock ends with the
-    /// process, also on a crash.
+    /// process, also on a crash. Both are taken on the canonical path, so that a symbolic link or a relative path to
+    /// the same database meets the same lock.
     pub fn open(path: &Path, profile: Profile) -> Result<SqliteStore, StoreError> {
+        let path = &canonical(path)?;
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock = OpenOptions::new()
@@ -117,6 +121,24 @@ impl SqliteStore {
     }
 }
 
+/// The canonical form of `path`: of the file if it exists, else of its directory joined with the file name.
+fn canonical(path: &Path) -> Result<PathBuf, StoreError> {
+    if path.exists() {
+        return Ok(path.canonicalize()?);
+    }
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the database path has no file name",
+        )
+    })?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.canonicalize()?,
+        _ => std::env::current_dir()?,
+    };
+    Ok(dir.join(name))
+}
+
 /// Begins a write transaction. `IMMEDIATE` takes the write lock at the start, so the reads inside see the state the
 /// writes apply to.
 fn begin(conn: &mut Connection) -> Result<Transaction<'_>, StoreError> {
@@ -141,15 +163,15 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
 impl Store for SqliteStore {
     fn create(&mut self, net: &Net, counts: &[usize]) -> Result<InstanceId, StoreError> {
         self.running()?;
-        let marking = Marking::initial(net, counts).map_err(marking_error)?;
-        check_next(marking.next())?;
+        let marking = Marking::initial(net, counts)?;
+        check_ids_storable(marking.next_id())?;
         let tx = begin(&mut self.conn)?;
         let id: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM instance", [], |r| {
             r.get(0)
         })?;
         tx.execute(
             "INSERT INTO instance (id, version, counts, next_id) VALUES (?1, 0, ?2, ?3)",
-            params![id, encode_counts(counts), stored(marking.next())?],
+            params![id, encode_counts(counts), to_stored(marking.next_id())?],
         )?;
         insert_tokens(&tx, id, marking.token_slice())?;
         Self::commit(&mut self.stopped, tx)?;
@@ -194,7 +216,7 @@ impl Store for SqliteStore {
             "SELECT seq, transition, binding FROM journal WHERE instance = ?1 ORDER BY seq",
         )?;
         let rows = stmt
-            .query_map([stored(id)?], |r| {
+            .query_map([to_stored(id)?], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
@@ -240,18 +262,15 @@ impl Store for SqliteStore {
             });
         }
         let mut marking = read_marking(&tx, net, &row)?;
-        let firing = marking.fire(net, t, binding).map_err(|e| match e {
-            FireError::NotEnabled => StoreError::NotEnabled,
-            FireError::IdsExhausted => StoreError::IdsExhausted,
-        })?;
-        check_next(marking.next())?;
+        let firing = marking.fire(net, t, binding)?;
+        check_ids_storable(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let instance = row.key;
-        // FIRE-002: consume, produce, journal, version.
+        let instance = row.stored_id;
+        // Consume, produce, journal, version: the part of FIRE-002 that M1 has (no outbox, no instance data).
         {
             let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
             for token_id in firing.entry.binding.consumed.iter().flatten() {
-                if delete.execute(params![instance, stored(*token_id)?])? != 1 {
+                if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
                     return Err(StoreError::Corrupt(format!(
                         "token {token_id} of instance {id} vanished during the firing"
                     )));
@@ -263,18 +282,18 @@ impl Store for SqliteStore {
             "INSERT INTO journal (instance, seq, transition, binding) VALUES (?1, ?2, ?3, ?4)",
             params![
                 instance,
-                stored(new_version)?,
-                stored(t as u64)?,
+                to_stored(new_version)?,
+                to_stored(t as u64)?,
                 encode_binding(&firing.entry.binding)
             ],
         )?;
         let updated = tx.execute(
             "UPDATE instance SET version = ?1, next_id = ?2 WHERE id = ?3 AND version = ?4",
             params![
-                stored(new_version)?,
-                stored(marking.next())?,
+                to_stored(new_version)?,
+                to_stored(marking.next_id())?,
                 instance,
-                stored(version)?
+                to_stored(version)?
             ],
         )?;
         if updated != 1 {
@@ -292,20 +311,21 @@ impl Store for SqliteStore {
 
 /// The instance row, decoded.
 struct Row {
-    key: i64,
+    /// The instance id as stored.
+    stored_id: i64,
     version: Version,
     counts: Vec<usize>,
     next: Id,
 }
 
 fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
-    let Ok(key) = stored(id) else {
+    let Ok(stored_id) = to_stored(id) else {
         return Err(StoreError::NoInstance(id));
     };
     let row = conn
         .query_row(
             "SELECT version, counts, next_id FROM instance WHERE id = ?1",
-            [key],
+            [stored_id],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -317,7 +337,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
         .optional()?
         .ok_or(StoreError::NoInstance(id))?;
     Ok(Row {
-        key,
+        stored_id,
         version: unsigned(row.0, "version")?,
         counts: decode_counts(&row.1)?,
         next: unsigned(row.2, "next id")?,
@@ -331,7 +351,7 @@ fn read_marking(conn: &Connection, net: &Net, row: &Row) -> Result<Marking, Stor
     }
     let mut stmt = conn.prepare("SELECT id, place FROM token WHERE instance = ?1 ORDER BY id")?;
     let rows = stmt
-        .query_map([row.key], |r| {
+        .query_map([row.stored_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -342,23 +362,19 @@ fn read_marking(conn: &Connection, net: &Net, row: &Row) -> Result<Marking, Stor
             place: index(place, "place")?,
         });
     }
-    Marking::from_parts(net, tokens, row.next).map_err(marking_error)
+    Ok(Marking::from_parts(net, tokens, row.next)?)
 }
 
 fn insert_tokens(conn: &Connection, instance: i64, tokens: &[Token]) -> Result<(), StoreError> {
     let mut insert = conn.prepare("INSERT INTO token (instance, id, place) VALUES (?1, ?2, ?3)")?;
     for k in tokens {
-        insert.execute(params![instance, stored(k.id)?, stored(k.place as u64)?])?;
+        insert.execute(params![
+            instance,
+            to_stored(k.id)?,
+            to_stored(k.place as u64)?
+        ])?;
     }
     Ok(())
-}
-
-fn marking_error(e: MarkingError) -> StoreError {
-    match e {
-        MarkingError::WrongNet => StoreError::WrongNet,
-        MarkingError::IdsExhausted => StoreError::IdsExhausted,
-        MarkingError::Malformed => StoreError::Corrupt("malformed marking".to_string()),
-    }
 }
 
 fn unsigned(v: i64, what: &str) -> Result<u64, StoreError> {

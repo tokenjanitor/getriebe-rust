@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DIR: &str = "STATUR_CRASH_DIR";
 const LOG: &str = "STATUR_CRASH_LOG";
@@ -48,6 +48,7 @@ fn crash_child() {
     let net = example::net();
     let mut store =
         SqliteStore::open(&Path::new(&dir).join("statur.db"), Profile::Durable).unwrap();
+    ack(&mut log, "recovering");
     driver::recover(&mut store, &net, |id, c| {
         ack(&mut log, &format!("fired {id} {}", c.version))
     })
@@ -71,9 +72,23 @@ struct Acked {
 
 /// What one child logged.
 struct Log {
+    /// The child opened the store and started recovery.
+    recovering: bool,
     /// The child finished recovery.
     recovered: bool,
+    /// Commits the child acknowledged during recovery.
+    recovery_commits: usize,
 }
+
+impl Log {
+    /// The kill landed after recovery had started and before it finished.
+    fn killed_during_recovery(&self) -> bool {
+        self.recovering && !self.recovered
+    }
+}
+
+/// How long the parent waits for a line of the child's log before it gives up.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 impl Acked {
     /// Reads the log of one child. A last line without a newline was cut by the kill and was not acknowledged.
@@ -83,12 +98,16 @@ impl Acked {
             Some(end) => &text[..end],
             None => "",
         };
-        let mut recovered = false;
+        let (mut recovering, mut recovered, mut recovery_commits) = (false, false, 0);
         for line in complete.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words.as_slice() {
+                ["recovering"] => recovering = true,
                 ["recovered"] => recovered = true,
                 ["fired", id, version] => {
+                    if recovering && !recovered {
+                        recovery_commits += 1;
+                    }
                     let id: InstanceId = id.parse().unwrap();
                     let version: Version = version.parse().unwrap();
                     let v = self.versions.entry(id).or_insert(version);
@@ -102,8 +121,19 @@ impl Acked {
                 _ => panic!("log {}: unexpected line {line:?}", path.display()),
             }
         }
-        Log { recovered }
+        Log {
+            recovering,
+            recovered,
+            recovery_commits,
+        }
     }
+}
+
+/// Whether the log at `path` holds the complete line `line`.
+fn logged(path: &Path, line: &str) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let complete = format!("{line}\n");
+    text.split_inclusive('\n').any(|raw| raw == complete)
 }
 
 struct Run {
@@ -150,6 +180,21 @@ impl Run {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap()
+    }
+
+    /// Waits until the child has logged `line`, then lets it run for `ms` more milliseconds, kills it with SIGKILL
+    /// (`Child::kill` on Unix) and reads its log.
+    fn kill_after_line(&mut self, mut child: Child, line: &str, ms: u64) -> Log {
+        let path = self.log_path();
+        let start = Instant::now();
+        while !logged(&path, line) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the child ended before logging {line:?}: {status}");
+            }
+            assert!(start.elapsed() < PATIENCE, "the child did not log {line:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.kill_after(child, ms)
     }
 
     /// Lets the child run for `ms` milliseconds, kills it with SIGKILL (`Child::kill` on Unix) and reads its log.
@@ -215,51 +260,64 @@ fn model_after(version: Version) -> (statur_store::Instance, Vec<statur_core::ne
     let mut model = ModelStore::new();
     let id = model.create(&net, &example::initial_counts()).unwrap();
     for _ in 0..version {
-        driver::step(&mut model, &net, id)
+        driver::fire_next(&mut model, &net, id)
             .unwrap()
             .expect("the model run ends earlier");
     }
     (model.load(&net, id).unwrap(), model.journal(id).unwrap())
 }
 
-/// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill, then a kill
-/// of the next child while it recovers, then a check. Returns how many second kills hit before recovery finished.
-fn crash(test: &str, single: usize, double: usize) -> usize {
+/// What the second kills of the double crashes hit.
+struct Recoveries {
+    /// Second kills after recovery started and before it finished.
+    during: usize,
+    /// Of those, kills after recovery had committed at least one firing.
+    after_a_recovery_commit: usize,
+}
+
+/// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill of a running
+/// child, then a kill of the next child shortly after it started recovery, then a check.
+fn crash(test: &str, single: usize, double: usize) -> Recoveries {
     let mut run = Run::new(test);
     for _ in 0..single {
         let child = run.spawn();
-        let ms = 5 + run.rng.below(60);
-        run.kill_after(child, ms);
+        let ms = run.rng.below(60);
+        run.kill_after_line(child, "recovered", ms);
         run.check(1);
     }
-    let mut during_recovery = 0;
+    let mut recoveries = Recoveries {
+        during: 0,
+        after_a_recovery_commit: 0,
+    };
     for _ in 0..double {
         let child = run.spawn();
-        let ms = 5 + run.rng.below(60);
-        run.kill_after(child, ms);
+        let ms = run.rng.below(60);
+        run.kill_after_line(child, "recovered", ms);
         let child = run.spawn();
-        let ms = if run.rng.chance(50) {
-            run.rng.below(3)
-        } else {
-            run.rng.below(30)
-        };
-        if !run.kill_after(child, ms).recovered {
-            during_recovery += 1;
+        let ms = run.rng.below(20);
+        let log = run.kill_after_line(child, "recovering", ms);
+        if log.killed_during_recovery() {
+            recoveries.during += 1;
+            if log.recovery_commits > 0 {
+                recoveries.after_a_recovery_commit += 1;
+            }
         }
         run.check(2);
     }
     // A last child recovers without a kill and keeps going.
     let child = run.spawn();
-    assert!(run.kill_after(child, 100).recovered);
+    assert!(run.kill_after_line(child, "recovered", 5).recovered);
     run.check(1);
     let instances = run.acked.versions.len();
     eprintln!(
-        "{test}: {instances} instances, {} of {} checks found an unacknowledged commit, {during_recovery} of {double} \
-         second kills during recovery",
+        "{test}: {instances} instances, {} of {} checks found an unacknowledged commit, {} of {double} second kills \
+         during recovery, {} of them after a recovery commit",
         run.in_flight,
-        single + double + 1
+        single + double + 1,
+        recoveries.during,
+        recoveries.after_a_recovery_commit,
     );
-    during_recovery
+    recoveries
 }
 
 // FIRE-005, FIRE-004, STORE-001, STORE-002: after a SIGKILL at a random point, and after a second SIGKILL during the
@@ -269,11 +327,14 @@ fn recovered_state_equals_the_model_after_kills() {
     crash("recovered_state_equals_the_model_after_kills", 3, 2);
 }
 
-// FIRE-005, FIRE-004, STORE-001, STORE-002: the same with many kills, outside the gates. Most second kills land
-// before recovery finished.
+// FIRE-005, FIRE-004, STORE-001, STORE-002: the same with many kills, outside the gates. Some second kills land
+// while recovery is firing.
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills() {
-    let during_recovery = crash("recovered_state_equals_the_model_after_many_kills", 100, 50);
-    assert!(during_recovery > 0, "no second kill landed during recovery");
+    let recoveries = crash("recovered_state_equals_the_model_after_many_kills", 100, 50);
+    assert!(
+        recoveries.after_a_recovery_commit > 0,
+        "no second kill landed while recovery was firing"
+    );
 }

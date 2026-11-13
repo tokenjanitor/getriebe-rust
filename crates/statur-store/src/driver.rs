@@ -14,7 +14,7 @@ pub fn choose(net: &Net, m: &Marking) -> Option<(usize, Binding)> {
 }
 
 /// Loads instance `id`, chooses a transition and fires it. `None` if no transition is enabled.
-pub fn step<S: Store + ?Sized>(
+pub fn fire_next<S: Store + ?Sized>(
     store: &mut S,
     net: &Net,
     id: InstanceId,
@@ -35,7 +35,7 @@ pub fn run<S: Store + ?Sized>(
     mut on_commit: impl FnMut(&Commit),
 ) -> Result<Version, StoreError> {
     loop {
-        match step(store, net, id)? {
+        match fire_next(store, net, id)? {
             Some(commit) => on_commit(&commit),
             None => return Ok(store.load(net, id)?.version),
         }

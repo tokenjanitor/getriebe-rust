@@ -19,7 +19,7 @@ fn entry(transition: usize, consumed: Vec<Vec<u64>>) -> JournalEntry {
     }
 }
 
-// CONC-001, CONC-004, FIRE-004, FIRE-005: the example net runs through the driver in the durable store. The firings
+// CONC-001, FIRE-004, FIRE-005: the example net runs through the driver in the durable store. The firings
 // form one sequence with the deterministic choice (lowest transition, lowest ids), and after closing and reopening
 // the store the instance is complete, its journal replays to its marking, and it equals the model store's run.
 #[test]
@@ -85,7 +85,7 @@ fn example_net_runs_durably_through_the_driver() {
             ),
         ]
     );
-    assert_eq!(driver::step(&mut store, &net, id).unwrap(), None);
+    assert_eq!(driver::fire_next(&mut store, &net, id).unwrap(), None);
 
     let mut model = ModelStore::new();
     let mid = model.create(&net, &example::initial_counts()).unwrap();
@@ -97,7 +97,7 @@ fn example_net_runs_durably_through_the_driver() {
     assert_eq!(model.journal(mid).unwrap(), store.journal(id).unwrap());
 }
 
-// CONC-001, CONC-004: recovery runs every unfinished instance to its end with the same choices as an uninterrupted
+// CONC-001: recovery runs every unfinished instance to its end with the same choices as an uninterrupted
 // run.
 #[test]
 fn recovery_finishes_unfinished_instances() {
@@ -108,7 +108,7 @@ fn recovery_finishes_unfinished_instances() {
         for steps in 0..4 {
             let id = store.create(&net, &example::initial_counts()).unwrap();
             for _ in 0..steps {
-                driver::step(&mut store, &net, id).unwrap();
+                driver::fire_next(&mut store, &net, id).unwrap();
             }
         }
     }
@@ -151,13 +151,22 @@ fn a_stale_version_is_rejected() {
 
 // STORE-008: one store owns the database file; a second open fails while the first is open, and succeeds after it
 // is closed.
+#[cfg(unix)]
 #[test]
 fn the_database_is_locked_by_its_store() {
     let scratch = Scratch::new("locked");
     let first = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let canonical = scratch.db().canonicalize().unwrap();
     match SqliteStore::open(&scratch.db(), Profile::Dev) {
-        Err(StoreError::Locked(path)) => assert_eq!(path, scratch.db()),
+        Err(StoreError::Locked(path)) => assert_eq!(path, canonical),
         other => panic!("expected a locked database, got {other:?}"),
+    }
+    // A symbolic link to the database meets the same lock.
+    let link = scratch.path().join("link.db");
+    std::os::unix::fs::symlink(scratch.db(), &link).unwrap();
+    match SqliteStore::open(&link, Profile::Dev) {
+        Err(StoreError::Locked(path)) => assert_eq!(path, canonical),
+        other => panic!("expected a locked database through the link, got {other:?}"),
     }
     drop(first);
     SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
@@ -184,7 +193,7 @@ fn ids_above_the_stored_range_are_rejected() {
 
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let before = store.load(&net, id).unwrap();
-    assert_eq!(before.marking.next(), max as u64);
+    assert_eq!(before.marking.next_id(), max as u64);
     let b = before.marking.lowest_binding(&net, SPLIT).unwrap();
     assert!(matches!(
         store.fire(&net, id, 0, SPLIT, b),

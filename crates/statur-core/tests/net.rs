@@ -45,7 +45,7 @@ fn initial_marking_issues_ids_from_zero() {
             place: example::START
         }]
     );
-    assert_eq!(m.next(), 1);
+    assert_eq!(m.next_id(), 1);
 }
 
 // NET-002
@@ -81,7 +81,7 @@ fn firing_consumes_the_binding_and_issues_fresh_ids() {
         vec![Token { id: 1, place: 1 }, Token { id: 2, place: 2 }]
     );
     assert_eq!(place(&m, example::START), Vec::<u64>::new());
-    assert_eq!(m.next(), 3);
+    assert_eq!(m.next_id(), 3);
 
     let b = m.lowest_binding(&net, DIVIDE).unwrap();
     let f = m.fire(&net, DIVIDE, b).unwrap();
@@ -118,7 +118,7 @@ fn firing_without_enabling_binding_fails_and_keeps_the_marking() {
             Err(FireError::NotEnabled)
         );
         assert_eq!(place(&m, example::START), before);
-        assert_eq!(m.next(), 1);
+        assert_eq!(m.next_id(), 1);
     }
 }
 
@@ -197,7 +197,7 @@ fn ids_exhausted_is_an_error() {
     let mut m = Marking::from_parts(&net, tokens, u64::MAX).unwrap();
     let b = m.lowest_binding(&net, SPLIT).unwrap();
     assert_eq!(m.fire(&net, SPLIT, b), Err(FireError::IdsExhausted));
-    assert_eq!(m.next(), u64::MAX);
+    assert_eq!(m.next_id(), u64::MAX);
 }
 
 #[test]

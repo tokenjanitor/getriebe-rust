@@ -290,4 +290,102 @@ pub proof fn lemma_replay_is_marking(net: SpecNet, counts: Seq<nat>, j: Seq<Spec
     lemma_replay_from_is_marking(net, initial(counts), j);
 }
 
+
+/// If a prefix of a journal does not replay, the whole journal does not.
+pub proof fn lemma_replay_prefix_none(net: SpecNet, s: Option<SpecMarking>, j: Seq<SpecEntry>, i: int)
+    requires
+        0 <= i <= j.len(),
+        replay_from(net, s, j.subrange(0, i)) is None,
+    ensures
+        replay_from(net, s, j) is None,
+    decreases j.len() - i,
+{
+    if i == j.len() {
+        assert(j.subrange(0, i) =~= j);
+    } else {
+        assert(j.drop_last().subrange(0, i) =~= j.subrange(0, i));
+        lemma_replay_prefix_none(net, s, j.drop_last(), i);
+    }
+}
+
+// ---- NET-005 over a whole journal ----
+
+/// One step of a replayed prefix: the shorter prefix replays too, and its next entry is enabled and fired.
+pub proof fn lemma_prefix_step(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>, i: int)
+    requires
+        0 <= i < j.len(),
+        replay(net, counts, j.subrange(0, i + 1)) is Some,
+    ensures
+        replay(net, counts, j.subrange(0, i)) is Some,
+        enabled_by(net, replay(net, counts, j.subrange(0, i)).unwrap(), j[i].transition, j[i].binding),
+        replay(net, counts, j.subrange(0, i + 1)) == Some(
+            fire(net, replay(net, counts, j.subrange(0, i)).unwrap(), j[i].transition, j[i].binding),
+        ),
+{
+    assert(j.subrange(0, i + 1).drop_last() =~= j.subrange(0, i));
+    assert(j.subrange(0, i + 1).last() == j[i]);
+}
+
+/// Along a replayed journal, `next` never decreases.
+pub proof fn lemma_next_mono(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>, i: int, k: int)
+    requires
+        well_formed(net),
+        counts.len() == net.places,
+        0 <= i <= k <= j.len(),
+        replay(net, counts, j.subrange(0, k)) is Some,
+    ensures
+        replay(net, counts, j.subrange(0, i)) is Some,
+        replay(net, counts, j.subrange(0, i)).unwrap().next <= replay(net, counts, j.subrange(0, k)).unwrap().next,
+    decreases k - i,
+{
+    if i < k {
+        lemma_prefix_step(net, counts, j, k - 1);
+        let m = replay(net, counts, j.subrange(0, k - 1)).unwrap();
+        lemma_replay_is_marking(net, counts, j.subrange(0, k - 1));
+        lemma_fire_fresh(net, m, j[k - 1].transition, j[k - 1].binding);
+        lemma_next_mono(net, counts, j, i, k - 1);
+    }
+}
+
+/// NET-005: the ids that entry `k` of a journal issues were never held by a token of the instance before: not in the
+/// initial marking and not in the marking after any prefix `0..i` with `i <= k`. Consumed tokens are covered too,
+/// since every token lies in some earlier marking.
+pub proof fn lemma_ids_never_reused(
+    net: SpecNet,
+    counts: Seq<nat>,
+    j: Seq<SpecEntry>,
+    i: int,
+    k: int,
+    p: int,
+    q: int,
+    id: TokenId,
+)
+    requires
+        well_formed(net),
+        counts.len() == net.places,
+        replay(net, counts, j) is Some,
+        0 <= i <= k < j.len(),
+        0 <= p < net.places,
+        0 <= q < net.places,
+        replay(net, counts, j.subrange(0, i)) is Some,
+        replay(net, counts, j.subrange(0, i)).unwrap().tokens[p].contains(id),
+    ensures
+        replay(net, counts, j.subrange(0, k)) is Some,
+        !fresh(
+            net.transitions[j[k].transition as int].post,
+            replay(net, counts, j.subrange(0, k)).unwrap().next,
+            q,
+        ).contains(id),
+{
+    if replay(net, counts, j.subrange(0, k + 1)) is None {
+        lemma_replay_prefix_none(net, Some(initial(counts)), j, k + 1);
+    }
+    lemma_prefix_step(net, counts, j, k);
+    lemma_next_mono(net, counts, j, i, k);
+    lemma_replay_is_marking(net, counts, j.subrange(0, i));
+    let mk = replay(net, counts, j.subrange(0, k)).unwrap();
+    assert(net.transitions[j[k].transition as int].post.len() == net.places);
+    lemma_fresh(net.transitions[j[k].transition as int].post, mk.next);
+}
+
 } // verus!

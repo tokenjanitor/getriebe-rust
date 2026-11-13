@@ -3,9 +3,12 @@
 //! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
 //! transactions. A call either changes one entry of a map or nothing, which makes atomicity and the version check
 //! evident.
+//!
+//! Both stores fire through the proven net core (`Marking::fire`), so the differential tests check what the stores
+//! add: persistence, encoding, the version check and atomicity, not the firing rule itself.
 
 use crate::store::{Commit, Instance, InstanceId, MAX_STORED, Store, StoreError, Version};
-use statur_core::net::{Binding, FireError, Id, JournalEntry, Marking, MarkingError, Net, Token};
+use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Token};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
@@ -42,8 +45,10 @@ impl Entry {
     }
 }
 
-fn fits(next: Id) -> Result<(), StoreError> {
-    if next > MAX_STORED {
+/// Checks that `v` (an id bound or a version) fits the range of the embedded store, so that both stores accept the
+/// same inputs.
+fn check_storable(v: u64) -> Result<(), StoreError> {
+    if v > MAX_STORED {
         Err(StoreError::OutOfRange)
     } else {
         Ok(())
@@ -52,12 +57,8 @@ fn fits(next: Id) -> Result<(), StoreError> {
 
 impl Store for ModelStore {
     fn create(&mut self, net: &Net, counts: &[usize]) -> Result<InstanceId, StoreError> {
-        let marking = Marking::initial(net, counts).map_err(|e| match e {
-            MarkingError::WrongNet => StoreError::WrongNet,
-            MarkingError::IdsExhausted => StoreError::IdsExhausted,
-            MarkingError::Malformed => StoreError::Corrupt("malformed marking".to_string()),
-        })?;
-        fits(marking.next())?;
+        let marking = Marking::initial(net, counts)?;
+        check_storable(marking.next_id())?;
         let id = self.instances.keys().next_back().map_or(1, |last| last + 1);
         self.instances.insert(
             id,
@@ -65,7 +66,7 @@ impl Store for ModelStore {
                 version: 0,
                 counts: counts.to_vec(),
                 tokens: marking.token_slice().to_vec(),
-                next: marking.next(),
+                next: marking.next_id(),
                 journal: Vec::new(),
             },
         );
@@ -106,20 +107,17 @@ impl Store for ModelStore {
             });
         }
         let mut marking = e.marking(net)?;
-        let firing = marking.fire(net, t, binding).map_err(|e| match e {
-            FireError::NotEnabled => StoreError::NotEnabled,
-            FireError::IdsExhausted => StoreError::IdsExhausted,
-        })?;
-        fits(marking.next())?;
+        let firing = marking.fire(net, t, binding)?;
+        check_storable(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        fits(new_version)?;
+        check_storable(new_version)?;
         let e = self
             .instances
             .get_mut(&id)
             .ok_or(StoreError::NoInstance(id))?;
         e.version = new_version;
         e.tokens = marking.token_slice().to_vec();
-        e.next = marking.next();
+        e.next = marking.next_id();
         e.journal.push(firing.entry.clone());
         Ok(Commit {
             version: new_version,

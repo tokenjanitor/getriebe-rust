@@ -344,7 +344,8 @@ impl Marking {
         self.tokens.as_slice()
     }
 
-    pub fn next(&self) -> (r: Id)
+    /// The lowest id not issued yet.
+    pub fn next_id(&self) -> (r: Id)
         ensures
             r == self@.next,
     {
@@ -991,7 +992,7 @@ impl Marking {
                         assert(!enabled_by(net@, before, jj[i as int].transition, jj[i as int].binding));
                         assert(replay_step(net@, Some(before), jj[i as int]) is None);
                         assert(replay(net@, w, jj.subrange(0, i + 1)) is None);
-                        lemma_replay_prefix_none(net@, Some(initial(w)), jj, i + 1);
+                        crate::proofs::lemma_replay_prefix_none(net@, Some(initial(w)), jj, i + 1);
                     }
                     return Err(ReplayError::NotEnabled { index: i });
                 },
@@ -1008,23 +1009,6 @@ impl Marking {
         }
         assert(jj.subrange(0, jj.len() as int) =~= jj);
         Ok(m)
-    }
-}
-
-/// If a prefix of a journal does not replay, the whole journal does not.
-proof fn lemma_replay_prefix_none(net: SpecNet, s: Option<SpecMarking>, j: Seq<SpecEntry>, i: int)
-    requires
-        0 <= i <= j.len(),
-        replay_from(net, s, j.subrange(0, i)) is None,
-    ensures
-        replay_from(net, s, j) is None,
-    decreases j.len() - i,
-{
-    if i == j.len() {
-        assert(j.subrange(0, i) =~= j);
-    } else {
-        assert(j.drop_last().subrange(0, i) =~= j.subrange(0, i));
-        lemma_replay_prefix_none(net, s, j.drop_last(), i);
     }
 }
 
@@ -1087,59 +1071,6 @@ fn issue(w: &[usize], next: Id) -> (r: Option<(Vec<Token>, Id)>)
         p += 1;
     }
     Some((tokens, cur))
-}
-
-/// Row `i` of `s` is the `i`-th id issued from `next`, in the place whose block of `w` contains `i`.
-pub open spec fn issued_at(s: Seq<Token>, w: Seq<nat>, next: nat, i: int) -> bool {
-    &&& s[i].id == next + i
-    &&& s[i].place < w.len()
-    &&& offset(w, s[i].place as int) <= i < offset(w, s[i].place as int) + w[s[i].place as int]
-}
-
-/// The rows issued for weights `w` from `next`.
-pub open spec fn issued(s: Seq<Token>, w: Seq<nat>, next: nat) -> bool {
-    &&& s.len() == total(w)
-    &&& forall|i: int| 0 <= i < s.len() ==> issued_at(s, w, next, i)
-}
-
-/// Issued rows are sorted, lie in `next .. next + total(w)`, and hold exactly the fresh ids of each place.
-proof fn lemma_issued(s: Seq<Token>, w: Seq<nat>, next: nat)
-    requires
-        issued(s, w, next),
-    ensures
-        sorted(s),
-        forall|i: int| 0 <= i < s.len() ==> next <= (#[trigger] s[i]).id < next + total(w) && s[i].place < w.len(),
-        forall|p: int| 0 <= p < w.len() ==> #[trigger] ids_in(s, p) == fresh(w, next, p),
-{
-    crate::proofs::lemma_fresh(w, next);
-    assert forall|a: int, c: int| 0 <= a < c < s.len() implies #[trigger] s[a].id < #[trigger] s[c].id by {
-        assert(issued_at(s, w, next, a) && issued_at(s, w, next, c));
-    }
-    assert forall|i: int| 0 <= i < s.len() implies next <= (#[trigger] s[i]).id < next + total(w) && s[i].place
-        < w.len() by {
-        assert(issued_at(s, w, next, i));
-    }
-    assert forall|p: int| 0 <= p < w.len() implies #[trigger] ids_in(s, p) == fresh(w, next, p) by {
-        assert forall|id: TokenId| #[trigger] ids_in(s, p).contains(id) <==> fresh(w, next, p).contains(id) by {
-            if ids_in(s, p).contains(id) {
-                let i = lemma_ids_in_index(s, p, id);
-                assert(issued_at(s, w, next, i));
-            }
-            if fresh(w, next, p).contains(id) {
-                let i = id - next;
-                crate::proofs::lemma_offset_mono(w, p + 1, w.len() as int);
-                assert(issued_at(s, w, next, i));
-                let q = s[i].place as int;
-                if q < p {
-                    crate::proofs::lemma_offset_mono(w, q + 1, p);
-                } else if q > p {
-                    crate::proofs::lemma_offset_mono(w, p + 1, q);
-                }
-                lemma_ids_in_has(s, p, i);
-            }
-        }
-        assert(ids_in(s, p) =~= fresh(w, next, p));
-    }
 }
 
 fn contains(v: &[Id], id: Id) -> (r: bool)

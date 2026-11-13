@@ -175,7 +175,7 @@ fn random_call(
             let b = random_binding(rng, net, m, t).unwrap_or_else(|| Binding {
                 consumed: vec![vec![]; net.places()],
             });
-            (t, spoil(rng, b, m.next()))
+            (t, spoil(rng, b, m.next_id()))
         }
         // A valid firing, if any transition is enabled.
         _ => match enabled.as_slice() {
@@ -239,7 +239,7 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, min_per
     );
 }
 
-// FIRE-001, FIRE-002, STORE-001, STORE-003, NET-003: on random nets the SQLite store behaves exactly like the model
+// FIRE-001, STORE-001, STORE-003, NET-003: on random nets the SQLite store behaves exactly like the model
 // store, including failed firings, stale versions and unknown instances, which change nothing.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {

@@ -81,6 +81,10 @@ _Avoid_: Persistence layer
 
 ### Verification
 
+**Driver**:
+The synchronous loop of the first milestone that runs a process instance through the store: it loads the instance, chooses the lowest enabled transition with the lowest token ids, fires it, and repeats until nothing is enabled. It also checks stored instances and finishes unfinished ones at start.
+_Avoid_: Runner, engine (the whole system)
+
 **Net core**:
 The pure part of the engine that computes a firing: from a marking, a transition and inbox tokens it derives the new marking, the outbox entries and the journal record. It is proven.
 _Avoid_: Kernel (reserved for the proof checker of a prover), core (alone, ambiguous with the supported constructs)

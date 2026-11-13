@@ -1,6 +1,6 @@
 //! The store interface: process instances with a version, their markings and their journals.
 
-use statur_core::net::{Binding, Firing, Id, JournalEntry, Marking, Net};
+use statur_core::net::{Binding, FireError, Firing, Id, JournalEntry, Marking, MarkingError, Net};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -50,7 +50,7 @@ pub trait Store {
     fn journal(&mut self, id: InstanceId) -> Result<Vec<JournalEntry>, StoreError>;
 
     /// Fires transition `t` of instance `id` with `binding`, if the instance still has `version` (FIRE-001,
-    /// FIRE-002, STORE-003). On success the consumed tokens are gone, the produced tokens are stored, the journal
+    /// STORE-003; of FIRE-002 the tokens, the journal entry and the version, as M1 has no outbox or instance data). On success the consumed tokens are gone, the produced tokens are stored, the journal
     /// has the entry with `seq = version + 1`, and the instance has version `version + 1`. On an error nothing
     /// changed.
     fn fire(
@@ -135,6 +135,25 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+impl From<FireError> for StoreError {
+    fn from(e: FireError) -> Self {
+        match e {
+            FireError::NotEnabled => StoreError::NotEnabled,
+            FireError::IdsExhausted => StoreError::IdsExhausted,
+        }
+    }
+}
+
+impl From<MarkingError> for StoreError {
+    fn from(e: MarkingError) -> Self {
+        match e {
+            MarkingError::WrongNet => StoreError::WrongNet,
+            MarkingError::IdsExhausted => StoreError::IdsExhausted,
+            MarkingError::Malformed => StoreError::Corrupt("malformed marking".to_string()),
+        }
+    }
+}
+
 impl From<std::io::Error> for StoreError {
     fn from(e: std::io::Error) -> Self {
         StoreError::Io(e)
@@ -142,11 +161,11 @@ impl From<std::io::Error> for StoreError {
 }
 
 /// Converts a value to the stored range, or fails with `OutOfRange`.
-pub(crate) fn stored(v: u64) -> Result<i64, StoreError> {
+pub(crate) fn to_stored(v: u64) -> Result<i64, StoreError> {
     i64::try_from(v).map_err(|_| StoreError::OutOfRange)
 }
 
 /// Checks that a marking's ids fit the store: every id is below `next`, so checking `next` suffices.
-pub(crate) fn check_next(next: Id) -> Result<(), StoreError> {
-    stored(next).map(|_| ())
+pub(crate) fn check_ids_storable(next: Id) -> Result<(), StoreError> {
+    to_stored(next).map(|_| ())
 }

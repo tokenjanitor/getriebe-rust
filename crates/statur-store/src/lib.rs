@@ -2,7 +2,7 @@
 //! store that serves as the oracle in differential tests, and a synchronous driver that runs a process instance.
 //!
 //! The store is part of the shell: it is tested, not proven. Both stores implement [`Store`]; a firing is one call of
-//! [`Store::fire`] and, in the SQLite store, one transaction with a version check (FIRE-001, FIRE-002, STORE-003).
+//! [`Store::fire`] and, in the SQLite store, one transaction with a version check (FIRE-001, STORE-003).
 //!
 //! - `store`: the store interface and its types;
 //! - `sqlite`: the SQLite store;
