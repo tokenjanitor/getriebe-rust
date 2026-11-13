@@ -10,3 +10,20 @@ verified core. The repository is in an early stage.
   systems or internal tooling.
 - Domain vocabulary lives in `GLOSSARY.md` and design decisions in `docs/adr/` (both are created when the first term or
   decision is settled).
+
+## Documentation
+
+- Artifacts: `GLOSSARY.md`, `docs/adr/`, `docs/spec/` (semantics as readable text, every requirement has an id),
+  `docs/constructs.md` (supported and deferred BPMN constructs, deviations, translation scheme per construct) and
+  `docs/architecture.md` (short overview).
+- The formal artifact decides; the prose explains. If they differ, the prose is wrong. `docs/spec/status.md` lists each
+  requirement id with a status (proven, checked, tested, assumed) and where the proof or test lives; CI checks that
+  every id is listed and every proof refers to an id.
+- A feature is done when the spec has an entry, the glossary knows new terms, `docs/constructs.md` names the construct,
+  an ADR exists if the decision is hard to reverse, surprising and a real trade-off, and the status table shows the
+  proof status.
+- The documentation stands on its own: it cites primary sources and links to nothing private.
+- Example models live as files under `examples/` and are compiled (and verified where possible) in CI; the docs show
+  excerpts of those files.
+- A handbook, tutorials and how-tos will be written later, from the implementation. Aim for high quality.
+
