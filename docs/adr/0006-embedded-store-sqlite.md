@@ -3,7 +3,7 @@
 The embedded tier of the store contract is SQLite, linked into the binary through `rusqlite` with its bundled build,
 in WAL mode. One engine process owns a database file, holds an exclusive lock on a lock file beside it (taken on the
 canonical path, apart from the POSIX locks SQLite keeps on the database), and has exactly one writing connection,
-owned by a dedicated store thread. The asynchronous shell sends firing requests to that thread through a bounded
+owned by a dedicated store thread. The shell sends its writes to that thread through a bounded
 queue. The thread runs the net core inside the transaction: it reads the instance, fires, and writes tokens, instance
 data, outbox entries, the journal record and the new version. It may group several firings into one transaction, each
 under its own savepoint, so that one sync commits them all; replies leave only after the commit has returned. Reading

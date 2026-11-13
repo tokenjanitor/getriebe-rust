@@ -1,7 +1,9 @@
 # Requirement status
 
 One row per requirement id. Status values: proven, checked, tested, assumed, open. A row takes the status of its
-weakest part: a requirement that is proven in the net core and tested in the store is tested. An assumed row may name
+weakest part: a requirement that is proven in the net core and tested in the store is tested. A part that is not
+implemented yet is open, so a checked model of the design alone does not make a row checked; the model stays in the
+evidence column until the implementation catches up. An assumed row may name
 tests that exercise our use of the assumption. Evidence names the proof, model or test as a repository path,
 optionally followed by `::item`. `scripts/check-status.sh` (part of every gate) checks that every id in the
 specification is listed here once, that proven, checked and tested rows name existing evidence, and that every id
@@ -11,35 +13,52 @@ names is checked in review.
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|
 | CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::FiringsFormChain |
-| CONC-002 | concurrency.md | checked | models/quint/protocol.qnt::EventuallyResolved |
+| CONC-002 | concurrency.md | open | models/quint/protocol.qnt::EventuallyResolved |
 | CONC-003 | concurrency.md | checked | models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
 | CONC-004 | concurrency.md | open | - |
 | CONC-005 | concurrency.md | open | - |
-| CONC-006 | concurrency.md | checked | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
-| CONC-007 | concurrency.md | checked | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
-| CONC-008 | concurrency.md | checked | models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
-| TIME-001 | concurrency.md | open | - |
+| CONC-006 | concurrency.md | open | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
+| CONC-007 | concurrency.md | open | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
+| CONC-008 | concurrency.md | open | models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
+| CONC-009 | concurrency.md | open | models/quint/protocol.qnt::quiescent |
+| CONC-010 | concurrency.md | open | models/quint/protocol.qnt::EffectHandedOutBeforeFailure |
+| TIME-001 | concurrency.md | open | models/quint/protocol.qnt::TimerNotEarly |
+| TIME-002 | concurrency.md | open | models/quint/protocol.qnt::TimerNotEarly |
+| TIME-003 | concurrency.md | open | - |
 | FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain |
-| FIRE-002 | firing.md | checked | models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
-| FIRE-003 | firing.md | checked | models/quint/protocol.qnt::NothingUncommittedVisible |
-| FIRE-004 | firing.md | tested | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-002 | firing.md | open | models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-003 | firing.md | open | models/quint/protocol.qnt::NothingUncommittedVisible |
+| FIRE-004 | firing.md | open | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::ReplayEqualsMarking |
 | FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible |
-| FIRE-006 | firing.md | checked | models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/protocol.qnt::EventuallyResolved |
-| FIRE-007 | firing.md | checked | models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
-| FIRE-008 | firing.md | checked | models/quint/protocol.qnt::CompleteMeansQuiet |
+| FIRE-006 | firing.md | open | models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/protocol.qnt::EventuallyResolved |
+| FIRE-007 | firing.md | open | models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
+| FIRE-008 | firing.md | open | models/quint/protocol.qnt::CompleteMeansQuiet |
+| FIRE-009 | firing.md | open | models/quint/protocol.qnt::EffectIdStable |
+| FIRE-010 | firing.md | open | - |
+| FIRE-011 | firing.md | open | - |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs |
-| STORE-004 | firing.md | checked | models/quint/protocol.qnt::NothingUncommittedVisible |
-| STORE-005 | firing.md | checked | models/quint/protocol.qnt::NoReplyAfterStoreError |
+| STORE-004 | firing.md | open | models/quint/protocol.qnt::NothingUncommittedVisible |
+| STORE-005 | firing.md | open | models/quint/protocol.qnt::NoReplyAfterStoreError |
 | STORE-006 | firing.md | assumed | crates/statur-store/tests/profile.rs |
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |
+| STORE-009 | firing.md | open | - |
+| STORE-010 | firing.md | open | models/quint/protocol.qnt::AtMostOneResultPerEffect |
+| DATA-001 | data.md | open | - |
+| DATA-002 | data.md | open | - |
+| DATA-003 | data.md | open | - |
+| DATA-004 | data.md | open | - |
 | NET-001 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/rows.rs::lemma_rows_marking, crates/statur-core/tests/net.rs |
 | NET-002 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_enabled_iff_binding, crates/statur-core/src/net.rs::Marking::is_enabled, crates/statur-core/src/net.rs::Marking::lowest_binding, crates/statur-core/tests/net.rs |
 | NET-003 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_effect, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs |
 | NET-004 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_deterministic, crates/statur-core/src/net.rs::lemma_marking_canonical, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
 | NET-005 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
+| NET-006 | net.md | open | - |
+| NET-007 | net.md | open | - |
+| NET-008 | net.md | open | - |
+| NET-009 | net.md | open | - |
 | TRANS-001 | translation.md | open | - |
 | TRANS-002 | translation.md | open | - |
 | TRANS-003 | translation.md | open | - |

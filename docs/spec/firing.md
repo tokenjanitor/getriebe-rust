@@ -1,31 +1,72 @@
 # Firing, durability and recovery
 
 - **FIRE-001** A firing is atomic and runs as one transaction.
-- **FIRE-002** The transaction consumes and produces tokens, writes the instance data, appends outbox entries and a
-  journal record, and checks the version of the process instance.
-- **FIRE-003** Effects requested through the outbox run only after the commit.
+- **FIRE-002** The transaction consumes and produces tokens, writes the instance data, appends the outbox entries of
+  the firing's requests and a journal record, and checks the version of the process instance.
+- **FIRE-003** Effects requested through the outbox run only after the commit, and an attempt is handed out only after
+  its lease has committed.
 - **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking. The journal
   records every change of the marking: each firing and each token written into an inbox place, and each such change
   checks and increments the version.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
 - **FIRE-006** Every committed outbox entry is executed at least once. Recovery is a scan of the outbox; the marking is
   not rebuilt from a log.
-- **FIRE-007** Every effect has a stable id. Its result returns as a token in an inbox place carrying that id; duplicate
-  results and results of stale attempts are dropped.
-- **FIRE-008** A process instance is complete when no token is left and nothing is running. The check happens inside the
-  firing step.
+- **FIRE-007** Every effect has a stable id that all its attempts carry. Its result returns as a token in its result
+  place, or its failure as a token in its failure place, carrying that id; duplicate results and results of stale
+  attempts are dropped.
+- **FIRE-008** A process instance is complete when no token is left and no outbox entry of it is open. The check
+  happens inside the firing step.
+
+## Outbox and inbox
+
+A firing creates one outbox entry per request of the fired transition (NET-007). The net core knows of a request only
+its kind, its inbox places and, for a timer, its duration; the rest belongs to the shell's description of the net. An
+outbox entry holds:
+
+- its id (FIRE-009) and its kind: `effect` or `timer` (`message` follows with messages between instances);
+- its state: open, or closed with an outcome (`result`, `failed` or `fired`);
+- for an effect: the handler that carries it out, its inputs (FIRE-010), its result place and failure place, the names
+  of its result variables, the attempt limit and the lease duration (CONC-008), the current attempt number (0 before
+  the first attempt) and the expiry of the current lease;
+- for a timer: its inbox place and its deadline (NET-008).
+
+A token in an inbox place carries, besides its id and timestamp, the id of the outbox entry it answers. Its journal
+record holds the place, the timestamp, that id and the values written with the token (FIRE-011), so replay rebuilds
+the token and the instance data completely.
+
+- **FIRE-009** The id of an outbox entry is derived from the process instance, the journal position of the firing that
+  created it (the version that firing produced, counted from 1) and the index of its request within that firing
+  (counted from 0). It is unique among the outbox entries of the engine and
+  never reused, and it appears to the outside as text of the form `instance-position-index`, for example `17-42-0`.
+- **FIRE-010** The inputs of an effect are a copy of the instance data variables that its request names, taken after
+  the writes of the firing and stored in the outbox entry. Every attempt of the effect receives the same inputs.
+- **FIRE-011** The transaction that accepts the result of an effect writes the result values into the instance data,
+  under the variable names that the request declares, and the token into the result place; the journal record of the
+  token holds the values. A result whose values fail the check of DATA-002 is dropped like the result of a stale
+  attempt. When the last attempt expires, a failure token without data enters the failure place instead.
 
 ## Store contract
 
-The engine assumes the following from its storage. These are trusted assumptions.
+The net core and the shell assume the following from the store; for them these are trusted assumptions. The embedded
+store establishes STORE-003, STORE-009 and STORE-010 with its own code, checked by tests, and the others by relying on
+SQLite and the platform (see below).
 
 - **STORE-001** A commit is atomic.
 - **STORE-002** A committed transaction survives a crash of the process. In the `durable` profile it also survives a
   crash of the operating system and a power loss, provided the storage device honours flushes.
-- **STORE-003** Writes to one process instance are isolated by a version check: a write with a stale version fails.
-- **STORE-004** A reply to a firing request leaves the store only after the transaction that contains the firing has
-  committed.
+- **STORE-003** Writes to one process instance are isolated. A firing carries the version it was computed on and fails
+  if that version is stale; the other writes (a lease, an answering token) apply to the version current in their own
+  transaction.
+- **STORE-004** A reply to a write (a firing, a lease, an accepted token) leaves the store only after the transaction
+  that contains the write has committed.
 - **STORE-005** An error from a commit or a sync stops the engine: no further replies, recovery at the next start.
+- **STORE-009** Writing a lease is a conditional update of an open effect entry: it moves the entry from attempt `n` to
+  attempt `n + 1` with a new lease expiry only if the entry still has attempt `n`. It changes neither the marking nor
+  the version and appends no journal record.
+- **STORE-010** A token that answers an outbox entry (a result, a failure or a timer token) is accepted only if the
+  entry is open and, for an effect, the token belongs to the current attempt. Accepting writes the token, the data that
+  comes with it and the journal record, increments the version current in the transaction and closes the entry, all in
+  one transaction; otherwise nothing changes.
 
 The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
 [ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:

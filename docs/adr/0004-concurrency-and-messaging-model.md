@@ -10,7 +10,7 @@ consecutive firings runs per turn, and instances take turns.
 Instances communicate only through the outbox and inbox: a message is an outbox entry of the sender, and a delivery
 worker writes it into the receiver's inbox in the receiver's own transaction, at least once and deduplicated by message
 id. External work is handed out with a lease; an expired lease re-issues the work with the same effect id, stale
-results are dropped, and after a bounded number of retries a failure token enters the instance.
+results are dropped, and after a bounded number of attempts a failure token enters the instance.
 
 **Guaranteed:** the total order of firings per instance; consumption in commit order of tokens in the same inbox place;
 messages of one sender to one instance in the sender's order. **Not guaranteed:** a global order, order between
