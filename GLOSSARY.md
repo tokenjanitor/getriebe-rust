@@ -67,3 +67,17 @@ _Avoid_: Event log, history
 **Store contract**:
 The guarantees the engine assumes from its storage: atomic commit, durability and isolation per process instance through a version check.
 _Avoid_: Persistence layer
+
+### Verification
+
+**Net core**:
+The pure part of the engine that computes a firing: from a marking, a transition and inbox tokens it derives the new marking, the outbox entries and the journal record. It is proven.
+_Avoid_: Kernel (reserved for the proof checker of a prover), core (alone, ambiguous with the supported constructs)
+
+**Shell**:
+The part of the engine around the net core that talks to the outside world: store access, the transaction of a firing, effects, timers, workers and message delivery. It is tested, not proven.
+_Avoid_: Runtime, wrapper, host
+
+**Protocol model**:
+An abstract model of how shell, store, workers and crashes interact over time, checked by a model checker against the durability and ordering guarantees.
+_Avoid_: Specification (alone), TLA model

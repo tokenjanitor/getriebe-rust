@@ -18,10 +18,11 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 
 ## Parts
 
-- **Net core:** marking, enabling, firing. Pure, synchronous, the part that is proven.
+- **Net core:** marking, enabling, firing. Pure, synchronous, the part that is proven (Rust with Verus, see
+  [ADR 0005](adr/0005-verification-approach.md)).
 - **Store:** satisfies the store contract (see [spec](spec/firing.md)). An embedded implementation comes first.
 - **Shell:** asynchronous input and output (workers, timer service, delivery of messages between instances). Not proven,
-  tested.
+  tested; a protocol model in Quint checks its interplay with the store and crashes.
 - **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
