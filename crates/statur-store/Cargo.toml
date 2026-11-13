@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rusqlite.workspace = true
+statur-core = { path = "../statur-core" }
 
 [lints]
 workspace = true

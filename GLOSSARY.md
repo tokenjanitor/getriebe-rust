@@ -21,6 +21,9 @@ A unit of control flow in a place. A token carries an identity, so that tokens o
 The distribution of tokens over the places of a net at one moment: a map from places to the tokens they hold.
 _Avoid_: State
 
+**Binding**:
+The tokens a firing consumes, named by their ids, for each input place. A firing is determined by the marking, the transition and its binding.
+
 **Firing**:
 One execution of an enabled transition. A firing is atomic and runs as one transaction.
 _Avoid_: Step, tick
@@ -64,11 +67,23 @@ _Avoid_: Side task, callback
 The record of fired transitions with their bindings, written in the firing's transaction and used for audit.
 _Avoid_: Event log, history
 
+**Model store**:
+An in-memory implementation of the store interface, written independently of the embedded store and used as the oracle in differential and crash tests.
+_Avoid_: Mock, fake
+
+**Durability profile**:
+The configured trade-off between durability and speed of the embedded store: `durable` survives a power loss, `dev` only a process crash.
+_Avoid_: Mode
+
 **Store contract**:
 The guarantees the engine assumes from its storage: atomic commit, durability and isolation per process instance through a version check.
 _Avoid_: Persistence layer
 
 ### Verification
+
+**Driver**:
+The synchronous loop of the first milestone that runs a process instance through the store: it loads the instance, chooses the lowest enabled transition with the lowest token ids, fires it, and repeats until nothing is enabled. It also checks stored instances and finishes unfinished ones at start.
+_Avoid_: Runner, engine (the whole system)
 
 **Net core**:
 The pure part of the engine that computes a firing: from a marking, a transition and inbox tokens it derives the new marking, the outbox entries and the journal record. It is proven.
