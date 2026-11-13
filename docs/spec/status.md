@@ -10,28 +10,28 @@ names is checked in review.
 
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|
-| CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs |
-| CONC-002 | concurrency.md | open | - |
-| CONC-003 | concurrency.md | open | - |
+| CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::FiringsFormChain |
+| CONC-002 | concurrency.md | checked | models/quint/protocol.qnt::EventuallyResolved |
+| CONC-003 | concurrency.md | checked | models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
 | CONC-004 | concurrency.md | open | - |
 | CONC-005 | concurrency.md | open | - |
-| CONC-006 | concurrency.md | open | - |
-| CONC-007 | concurrency.md | open | - |
-| CONC-008 | concurrency.md | open | - |
+| CONC-006 | concurrency.md | checked | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
+| CONC-007 | concurrency.md | checked | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
+| CONC-008 | concurrency.md | checked | models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
 | TIME-001 | concurrency.md | open | - |
-| FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
-| FIRE-002 | firing.md | open | - |
-| FIRE-003 | firing.md | open | - |
-| FIRE-004 | firing.md | tested | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs |
-| FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs |
-| FIRE-006 | firing.md | open | - |
-| FIRE-007 | firing.md | open | - |
-| FIRE-008 | firing.md | open | - |
+| FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain |
+| FIRE-002 | firing.md | checked | models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-003 | firing.md | checked | models/quint/protocol.qnt::NothingUncommittedVisible |
+| FIRE-004 | firing.md | tested | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible |
+| FIRE-006 | firing.md | checked | models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/protocol.qnt::EventuallyResolved |
+| FIRE-007 | firing.md | checked | models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
+| FIRE-008 | firing.md | checked | models/quint/protocol.qnt::CompleteMeansQuiet |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs |
-| STORE-004 | firing.md | open | - |
-| STORE-005 | firing.md | open | - |
+| STORE-004 | firing.md | checked | models/quint/protocol.qnt::NothingUncommittedVisible |
+| STORE-005 | firing.md | checked | models/quint/protocol.qnt::NoReplyAfterStoreError |
 | STORE-006 | firing.md | assumed | crates/statur-store/tests/profile.rs |
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |

@@ -21,3 +21,12 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   keep their name, but facts about them must be repeated in the invariant.
 - **`use_type_invariant` needs a tracked or exec value.** A `proof fn` that relies on a type invariant takes its
   argument as `tracked`; exec values can be passed there.
+- **`quint compile --target=tlaplus` emits only what `init`, `step` and `--invariant` reach.** Without
+  `--invariant`, TLC reports the invariant as undefined. The output also needs the `Apalache` and `Variants` modules
+  from the Apalache jar and starts with server log lines; `models/quint/check.sh` handles all three.
+- **TLC's `-deadlock` flag turns the deadlock check off.** The protocol model relies on the deadlock check for its
+  terminal states; `check.sh` passes `-deadlock` only for mutants that must violate an invariant.
+- **In a Quint `run`, a step after `A.fail()` sees no state.** Put `.fail()` last in a run, or test enabledness with
+  a predicate in `.expect`.
+- **A mutant that cannot occur in a configuration passes silently.** Check that each mutant is detected; for example
+  `consume_any` needs two tokens in one inbox place, which only the `messages` configuration produces.

@@ -12,6 +12,7 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 | `crates/statur-store` | store: embedded SQLite store and in-memory model store |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
+| `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |
 | `scripts/` | gates and checks |
 
 ## Development
@@ -34,6 +35,10 @@ Commands, run from any directory:
 
 Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run outside the gates with
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.
+
+The protocol model has its own checks, outside the gates for now: `models/quint/check.sh quick` (type check,
+scenarios, simulation, mutants; about a minute) and `models/quint/check.sh full` (Apalache, TLC and mutants under TLC;
+about two hours). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
 
 Budgets assume a warm build cache; the gates print their times and warn when a budget is exceeded. The first run
 downloads and builds the dependencies and takes longer.

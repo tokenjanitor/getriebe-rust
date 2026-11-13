@@ -1,0 +1,4 @@
+node_modules/
+.tools/
+_tlc/
+_apalache-out/

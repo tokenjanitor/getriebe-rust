@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Generate mutants.qnt: one module per mutation in mutations.txt, for the
+configuration named in the file."""
+import re
+import sys
+from pathlib import Path
+
+here = Path(__file__).parent
+configs = dict(re.findall(
+    r'module (\w+) \{\n(  import protocol\(.*?\)\.\* from "\./protocol")\n\}',
+    (here / "checks.qnt").read_text(), re.S))
+
+out = [
+    "// -*- mode: Bluespec; -*-",
+    "/**",
+    " * Mutants of the protocol model: each module enables one deliberate defect.",
+    " * mutations.txt names the property each one must violate; check.sh runs them.",
+    " * Generated from checks.qnt and mutations.txt by gen-mutants.py; do not edit.",
+    " */",
+]
+for line in (here / "mutations.txt").read_text().splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    name, _expected, config = line.split()
+    body = configs[config].replace("BUGS = Set()", f'BUGS = Set("{name}")')
+    out.append(f"\nmodule {config}_{name} {{\n{body}\n}}")
+text = "\n".join(out) + "\n"
+if "--stdout" in sys.argv:
+    sys.stdout.write(text)
+else:
+    (here / "mutants.qnt").write_text(text)
