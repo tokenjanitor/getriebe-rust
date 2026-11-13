@@ -8,20 +8,20 @@ that every id mentioned in a proof, test or document is defined.
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|
 | CONC-001 | concurrency.md | checked | models/quint/protocol.qnt::FiringsFormChain |
-| CONC-002 | concurrency.md | checked | models/quint/protocol.qnt::quiescent |
-| CONC-003 | concurrency.md | checked | models/quint/protocol.qnt::enabledFirings |
+| CONC-002 | concurrency.md | checked | models/quint/protocol.qnt::EventuallyResolved |
+| CONC-003 | concurrency.md | checked | models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
 | CONC-004 | concurrency.md | open | - |
 | CONC-005 | concurrency.md | open | - |
-| CONC-006 | concurrency.md | checked | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent |
+| CONC-006 | concurrency.md | checked | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-007 | concurrency.md | checked | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
-| CONC-008 | concurrency.md | checked | models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::quiescent |
-| TIME-001 | concurrency.md | checked | models/quint/protocol.qnt::TimerNotEarly |
+| CONC-008 | concurrency.md | checked | models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
+| TIME-001 | concurrency.md | open | - |
 | FIRE-001 | firing.md | checked | models/quint/protocol.qnt::FiringsFormChain |
-| FIRE-002 | firing.md | checked | models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-002 | firing.md | checked | models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
 | FIRE-003 | firing.md | checked | models/quint/protocol.qnt::NothingUncommittedVisible |
-| FIRE-004 | firing.md | checked | models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-004 | firing.md | open | - |
 | FIRE-005 | firing.md | checked | models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible |
-| FIRE-006 | firing.md | checked | models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::quiescent |
+| FIRE-006 | firing.md | checked | models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EventuallyResolved |
 | FIRE-007 | firing.md | checked | models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-008 | firing.md | checked | models/quint/protocol.qnt::CompleteMeansQuiet |
 | STORE-001 | firing.md | assumed | - |

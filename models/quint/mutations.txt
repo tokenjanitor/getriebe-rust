@@ -17,3 +17,7 @@ close_before_deliver      OutboxEntryRecoverable      messages
 no_dedup                  MessagesOnceInSenderOrder   messages
 no_order_check            MessagesOnceInSenderOrder   messages
 no_restart_scan           terminal                    messages
+reply_before_commit       NothingUncommittedVisible   effects
+dispatch_before_lease     NothingUncommittedVisible   effects
+check_then_clear          terminal                    effects
+discard_on_conflict       terminal                    effects

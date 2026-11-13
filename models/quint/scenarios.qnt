@@ -47,6 +47,7 @@ module scenarios {
     init
       .then(fire("a", "effect", ""))
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .then(report(a0, 1))
       .then(fire("a", "consume", "results"))
       .then(fire("a", "complete", ""))
@@ -54,7 +55,7 @@ module scenarios {
         Safety,
         db.store.get("a").m.done,
         answers(a0).size() == 1,
-        ghost.replies == Set(("a", 1), ("a", 3), ("a", 4)),
+        ghost.replies.map(r => r._2) == Set(1, 3, 4),
       })
 
   /// 2. Crash between the commit and the dispatch: the request is not
@@ -67,6 +68,7 @@ module scenarios {
       .then(crash)
       .expect(shell.workers.get(1).phase == "idle")
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .then(report(a0, 1))
       .expect(and {
         Safety,
@@ -82,9 +84,11 @@ module scenarios {
     init
       .then(fire("a", "effect", ""))
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .then(tick)
       .then(tick)
       .then(expire(a0))
+      .then(dispatch(a0, 2))
       .then(report(a0, 1))
       .expect(and { Safety, results("a") == List(), db.outbox.get(a0).open })
       .then(report(a0, 2))
@@ -95,11 +99,26 @@ module scenarios {
         env.issued == Set((a0, 1), (a0, 2)),
       })
 
+  /// 3b. Crash after the lease is written but before the effect is handed out:
+  ///     the lease expires, the effect is handed out again with the same id.
+  run crashBeforeHandOutTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(crash)
+      .expect(shell.toDispatch == Set() and shell.watched.contains(a0))
+      .then(tick).then(tick)
+      .then(expire(a0))
+      .then(dispatch(a0, 2))
+      .then(report(a0, 2))
+      .expect(and { Safety, results("a").length() == 1, env.issued == Set((a0, 2)) })
+
   /// 4. The same attempt reports twice: the second report is dropped.
   run duplicateReportTest =
     init
       .then(fire("a", "effect", ""))
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .then(report(a0, 1))
       .then(report(a0, 1))
       .expect(and { Safety, answers(a0).size() == 1 })
@@ -110,6 +129,7 @@ module scenarios {
     init
       .then(fire("a", "effect", ""))
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .then(tick).then(tick)
       .then(expire(a0))
       .then(tick).then(tick)
@@ -188,6 +208,7 @@ module scenarios {
       .expect(shell.halted)
       .then(crash)
       .then(issue(a0))
+      .then(dispatch(a0, 1))
       .expect(and { Safety, ghost.replies == Set(), db.store.get("a").version == 1 })
 
   run storeErrorHaltsDispatchTest =

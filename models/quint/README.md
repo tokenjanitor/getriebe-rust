@@ -31,11 +31,15 @@ The model describes the design, not the Rust code. Model-based tests (below) con
 - **Shell workers.** Several workers may read, compute and commit firings at the same time, also on the same
   instance. The queue per instance is not assumed; the version check is the safety net (CONC-001, CONC-002).
 - **Group commit** is not modelled separately. A batch of firings under savepoints is, for these guarantees, a sequence
-  of atomic commits, provided replies and dispatches wait for the commit. The model checks exactly that: replies and
-  dispatches read durable state only.
-- **Leases** live at the outbox entry (attempt number, expiry). Handing out and re-issuing an effect updates the entry
-  without changing the instance version. External workers run outside the engine, survive its crashes, may hang, and
-  may report late or twice.
+  of atomic commits, provided replies and dispatches wait for the commit. The model checks exactly that: a reply must
+  match the durable journal record of its firing, and an attempt may be handed out only when its lease is durable.
+- **Ready hints** tell the shell which instances may have work; the marking is the truth. A worker that finds nothing
+  to fire clears the hint first and then reads the instance again, so a token written in between cannot be missed.
+  Every write of an inbox token sets the hint. The periodic scan that ADR 0004 adds as a safety net is deliberately
+  not modelled: the hint protocol and the scan at restart must suffice on their own.
+- **Leases** live at the outbox entry (attempt number, expiry). Writing a lease is a store transaction that updates the
+  entry without changing the instance version; handing the attempt to an external worker is a separate, later step.
+  External workers run outside the engine, survive its crashes, may hang, and may report late or twice.
 - **Results** are written by one transaction of the owning instance that adds the token and closes the entry, only for
   an open entry and the current attempt. After the last expired attempt a failure token is written instead.
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
@@ -43,8 +47,9 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable.
 - **Time** is a global clock that advances only while a lease or timer is pending. Only the timer service and lease
   expiry read it, never a firing (TIME-001).
-- **Crashes** may happen at any point, a bounded number of times. A crash loses all volatile state (computed firings,
-  ready hints, watched leases, pending closes); the restart scans the outbox and the instances. A commit or sync error
+- **Crashes** may happen between any two steps, a bounded number of times; each step is one store transaction or one
+  hand-off to the outside. A crash loses all volatile state (computed firings, ready hints, watched leases, leases not
+  yet handed out, pending closes); the restart scans the outbox and the instances. A commit or sync error
   has an unknown outcome (the transaction is durable or lost) and stops the engine until the restart (STORE-005).
 - **Ghost state** (not part of the system) records every committed journal record, the replies and the attempts handed
   to external workers.
@@ -61,10 +66,10 @@ Invariants, checked in every reachable state:
 |---|---|---|
 | `FiringsFormChain` | The writes to each instance form a chain: the k-th journal record was computed on version k, and the version counts the records. | CONC-001, STORE-003, FIRE-001 |
 | `NoCommittedFiringLost` | The durable journal of each instance always equals everything ever committed to it, also after crashes. | FIRE-005 |
-| `NothingUncommittedVisible` | Every reply and every effect handed out refers to a durable commit. | FIRE-003, FIRE-005, STORE-004 |
+| `NothingUncommittedVisible` | Every reply matches the durable journal record of the firing it answers; every attempt handed to a worker has a durable effect and lease. | FIRE-003, FIRE-005, STORE-004 |
 | `NoReplyAfterStoreError` | No reply and no dispatch between a store error and the restart. | STORE-005 |
-| `ReplayEqualsMarking` | Replaying the durable journal from the initial marking yields the marking. | FIRE-004, FIRE-002 |
-| `OutboxEntryRecoverable` | No durable outbox entry is orphaned: an open effect is not handed out yet, or its current attempt is with a worker and the shell watches the lease; a closed entry has arrived where it belongs. | FIRE-006 |
+| `ReplayEqualsMarking` | Replaying the durable journal from the initial marking yields the marking. | FIRE-002, FIRE-004 |
+| `OutboxEntryRecoverable` | No durable outbox entry is orphaned: an open effect has no lease yet, or the shell watches its lease; a closed entry has arrived where it belongs. | FIRE-006 |
 | `EffectIdStable` | Every effect id comes from exactly one firing, and every attempt uses that id. | FIRE-007, CONC-008 |
 | `AtMostOneResultPerEffect` | At most one result or failure token per effect, from the attempt that was current when it was accepted. | FIRE-007 |
 | `AttemptsBounded` | No effect is handed out more than `MAX_ATTEMPTS` times. | CONC-008 |
@@ -75,13 +80,29 @@ Invariants, checked in every reachable state:
 
 `Safety` is their conjunction.
 
-**Terminal states.** The action `quiescent` stutters only in a *resolved* state: every outbox entry is closed, every
-inbox place is empty, no worker holds a firing or a reply, nothing waits to be closed. Every run of the model is finite
-(budgets, bounded crashes, and a clock that stops when nothing is pending), so a state in which nothing else is enabled
-and that is not resolved is a deadlock, and TLC reports it. This checks, under weak fairness of the whole next-state
-relation, that every committed outbox entry is eventually carried out and closed, that every inbox token is eventually
-consumed even after a lost ready hint, and that a firing that failed the version check is retried (FIRE-006, CONC-002,
-CONC-006, CONC-008).
+What the invariants rest on: in the model the store survives every crash by assumption (STORE-002), so
+`NoCommittedFiringLost` checks that no protocol step, such as recovery, discards or rewrites committed state.
+`ReplayEqualsMarking` uses the same transition function for commit and replay, so it checks that every write path is
+journaled; that replay itself is correct is a property of the net core, proven there. `TimerNotEarly` checks the timer
+service; the other parts of TIME-001 (injected clock, no clock read on the firing path) hold by construction of the
+model and are left to tests of the shell.
+
+**Liveness.** A state is *resolved* when every outbox entry is closed, every inbox place is empty, no worker holds a
+firing, a reply or a check, and nothing waits to be handed out or closed. Two checks, both by TLC:
+
+- `EventuallyResolved`: under weak fairness of the next-state relation, every run reaches a resolved state and stays
+  there. This rules out runs that get stuck and runs that cycle forever.
+- Terminal states: the action `quiescent` stutters only in a resolved state, so a state in which nothing else is
+  enabled and that is not resolved is a deadlock, which TLC reports with a short counterexample.
+
+Together they check that every committed outbox entry is eventually carried out and closed, that every inbox token is
+eventually consumed even after a lost ready hint, and that a firing that failed the version check is retried
+(FIRE-006, CONC-002, CONC-006, CONC-008).
+
+**Coverage.** The exhaustive TLC runs use two small configurations: `effects` (one instance, two shell workers, an
+effect and a timer) and `messages` (two instances exchanging messages, one shell worker). Interleavings that need both
+at once, such as an effect result racing a message delivery on the same instance, or two shell workers with messages,
+are covered only by simulation and by short Apalache runs.
 
 ## Mutations
 
@@ -107,13 +128,17 @@ named property to fail.
 | `no_dedup` | duplicate messages are accepted again | `MessagesOnceInSenderOrder` |
 | `no_order_check` | messages accepted ahead of their sequence number | `MessagesOnceInSenderOrder` |
 | `no_restart_scan` | the restart relies on ready hints and does not scan the instances (wake-up race) | terminal state |
+| `check_then_clear` | a worker reads the instance and clears its hint afterwards (lost wake-up) | terminal state |
+| `discard_on_conflict` | a firing that fails the version check is dropped instead of retried | terminal state |
+| `reply_before_commit` | the request is answered before the commit | `NothingUncommittedVisible` |
+| `dispatch_before_lease` | an attempt is handed out before its lease is durable | `NothingUncommittedVisible` |
 
 ## Scenarios
 
 [scenarios.qnt](scenarios.qnt) holds fixed runs for known failure patterns, several after the races that the
 [Belay](https://repo.hex.pm/preview/belay/2.0.0/verify/README.md) workflow engine models in TLA+: the happy path; a
-crash between commit and dispatch (durable step replay); a zombie worker whose expired attempt reports after the
-re-issue; a duplicate report; retries exhausted; a version conflict between two shell workers; a message delivered
+crash between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is
+handed out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a version conflict between two shell workers; a message delivered
 twice after a crash; two messages of one sender delivered in reverse order; a wake-up race in which the ready hint is
 lost; a store error with either outcome; a timer that fires once and not early.
 
@@ -122,14 +147,14 @@ lost; a store error with either outcome; a timer that fires once and not early.
 ```bash
 npm ci
 ./check.sh quick      # type check, scenarios, simulation, mutants in the simulator
-./check.sh full       # Apalache, TLC with terminal states, mutants under TLC
+./check.sh full       # Apalache, TLC with liveness and terminal states, mutants under TLC
 ```
 
 Tools, used at development time only: Quint 0.33.1 (pinned in `package.json`), Apalache (downloaded by Quint, 0.62.4
 for this Quint version), TLC from `tla2tools.jar` 1.7.4 (downloaded and checksummed by `check.sh`), Java 17 or later
-for Apalache and TLC.
+for Apalache and TLC; the scripts also use python3, curl, unzip and shasum or sha256sum.
 
-`quick` is meant for the merge gate (under a minute). `full` is meant for nightly runs.
+`quick` is meant for the merge gate (about a minute). `full` is meant for nightly runs.
 
 ## Results
 
@@ -138,13 +163,13 @@ table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios` | 17 of 17 pass |
+| scenarios (`quint test`) | `scenarios` | 18 of 18 pass |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages` | no violation of `Safety` |
-| TLC, exhaustive, invariants and terminal states | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 7,562,955 distinct states, depth 36, 2.5 min |
-| TLC, exhaustive, invariants and terminal states | `messages`: two instances, two messages in each direction, one crash, one store error | no error; 42,580,291 distinct states, depth 46, 18 min |
-| Apalache, bounded | `effects` and `full`, 4 steps | no violation of `Safety`; 6 steps of `effects` take more than 10 min |
-| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 16 of 16 invariant mutants detected, also with seeds 2 to 5 (`no_restart_scan` needs TLC) |
-| mutants, TLC | as named in `mutations.txt` | 17 of 17 detected; counterexamples of 2 to 11 states |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 14,250,827 distinct states, depth 39, 32 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 44,057,567 distinct states, depth 48, 23 min |
+| Apalache, bounded | `effects` and `full`, 4 steps | no violation of `Safety`, 3 min; 6 steps of `effects` take more than 10 min |
+| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 18 of 18 invariant mutants detected, also with seeds 2 to 5; the three terminal-state mutants need TLC |
+| mutants, TLC | as named in `mutations.txt` | 21 of 21 detected; counterexamples of 2 to 16 states |
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.

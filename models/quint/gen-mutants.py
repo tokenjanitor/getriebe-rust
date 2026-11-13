@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate mutants.qnt: one module per mutation in mutations.txt, for the
-configuration `full` and for the configuration named in the file."""
+configuration named in the file."""
 import re
+import sys
 from pathlib import Path
 
 here = Path(__file__).parent
@@ -22,7 +23,10 @@ for line in (here / "mutations.txt").read_text().splitlines():
     if not line or line.startswith("#"):
         continue
     name, _expected, config = line.split()
-    for base in ("full", config):
-        body = configs[base].replace("BUGS = Set()", f'BUGS = Set("{name}")')
-        out.append(f"\nmodule {base}_{name} {{\n{body}\n}}")
-(here / "mutants.qnt").write_text("\n".join(out) + "\n")
+    body = configs[config].replace("BUGS = Set()", f'BUGS = Set("{name}")')
+    out.append(f"\nmodule {config}_{name} {{\n{body}\n}}")
+text = "\n".join(out) + "\n"
+if "--stdout" in sys.argv:
+    sys.stdout.write(text)
+else:
+    (here / "mutants.qnt").write_text(text)

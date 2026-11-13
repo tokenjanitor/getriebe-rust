@@ -107,7 +107,8 @@ module protocol {
     leaseUntil: int, // effects: the lease expires when the clock passes it
   }
 
-  /// A shell worker: idle, holding a computed firing, or about to reply.
+  /// A shell worker: idle, holding a computed firing, about to reply, or
+  /// checking whether an instance whose hint it cleared has work after all.
   type Worker = { phase: str, inst: str, firing: JournalRecord, version: int }
 
   /// Durable state: survives every crash.
@@ -118,6 +119,7 @@ module protocol {
     workers: int -> Worker,
     ready: Set[str],          // hints "instance has work"; the marking is the truth
     watched: Set[Id],         // leased entries whose expiry the shell watches
+    toDispatch: Set[(Id, int)], // durable leases not yet handed to a worker
     toClose: Set[(Id, str)],  // delivered messages whose sender entry is still open
     inFlight: Set[Id],        // only for the mutant close_before_deliver
     halted: bool,             // after a store error, until the restart
@@ -133,7 +135,7 @@ module protocol {
   /// Ghost state for the properties; not part of the system.
   type Ghost = {
     history: str -> List[JournalRecord], // every record ever committed, per instance
-    replies: Set[(str, int)],  // replies to firing requests: instance, version
+    replies: Set[(str, int, JournalRecord)], // replies: instance, version, the firing
     crashes: int,
     storeErrors: int,
     errorSinceRestart: bool,
@@ -296,6 +298,7 @@ module protocol {
       workers: WORKERS.mapBy(w => idle),
       ready: INSTANCES,
       watched: Set(),
+      toDispatch: Set(),
       toClose: Set(),
       inFlight: Set(),
       halted: false,
@@ -322,23 +325,50 @@ module protocol {
     shell.ready.contains(i),
     enabledFirings(i).contains(f),
     db' = db,
-    shell' = { ...shell, workers: shell.workers.set(w, { phase: "fired", inst: i, firing: f, version: -1 }) },
-    // Defect: hand the effect to an external worker before the commit.
+    // Defect reply_before_commit: answer the request before the commit.
+    shell' = { ...shell,
+               workers: shell.workers.set(w,
+                 if (bug("reply_before_commit")) { phase: "replying", inst: i, firing: f, version: f.base + 1 }
+                 else { phase: "fired", inst: i, firing: f, version: -1 }) },
+    // Defect dispatch_before_commit: hand the effect to a worker before the commit.
     env' = if (bug("dispatch_before_commit") and f.kind == "effect")
              { ...env, issued: env.issued.union(Set((f.entry, 1))) }
            else env,
     ghost' = ghost,
   }
 
-  /// A ready hint is dropped when the instance has nothing to fire.
-  action dropHint(i: str): bool = all {
+  /// A worker that finds nothing to fire for instance `i` clears its hint and
+  /// then reads the instance again; if work arrived in between, it sets the
+  /// hint again. Clearing first closes the window in which a token written
+  /// between the read and the clearing would leave the instance without a hint.
+  action clearHint(w: int, i: str): bool = all {
     not(shell.halted),
+    shell.workers.get(w).phase == "idle",
     shell.ready.contains(i),
     enabledFirings(i) == Set(),
     db' = db,
-    shell' = { ...shell, ready: shell.ready.exclude(Set(i)) },
+    shell' = { ...shell,
+               // Defect check_then_clear: keep the hint now, clear it in the second step.
+               ready: if (bug("check_then_clear")) shell.ready else shell.ready.exclude(Set(i)),
+               workers: shell.workers.set(w, { ...idle, phase: "checking", inst: i }) },
     env' = env,
     ghost' = ghost,
+  }
+
+  action recheck(w: int): bool = {
+    val i = shell.workers.get(w).inst
+    all {
+      not(shell.halted),
+      shell.workers.get(w).phase == "checking",
+      db' = db,
+      shell' = { ...shell,
+                 ready: if (bug("check_then_clear")) shell.ready.exclude(Set(i))
+                        else if (enabledFirings(i) != Set()) shell.ready.union(Set(i))
+                        else shell.ready,
+                 workers: shell.workers.set(w, idle) },
+      env' = env,
+      ghost' = ghost,
+    }
   }
 
   /// Worker `w` commits its firing. `err` is "none", or a commit or sync error
@@ -365,7 +395,11 @@ module protocol {
       if (err == "none") all {
         // A conflict sends the worker back; the instance stays ready, so the
         // firing is retried on the new version (CONC-002).
-        shell' = { ...shell, workers: shell.workers.set(w, if (versionOk) replying else idle) },
+        shell' = { ...shell,
+                   workers: shell.workers.set(w, if (versionOk) replying else idle),
+                   // Defect discard_on_conflict: drop the work instead of retrying it.
+                   ready: if (not(versionOk) and bug("discard_on_conflict")) shell.ready.exclude(Set(i))
+                          else shell.ready },
         ghost' = { ...ghost, history: if (applied) ghost.history.setBy(i, h => h.append(r)) else ghost.history },
       } else all {
         shell' = { ...shell,
@@ -388,25 +422,46 @@ module protocol {
       db' = db,
       shell' = { ...shell, workers: shell.workers.set(w, idle) },
       env' = env,
-      ghost' = markVisible({ ...ghost, replies: ghost.replies.union(Set((wk.inst, wk.version))) }),
+      ghost' = markVisible({ ...ghost, replies: ghost.replies.union(Set((wk.inst, wk.version, wk.firing))) }),
     }
   }
 
   // ---------------------------------------------------------------------------
   // Effects: leases, external workers, results (FIRE-006, FIRE-007, CONC-008)
 
-  /// The shell hands an effect that was never handed out to an external worker
-  /// with a lease. It reads the durable outbox, so this is also the outbox scan.
+  /// The shell writes a lease for an effect that was never handed out. It reads
+  /// the durable outbox, so this is also the outbox scan. The effect is handed
+  /// to a worker in a second step, after the lease is durable.
   action issue(id: Id): bool = {
     val e = entryOf(id)
     all {
       not(shell.halted),
       e.kind == "effect", e.open, e.attempt == 0,
-      db' = { ...db, outbox: db.outbox.set(id, { ...e, attempt: 1, leaseUntil: env.now + LEASE }) },
-      shell' = { ...shell, watched: shell.watched.union(Set(id)) },
-      env' = { ...env, issued: env.issued.union(Set((id, 1))) },
-      ghost' = markVisible(ghost),
+      if (bug("dispatch_before_lease")) all {
+        // Defect: hand the effect out first; the lease is not written yet.
+        db' = db,
+        shell' = shell,
+        env' = { ...env, issued: env.issued.union(Set((id, 1))) },
+        ghost' = markVisible(ghost),
+      } else all {
+        db' = { ...db, outbox: db.outbox.set(id, { ...e, attempt: 1, leaseUntil: env.now + LEASE }) },
+        shell' = { ...shell,
+                   watched: shell.watched.union(Set(id)),
+                   toDispatch: shell.toDispatch.union(Set((id, 1))) },
+        env' = env,
+        ghost' = ghost,
+      },
     }
+  }
+
+  /// The shell hands attempt `a` of an effect to an external worker.
+  action dispatch(id: Id, a: int): bool = all {
+    not(shell.halted),
+    shell.toDispatch.contains((id, a)),
+    db' = db,
+    shell' = { ...shell, toDispatch: shell.toDispatch.exclude(Set((id, a))) },
+    env' = { ...env, issued: env.issued.union(Set((id, a))) },
+    ghost' = markVisible(ghost),
   }
 
   /// A lease has expired: hand the effect out again with the same id, or, after
@@ -425,9 +480,9 @@ module protocol {
       shell.watched.contains(id),
       if (retry) all {
         db' = { ...db, outbox: db.outbox.set(id, { ...e, attempt: e.attempt + 1, leaseUntil: env.now + LEASE }) },
-        shell' = shell,
-        env' = { ...env, issued: env.issued.union(Set((issuedId, e.attempt + 1))) },
-        ghost' = markVisible(ghost),
+        shell' = { ...shell, toDispatch: shell.toDispatch.union(Set((issuedId, e.attempt + 1))) },
+        env' = env,
+        ghost' = ghost,
       } else all {
         db' = { store: written._1, outbox: closeEntry(id, "failed") },
         shell' = { ...shell, watched: shell.watched.exclude(Set(id)), ready: shell.ready.union(Set(o)) },
@@ -591,6 +646,7 @@ module protocol {
         workers: WORKERS.mapBy(w => idle),
         ready: if (bug("no_restart_scan")) Set() else INSTANCES.filter(i => enabledFirings(i) != Set()),
         watched: if (bug("restart_skips_leased")) Set() else leased,
+        toDispatch: Set(),
         toClose: Set(),
         inFlight: Set(),
         halted: false,
@@ -610,7 +666,8 @@ module protocol {
     INSTANCES.forall(i => PLACES.forall(p => db.store.get(i).m.inbox.get(p).length() == 0))
   val noWorkInProgress: bool =
     WORKERS.forall(w => shell.workers.get(w).phase == "idle")
-      and shell.toClose == Set() and shell.inFlight == Set() and not(shell.halted)
+      and shell.toClose == Set() and shell.inFlight == Set() and shell.toDispatch == Set()
+      and not(shell.halted)
 
   /// Everything committed has been carried out and answered.
   val resolved: bool = allEntriesClosed and allInboxesEmpty and noWorkInProgress
@@ -631,8 +688,11 @@ module protocol {
     nondet i = INSTANCES.oneOf()
     nondet f = enabledFirings(i).oneOf()
     begin(w, i, f),
+    nondet w = WORKERS.oneOf()
     nondet i = INSTANCES.oneOf()
-    dropHint(i),
+    clearHint(w, i),
+    nondet w = WORKERS.oneOf()
+    recheck(w),
     nondet w = WORKERS.oneOf()
     nondet err = ERRORS.oneOf()
     commit(w, err),
@@ -640,6 +700,8 @@ module protocol {
     reply(w),
     nondet id = db.outbox.keys().oneOf()
     issue(id),
+    nondet k = shell.toDispatch.oneOf()
+    dispatch(k._1, k._2),
     nondet id = db.outbox.keys().oneOf()
     expire(id),
     nondet k = env.issued.oneOf()
@@ -679,11 +741,15 @@ module protocol {
   /// FIRE-005: the durable journal always equals everything ever committed.
   val NoCommittedFiringLost: bool = INSTANCES.forall(i => journalOf(i) == ghost.history.get(i))
 
-  /// FIRE-003, FIRE-005, STORE-004: replies and dispatches refer to durable
-  /// commits only.
+  /// FIRE-003, FIRE-005, STORE-004: a reply refers to the durable journal
+  /// record of exactly the firing it answers, and an attempt is handed to a
+  /// worker only after its effect and its lease are durable.
   val NothingUncommittedVisible: bool = and {
-    ghost.replies.forall(r => 1 <= r._2 and r._2 <= db.store.get(r._1).version),
-    env.issued.forall(k => db.outbox.keys().contains(k._1)),
+    ghost.replies.forall(r => {
+      val j = journalOf(r._1)
+      1 <= r._2 and r._2 <= j.length() and j[r._2 - 1] == r._3
+    }),
+    env.issued.forall(k => db.outbox.keys().contains(k._1) and db.outbox.get(k._1).attempt >= k._2),
   }
 
   /// STORE-005: no reply and no dispatch between a store error and the restart.
@@ -692,14 +758,14 @@ module protocol {
   /// FIRE-004, FIRE-002: replaying the durable journal yields the marking.
   val ReplayEqualsMarking: bool = INSTANCES.forall(i => replay(i, journalOf(i)) == db.store.get(i).m)
 
-  /// FIRE-006: no durable outbox entry is orphaned. An open effect is either
-  /// not handed out yet (the scan finds it) or its current attempt is with an
-  /// external worker and the shell watches the lease. A closed entry has
-  /// arrived where it belongs.
+  /// FIRE-006: no durable outbox entry is orphaned. An open effect either has
+  /// no lease yet (the scan finds it) or the shell watches its lease, so a lost
+  /// or hanging attempt is handed out again. A closed entry has arrived where it
+  /// belongs.
   val OutboxEntryRecoverable: bool = db.outbox.keys().forall(id => {
     val e = db.outbox.get(id)
     if (e.kind == "effect" and e.open)
-      e.attempt == 0 or (env.issued.contains((id, e.attempt)) and (shell.watched.contains(id) or shell.halted))
+      e.attempt == 0 or shell.watched.contains(id) or shell.halted
     else if (e.kind == "message" and not(e.open))
       e.outcome == "undeliverable" or answers(id) != Set()
     else if (not(e.open))
@@ -761,6 +827,11 @@ module protocol {
       s.journal.length() > 0 and s.journal[s.journal.length() - 1].kind == "complete",
     }
   })
+
+  /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
+  /// ends in a resolved state and stays there. TLC checks this; it also rules
+  /// out cycles that the deadlock check alone would miss.
+  temporal EventuallyResolved = weakFair(step, (db, shell, env, ghost)) implies eventually(always(resolved))
 
   /// All invariants together.
   val Safety: bool = and {
