@@ -12,6 +12,9 @@ publish = false
 [workspace.dependencies]
 # Must match the Verus release pinned in `verus-version`; upgraded together with it.
 vstd = "=0.0.0-2026-11-01-0251"
+# The bundled SQLite is part of the trusted base (ADR 0006): pinned and upgraded deliberately. Without default
+# features: no statement cache, no WASM bindings.
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
