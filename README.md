@@ -12,6 +12,7 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 | `crates/statur-store` | store: embedded SQLite store and in-memory model store |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
+| `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |
 | `scripts/` | gates and checks |
 
 ## Development
@@ -31,6 +32,10 @@ Commands, run from any directory:
 | `scripts/s1.sh` | merge gate: the S0 checks plus verification of `statur-core` if the branch touches it (`--verify` forces it) | 5 min |
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
+
+The protocol model has its own checks, outside the gates for now: `models/quint/check.sh quick` (type check,
+scenarios, simulation, mutants; about a minute) and `models/quint/check.sh full` (Apalache, TLC and mutants under TLC;
+about half an hour). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
 
 Budgets assume a warm build cache; the gates print their times and warn when a budget is exceeded. The first run
 downloads and builds the dependencies and takes longer.

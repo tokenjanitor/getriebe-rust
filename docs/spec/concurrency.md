@@ -7,7 +7,8 @@
 - **CONC-004** The default scheduler is deterministic and weakly fair: a transition that stays enabled fires eventually.
 - **CONC-005** At most a configured number of consecutive firings of one instance runs per turn; instances take turns.
 - **CONC-006** Instances communicate only through outbox and inbox. A delivery worker writes a message into the
-  receiver's inbox in the receiver's own transaction, at least once, deduplicated by message id.
+  receiver's inbox in the receiver's own transaction, at least once, deduplicated by message id. A message to a
+  completed instance is rejected, and the sender's outbox entry is closed as undeliverable.
 - **CONC-007** Guaranteed order: the firings of one instance are totally ordered; tokens in one inbox place are consumed
   in commit order; messages of one sender to one instance arrive in the sender's order. No global order, no order between
   instances or between different senders.

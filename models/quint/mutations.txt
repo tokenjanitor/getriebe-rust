@@ -1,0 +1,19 @@
+# Mutation, expected violation, configuration for TLC.
+# The expected violation is an invariant or "terminal" (a run that ends unresolved).
+no_version_check          FiringsFormChain            effects
+dispatch_before_commit    NothingUncommittedVisible   effects
+reply_after_store_error   NoReplyAfterStoreError      effects
+accept_stale_result       AtMostOneResultPerEffect    effects
+accept_duplicate_result   AtMostOneResultPerEffect    effects
+unbounded_retry           AttemptsBounded             effects
+restart_skips_leased      OutboxEntryRecoverable      effects
+new_id_on_retry           EffectIdStable              effects
+consume_any               InboxConsumedInCommitOrder  messages
+timer_early               TimerNotEarly               effects
+complete_with_open_entry  CompleteMeansQuiet          effects
+lose_last_commit          NoCommittedFiringLost       effects
+inbox_unjournaled         ReplayEqualsMarking         effects
+close_before_deliver      OutboxEntryRecoverable      messages
+no_dedup                  MessagesOnceInSenderOrder   messages
+no_order_check            MessagesOnceInSenderOrder   messages
+no_restart_scan           terminal                    messages

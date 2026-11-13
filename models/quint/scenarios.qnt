@@ -1,0 +1,239 @@
+// -*- mode: Bluespec; -*-
+/**
+ * Scenarios: fixed runs of the protocol model for known failure patterns.
+ * Each run must be possible step by step, and its end state must satisfy the
+ * invariants and the stated outcome. Run them with `quint test`.
+ *
+ * Several scenarios follow the races published with the TLA+ models of the
+ * Belay workflow engine (durable step replay, the ack race of a zombie worker,
+ * wake-up races between instances).
+ */
+module scenarios {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    WORKERS = Set(1, 2),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 2,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(2),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 2,
+    MAX_STORE_ERRORS = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  /// Worker `w` begins a firing of the given kind on instance `i`; for a
+  /// consumption, `place` names the inbox place.
+  action beginKind(w: int, i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(w, i, f)
+  }
+
+  /// One complete firing by worker 1: begin, commit, reply.
+  action fire(i: str, kind: str, place: str): bool =
+    beginKind(1, i, kind, place).then(commit(1, "none")).then(reply(1))
+
+  pure val a0: Id = ("a", 0)
+  pure val a1: Id = ("a", 1)
+
+  def results(i: str): List[Token] = db.store.get(i).m.inbox.get("results")
+  def messages(i: str): List[Token] = db.store.get(i).m.inbox.get("messages")
+
+  /// 1. Happy path: request an effect, hand it out, get the result, consume it,
+  ///    complete.
+  run happyPathTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(report(a0, 1))
+      .then(fire("a", "consume", "results"))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        answers(a0).size() == 1,
+        ghost.replies == Set(("a", 1), ("a", 3), ("a", 4)),
+      })
+
+  /// 2. Crash between the commit and the dispatch: the request is not
+  ///    answered, the outbox scan hands the effect out after the restart, and
+  ///    exactly one result arrives (durable step replay).
+  run crashBeforeDispatchTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(commit(1, "none"))
+      .then(crash)
+      .expect(shell.workers.get(1).phase == "idle")
+      .then(issue(a0))
+      .then(report(a0, 1))
+      .expect(and {
+        Safety,
+        ghost.replies == Set(),
+        answers(a0).size() == 1,
+        db.store.get("a").journal.length() == 2,
+      })
+
+  /// 3. Zombie worker: attempt 1 expires, attempt 2 is handed out with the same
+  ///    effect id, then attempt 1 reports. Its result is dropped; the result of
+  ///    attempt 2 is accepted.
+  run zombieWorkerTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick)
+      .then(tick)
+      .then(expire(a0))
+      .then(report(a0, 1))
+      .expect(and { Safety, results("a") == List(), db.outbox.get(a0).open })
+      .then(report(a0, 2))
+      .expect(and {
+        Safety,
+        results("a").length() == 1,
+        results("a")[0].attempt == 2,
+        env.issued == Set((a0, 1), (a0, 2)),
+      })
+
+  /// 4. The same attempt reports twice: the second report is dropped.
+  run duplicateReportTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(report(a0, 1))
+      .then(report(a0, 1))
+      .expect(and { Safety, answers(a0).size() == 1 })
+
+  /// 5. Retries exhausted: after MAX_ATTEMPTS expired leases a failure token
+  ///    enters the instance instead of another attempt.
+  run retriesExhaustedTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick).then(tick)
+      .then(expire(a0))
+      .then(tick).then(tick)
+      .then(expire(a0))
+      .expect(and {
+        Safety,
+        results("a").length() == 1,
+        results("a")[0].kind == "failure",
+        not(db.outbox.get(a0).open),
+        db.outbox.get(a0).outcome == "failed",
+      })
+      .then(expire(a0).fail())
+
+  /// 6. Two shell workers fire on the same instance: the first commit wins, the
+  ///    second fails the version check, and its retry commits on the new
+  ///    version.
+  run versionConflictTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(beginKind(2, "a", "timer", ""))
+      .then(commit(1, "none"))
+      .then(commit(2, "none"))
+      .expect(and { Safety, db.store.get("a").version == 1, shell.workers.get(2).phase == "idle" })
+      .then(beginKind(2, "a", "timer", ""))
+      .then(commit(2, "none"))
+      .expect(and { Safety, db.store.get("a").version == 2 })
+
+  /// 7. A crash between the delivery of a message and the closing of the
+  ///    sender's entry: the message is delivered again and dropped as a
+  ///    duplicate.
+  run duplicateDeliveryTest =
+    init
+      .then(fire("a", "send", ""))
+      .then(deliver(a0))
+      .then(crash)
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .expect(and { Safety, messages("b").length() == 1, not(db.outbox.get(a0).open) })
+
+  /// 8. Two messages of one sender, delivery of the second tried first: it
+  ///    waits until the first has arrived.
+  run senderOrderTest =
+    init
+      .then(fire("a", "send", ""))
+      .then(fire("a", "send", ""))
+      .expect(receiveStatus(a1) == "wait")
+      .then(deliver(a0))
+      .expect(receiveStatus(a1) == "accept")
+      .then(deliver(a1))
+      .expect(and { Safety, messages("b").length() == 2, messages("b")[0].seq == 0, messages("b")[1].seq == 1 })
+
+  run senderOrderWaitsTest =
+    init
+      .then(fire("a", "send", ""))
+      .then(fire("a", "send", ""))
+      .then(deliver(a1).fail())
+
+  /// 9. Wake-up race: a message for b arrives, then the process crashes and the
+  ///    hint that b has work is lost. The restart scan finds b again, and b
+  ///    consumes the message.
+  run wakeRaceTest =
+    init
+      .then(fire("a", "send", ""))
+      .then(deliver(a0))
+      .then(crash)
+      .expect(shell.ready.contains("b"))
+      .then(fire("b", "consume", "messages"))
+      .expect(and { Safety, messages("b") == List() })
+
+  /// 10. A commit error with unknown outcome: the engine stops, answers nothing
+  ///     and dispatches nothing until the restart; both outcomes are consistent.
+  run storeErrorDurableTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(commit(1, "durable"))
+      .expect(shell.halted)
+      .then(crash)
+      .then(issue(a0))
+      .expect(and { Safety, ghost.replies == Set(), db.store.get("a").version == 1 })
+
+  run storeErrorHaltsDispatchTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(commit(1, "durable"))
+      .then(issue(a0).fail())
+
+  run storeErrorHaltsFiringTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(commit(1, "durable"))
+      .then(beginKind(2, "a", "timer", "").fail())
+
+  run storeErrorLostTest =
+    init
+      .then(beginKind(1, "a", "effect", ""))
+      .then(commit(1, "lost"))
+      .then(crash)
+      .expect(and { Safety, ghost.replies == Set(), db.store.get("a").version == 0, db.outbox.keys() == Set() })
+
+  /// 11. Timer: the deadline is stored as data; the token is written once, and
+  ///     not before the deadline.
+  run timerTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick)
+      .then(tick)
+      .then(timerFire(a0))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.inbox.get("timers").length() == 1,
+        db.store.get("a").m.inbox.get("timers")[0].at == 2,
+      })
+
+  run timerNotBeforeDeadlineTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick)
+      .then(timerFire(a0).fail())
+
+  run timerOnceTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick)
+      .then(tick)
+      .then(timerFire(a0))
+      .then(timerFire(a0).fail())
+}

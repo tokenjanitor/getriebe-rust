@@ -61,7 +61,8 @@ Work outside the engine that a firing requests through the outbox. An effect has
 _Avoid_: Side task, callback
 
 **Journal**:
-The record of fired transitions with their bindings, written in the firing's transaction and used for audit.
+The record of every write to a process instance: fired transitions with their bindings and tokens written into inbox
+places, each written in the same transaction and used for audit.
 _Avoid_: Event log, history
 
 **Store contract**:

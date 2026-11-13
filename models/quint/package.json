@@ -1,0 +1,8 @@
+{
+  "name": "statur-protocol-model",
+  "private": true,
+  "description": "Development tools for the Quint protocol model",
+  "devDependencies": {
+    "@informalsystems/quint": "0.33.1"
+  }
+}

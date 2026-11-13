@@ -4,7 +4,9 @@
 - **FIRE-002** The transaction consumes and produces tokens, writes the instance data, appends outbox entries and a
   journal record, and checks the version of the process instance.
 - **FIRE-003** Effects requested through the outbox run only after the commit.
-- **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking.
+- **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking. The journal
+  records every write to the instance: each firing and each token written into an inbox place, and each such write
+  checks and increments the version.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
 - **FIRE-006** Every committed outbox entry is executed at least once. Recovery is a scan of the outbox; the marking is
   not rebuilt from a log.
