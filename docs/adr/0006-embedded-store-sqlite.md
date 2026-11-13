@@ -1,7 +1,8 @@
 # Embedded store: SQLite in WAL mode behind a single writer thread
 
 The embedded tier of the store contract is SQLite, linked into the binary through `rusqlite` with its bundled build,
-in WAL mode. One engine process owns a database file, holds a lock on it, and has exactly one writing connection,
+in WAL mode. One engine process owns a database file, holds an exclusive lock on a lock file beside it (taken on the
+canonical path, apart from the POSIX locks SQLite keeps on the database), and has exactly one writing connection,
 owned by a dedicated store thread. The asynchronous shell sends firing requests to that thread through a bounded
 queue. The thread runs the net core inside the transaction: it reads the instance, fires, and writes tokens, instance
 data, outbox entries, the journal record and the new version. It may group several firings into one transaction, each

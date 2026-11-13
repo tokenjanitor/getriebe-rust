@@ -33,6 +33,9 @@ Commands, run from any directory:
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
 
+Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run outside the gates with
+`cargo test --workspace --release -- --ignored`, using the pinned toolchain.
+
 The protocol model has its own checks, outside the gates for now: `models/quint/check.sh quick` (type check,
 scenarios, simulation, mutants; about a minute) and `models/quint/check.sh full` (Apalache, TLC and mutants under TLC;
 about two hours). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
