@@ -21,6 +21,9 @@ A unit of control flow in a place. A token carries an identity, so that tokens o
 The distribution of tokens over the places of a net at one moment: a map from places to the tokens they hold.
 _Avoid_: State
 
+**Binding**:
+The tokens a firing consumes, named by their ids, for each input place. A firing is determined by the marking, the transition and its binding.
+
 **Firing**:
 One execution of an enabled transition. A firing is atomic and runs as one transaction.
 _Avoid_: Step, tick
