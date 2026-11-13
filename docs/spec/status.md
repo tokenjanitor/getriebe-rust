@@ -1,0 +1,37 @@
+# Requirement status
+
+One row per requirement id. Status values: proven, checked, tested, assumed, open. CI is to check that every id in the specification is listed here and every proof or test refers to an id.
+
+| Id | Specified in | Status | Evidence |
+|---|---|---|---|
+| CONC-001 | concurrency.md | open | - |
+| CONC-002 | concurrency.md | open | - |
+| CONC-003 | concurrency.md | open | - |
+| CONC-004 | concurrency.md | open | - |
+| CONC-005 | concurrency.md | open | - |
+| CONC-006 | concurrency.md | open | - |
+| CONC-007 | concurrency.md | open | - |
+| CONC-008 | concurrency.md | open | - |
+| TIME-001 | concurrency.md | open | - |
+| FIRE-001 | firing.md | open | - |
+| FIRE-002 | firing.md | open | - |
+| FIRE-003 | firing.md | open | - |
+| FIRE-004 | firing.md | open | - |
+| FIRE-005 | firing.md | open | - |
+| FIRE-006 | firing.md | open | - |
+| FIRE-007 | firing.md | open | - |
+| FIRE-008 | firing.md | open | - |
+| STORE-001 | firing.md | assumed | - |
+| STORE-002 | firing.md | assumed | - |
+| STORE-003 | firing.md | assumed | - |
+| NET-001 | net.md | open | - |
+| NET-002 | net.md | open | - |
+| NET-003 | net.md | open | - |
+| NET-004 | net.md | open | - |
+| TRANS-001 | translation.md | open | - |
+| TRANS-002 | translation.md | open | - |
+| TRANS-003 | translation.md | open | - |
+| TRANS-004 | translation.md | open | - |
+| TRANS-005 | translation.md | open | - |
+| TRANS-006 | translation.md | open | - |
+| TRANS-007 | translation.md | open | - |

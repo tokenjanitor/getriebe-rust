@@ -18,7 +18,7 @@ _Avoid_: Step, action
 A unit of control flow in a place. A token carries an identity, so that tokens of parallel branches stay distinguishable.
 
 **Marking**:
-The distribution of tokens over the places of a net at one moment: a map from places to token counts.
+The distribution of tokens over the places of a net at one moment: a map from places to the tokens they hold.
 _Avoid_: State
 
 **Firing**:

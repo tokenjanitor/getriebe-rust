@@ -1,0 +1,28 @@
+# Architecture
+
+Statur has two layers. A **net layer** is a Petri-net engine whose core is provable. A **workflow layer** follows BPMN
+2.0 and is compiled into a net at deployment.
+
+## One firing
+
+A worker takes a process instance from its queue, chooses an enabled transition and runs one transaction against the
+store: tokens are consumed and produced, instance data is written, outbox entries and a journal record are appended, and
+the instance version is checked. After the commit, effects from the outbox run outside the engine. Their results come
+back as tokens in inbox places.
+
+```
+inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
+                                              |
+                                  after commit: effects --> results --> inbox
+```
+
+## Parts
+
+- **Net core:** marking, enabling, firing. Pure, synchronous, the part that is proven.
+- **Store:** satisfies the store contract (see [spec](spec/firing.md)). An embedded implementation comes first.
+- **Shell:** asynchronous input and output (workers, timer service, delivery of messages between instances). Not proven,
+  tested.
+- **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
+
+Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
+[spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).
