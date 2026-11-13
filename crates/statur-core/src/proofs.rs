@@ -55,6 +55,207 @@ pub proof fn lemma_fresh(w: Seq<nat>, next: TokenId)
     }
 }
 
+// ---- Unions, consumed ids and the latest timestamp ----
+
+/// An id lies in `union_all(s)` exactly when it lies in some `s[p]`.
+pub proof fn lemma_union_all(s: Seq<Set<TokenId>>)
+    ensures
+        forall|id: TokenId| #[trigger]
+            union_all(s).contains(id) <==> exists|p: int| 0 <= p < s.len() && #[trigger] s[p].contains(id),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let d = s.drop_last();
+        lemma_union_all(d);
+        assert forall|id: TokenId| #[trigger]
+            union_all(s).contains(id) <==> exists|p: int| 0 <= p < s.len() && #[trigger] s[p].contains(id) by {
+            if exists|p: int| 0 <= p < s.len() && #[trigger] s[p].contains(id) {
+                let p = choose|p: int| 0 <= p < s.len() && #[trigger] s[p].contains(id);
+                if p < s.len() - 1 {
+                    assert(d[p] == s[p]);
+                }
+            }
+            if union_all(d).contains(id) {
+                let p = choose|p: int| 0 <= p < d.len() && #[trigger] d[p].contains(id);
+                assert(s[p] == d[p]);
+            }
+        }
+    }
+}
+
+/// An id lies in `consumed(b)` exactly when the binding names it for some place, and `consumed(b)` is empty exactly
+/// when the binding names no id.
+pub proof fn lemma_consumed(b: SpecBinding)
+    ensures
+        forall|id: TokenId| #[trigger]
+            consumed(b).contains(id) <==> exists|p: int, i: int|
+                0 <= p < b.len() && 0 <= i < b[p].len() && #[trigger] b[p][i] == id,
+        consumed(b).len() == 0 <==> forall|p: int| 0 <= p < b.len() ==> (#[trigger] b[p]).len() == 0,
+    decreases b.len(),
+{
+    if b.len() > 0 {
+        let d = b.drop_last();
+        let l = b.last();
+        let cd = consumed(d);
+        lemma_consumed(d);
+        assert(consumed(b) == cd + l);
+        assert forall|id: TokenId| #[trigger]
+            consumed(b).contains(id) <==> exists|p: int, i: int|
+                0 <= p < b.len() && 0 <= i < b[p].len() && #[trigger] b[p][i] == id by {
+            let c = cd + l;
+            if c.contains(id) {
+                let k = choose|k: int| 0 <= k < c.len() && c[k] == id;
+                if k < cd.len() {
+                    assert(cd[k] == id);
+                    assert(cd.contains(id));
+                    let (p, i) = choose|p: int, i: int|
+                        0 <= p < d.len() && 0 <= i < d[p].len() && #[trigger] d[p][i] == id;
+                    assert(b[p] == d[p]);
+                    assert(b[p][i] == id);
+                } else {
+                    let i = k - cd.len();
+                    assert(b[b.len() - 1][i] == id);
+                }
+            }
+            if exists|p: int, i: int| 0 <= p < b.len() && 0 <= i < b[p].len() && #[trigger] b[p][i] == id {
+                let (p, i) = choose|p: int, i: int| 0 <= p < b.len() && 0 <= i < b[p].len() && #[trigger] b[p][i] == id;
+                if p < b.len() - 1 {
+                    assert(d[p] == b[p]);
+                    assert(d[p][i] == id);
+                    assert(cd.contains(id));
+                    let k = choose|k: int| 0 <= k < cd.len() && cd[k] == id;
+                    assert(c[k] == id);
+                } else {
+                    assert(c[cd.len() + i] == id);
+                }
+            }
+        }
+        if consumed(b).len() == 0 {
+            assert forall|p: int| 0 <= p < b.len() implies (#[trigger] b[p]).len() == 0 by {
+                if p < b.len() - 1 {
+                    assert(d[p] == b[p]);
+                }
+            }
+        }
+        if forall|p: int| 0 <= p < b.len() ==> (#[trigger] b[p]).len() == 0 {
+            assert forall|p: int| 0 <= p < d.len() implies (#[trigger] d[p]).len() == 0 by {
+                assert(d[p] == b[p]);
+            }
+            assert(b[b.len() - 1].len() == 0);
+        }
+    }
+}
+
+/// `latest` is an upper bound of the timestamps of `ids`, attained by one of them, or `none` for no ids.
+pub proof fn lemma_latest(time: Map<TokenId, Time>, ids: Seq<TokenId>, none: Time)
+    ensures
+        forall|i: int| 0 <= i < ids.len() ==> time[#[trigger] ids[i]] <= latest(time, ids, none),
+        ids.len() == 0 ==> latest(time, ids, none) == none,
+        ids.len() > 0 ==> exists|i: int| 0 <= i < ids.len() && latest(time, ids, none) == time[#[trigger] ids[i]],
+    decreases ids.len(),
+{
+    if ids.len() > 0 {
+        let d = ids.drop_last();
+        lemma_latest(time, d, none);
+        let l = latest(time, ids, none);
+        assert forall|i: int| 0 <= i < ids.len() implies time[#[trigger] ids[i]] <= l by {
+            if i < ids.len() - 1 {
+                assert(ids[i] == d[i]);
+            }
+        }
+        if ids.len() == 1 || latest(time, d, none) < time[ids.last()] {
+            assert(l == time[ids[ids.len() - 1]]);
+        } else {
+            let i = choose|i: int| 0 <= i < d.len() && latest(time, d, none) == time[#[trigger] d[i]];
+            assert(ids[i] == d[i]);
+        }
+    }
+}
+
+/// `latest` depends only on the set of ids, not on their order or repetitions.
+pub proof fn lemma_latest_same(time: Map<TokenId, Time>, a: Seq<TokenId>, c: Seq<TokenId>, none: Time)
+    requires
+        forall|id: TokenId| a.contains(id) <==> c.contains(id),
+    ensures
+        latest(time, a, none) == latest(time, c, none),
+{
+    lemma_latest(time, a, none);
+    lemma_latest(time, c, none);
+    if a.len() > 0 {
+        assert(c.contains(a[0]));
+        let i = choose|i: int| 0 <= i < a.len() && latest(time, a, none) == time[#[trigger] a[i]];
+        let k = choose|k: int| 0 <= k < c.len() && latest(time, c, none) == time[#[trigger] c[k]];
+        assert(c.contains(a[i]));
+        let ki = choose|x: int| 0 <= x < c.len() && c[x] == a[i];
+        assert(time[c[ki]] <= latest(time, c, none));
+        assert(a.contains(c[k]));
+        let ik = choose|x: int| 0 <= x < a.len() && a[x] == c[k];
+        assert(time[a[ik]] <= latest(time, a, none));
+    } else if c.len() > 0 {
+        assert(a.contains(c[0]));
+    }
+}
+
+/// The time of a firing in terms of the binding: an upper bound of the consumed timestamps, attained by one of them,
+/// or the start time if the binding names no token.
+proof fn lemma_firing_time(m: SpecMarking, b: SpecBinding)
+    ensures
+        forall|p: int, i: int|
+            0 <= p < b.len() && 0 <= i < b[p].len() ==> m.time[#[trigger] b[p][i]] <= firing_time(m, b),
+        (forall|p: int| 0 <= p < b.len() ==> (#[trigger] b[p]).len() == 0) ==> firing_time(m, b) == m.start,
+        (exists|p: int| 0 <= p < b.len() && (#[trigger] b[p]).len() > 0) ==> exists|p: int, i: int|
+            0 <= p < b.len() && 0 <= i < b[p].len() && firing_time(m, b) == m.time[#[trigger] b[p][i]],
+{
+    let c = consumed(b);
+    lemma_consumed(b);
+    lemma_latest(m.time, c, m.start);
+    assert forall|p: int, i: int| 0 <= p < b.len() && 0 <= i < b[p].len() implies m.time[#[trigger] b[p][i]]
+        <= firing_time(m, b) by {
+        assert(c.contains(b[p][i]));
+        let k = choose|k: int| 0 <= k < c.len() && c[k] == b[p][i];
+        assert(m.time[c[k]] <= latest(m.time, c, m.start));
+    }
+    if exists|p: int| 0 <= p < b.len() && (#[trigger] b[p]).len() > 0 {
+        let k = choose|k: int| 0 <= k < c.len() && latest(m.time, c, m.start) == m.time[#[trigger] c[k]];
+        assert(c.contains(c[k]));
+        let (p, i) = choose|p: int, i: int| 0 <= p < b.len() && 0 <= i < b[p].len() && #[trigger] b[p][i] == c[k];
+        assert(firing_time(m, b) == m.time[b[p][i]]);
+    }
+}
+
+/// Two bindings with the same set of tokens for every place have the same firing time.
+proof fn lemma_firing_time_same(m: SpecMarking, b1: SpecBinding, b2: SpecBinding)
+    requires
+        b1.len() == b2.len(),
+        forall|p: int| 0 <= p < b1.len() ==> (#[trigger] b1[p]).to_set() == b2[p].to_set(),
+    ensures
+        firing_time(m, b1) == firing_time(m, b2),
+{
+    lemma_consumed(b1);
+    lemma_consumed(b2);
+    assert forall|id: TokenId| consumed(b1).contains(id) <==> consumed(b2).contains(id) by {
+        if consumed(b1).contains(id) {
+            let (p, i) = choose|p: int, i: int| 0 <= p < b1.len() && 0 <= i < b1[p].len() && #[trigger] b1[p][i] == id;
+            b1[p].to_set_ensures();
+            b2[p].to_set_ensures();
+            assert(b1[p].to_set().contains(id));
+            assert(b2[p].contains(id));
+            let k = choose|k: int| 0 <= k < b2[p].len() && b2[p][k] == id;
+            assert(b2[p][k] == id);
+        }
+        if consumed(b2).contains(id) {
+            let (p, i) = choose|p: int, i: int| 0 <= p < b2.len() && 0 <= i < b2[p].len() && #[trigger] b2[p][i] == id;
+            b1[p].to_set_ensures();
+            b2[p].to_set_ensures();
+            assert(b2[p].to_set().contains(id));
+            assert(b1[p].contains(id));
+            let k = choose|k: int| 0 <= k < b1[p].len() && b1[p][k] == id;
+            assert(b1[p][k] == id);
+        }
+    }
+    lemma_latest_same(m.time, consumed(b1), consumed(b2), m.start);
+}
+
 // ---- Set facts about a binding ----
 
 /// The bound tokens of place `p` form a subset of the place with exactly `pre[p]` elements.
@@ -172,19 +373,30 @@ pub proof fn lemma_fire_deterministic(net: SpecNet, m: SpecMarking, t: nat, b1: 
     ensures
         fire(net, m, t, b1) == fire(net, m, t, b2),
 {
+    lemma_firing_time_same(m, b1, b2);
     assert(fire(net, m, t, b1).tokens =~= fire(net, m, t, b2).tokens);
+    assert(fire(net, m, t, b1).time =~= fire(net, m, t, b2).time);
 }
 
 // ---- NET-001, NET-005 ----
 
-/// NET-001, NET-005: the initial marking is a marking: ids `0..total(counts)`, each token in one place.
-pub proof fn lemma_initial_is_marking(net: SpecNet, counts: Seq<nat>)
+/// NET-001, NET-005, NET-008: the initial marking is a marking, and every token carries the start time.
+pub proof fn lemma_initial_is_marking(net: SpecNet, counts: Seq<nat>, start: Time)
     requires
         counts.len() == net.places,
     ensures
-        is_marking(net, initial(counts)),
+        is_marking(net, initial(counts, start)),
+        initial(counts, start).start == start,
+        forall|p: int, id: TokenId| 0 <= p < net.places && #[trigger] initial(counts, start).tokens[p].contains(id)
+            ==> initial(counts, start).time[id] == start,
 {
+    let m = initial(counts, start);
     lemma_fresh(counts, 0);
+    lemma_union_all(m.tokens);
+    assert forall|p: int, id: TokenId| 0 <= p < net.places && #[trigger] m.tokens[p].contains(id) implies m.time[id]
+        == start by {
+        assert(union_all(m.tokens).contains(id));
+    }
 }
 
 /// NET-001, NET-005: firing yields a marking again, and the ids it issues are new. They lie in
@@ -237,59 +449,285 @@ pub proof fn lemma_fire_fresh(net: SpecNet, m: SpecMarking, t: nat, b: SpecBindi
     }
 }
 
+// ---- NET-006 to NET-009 ----
+
+/// NET-006: a firing never adds a token to an inbox place.
+pub proof fn lemma_fire_spares_inbox(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        forall|p: int| 0 <= p < net.places && net.inbox.contains(p as nat) ==> #[trigger] fire(net, m, t, b).tokens[p]
+            <= m.tokens[p],
+{
+    let post = net.transitions[t as int].post;
+    lemma_fresh(post, m.next);
+    assert forall|p: int| 0 <= p < net.places && net.inbox.contains(p as nat) implies #[trigger] fire(
+        net,
+        m,
+        t,
+        b,
+    ).tokens[p] <= m.tokens[p] by {
+        assert(post[p] == 0);
+        assert forall|id: TokenId| #[trigger] fire(net, m, t, b).tokens[p].contains(id) implies m.tokens[p].contains(
+            id,
+        ) by {
+            assert(!fresh(post, m.next, p).contains(id));
+        }
+    }
+}
+
+/// NET-007: the outputs depend only on the tokens of the binding, not on the order in which it lists them, and
+/// they name inbox places, the result and failure places of an effect being different.
+pub proof fn lemma_outputs(net: SpecNet, m: SpecMarking, t: nat, b1: SpecBinding, b2: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b1),
+        b2.len() == net.places,
+        forall|p: int| 0 <= p < net.places ==> (#[trigger] b1[p]).to_set() == b2[p].to_set(),
+    ensures
+        firing_time(m, b1) == firing_time(m, b2),
+        outputs(net, m, t, b1) == outputs(net, m, t, b2),
+        forall|i: int|
+            0 <= i < outputs(net, m, t, b1).len() ==> match #[trigger] outputs(net, m, t, b1)[i] {
+                SpecOutput::Effect { result, failure, .. } => net.inbox.contains(result) && net.inbox.contains(failure)
+                    && result != failure,
+                SpecOutput::Timer { place, .. } => net.inbox.contains(place),
+            },
+{
+    lemma_firing_time_same(m, b1, b2);
+    assert(outputs(net, m, t, b1) =~= outputs(net, m, t, b2));
+    let rs = net.transitions[t as int].requests;
+    assert forall|i: int| 0 <= i < outputs(net, m, t, b1).len() implies match #[trigger] outputs(net, m, t, b1)[i] {
+        SpecOutput::Effect { result, failure, .. } => net.inbox.contains(result) && net.inbox.contains(failure)
+            && result != failure,
+        SpecOutput::Timer { place, .. } => net.inbox.contains(place),
+    } by {
+        assert(request_ok(net, rs[i]));
+    }
+}
+
+/// NET-008: the time of a firing is the latest timestamp it consumes (or the start time if it consumes nothing); the
+/// produced tokens carry it, the other tokens keep their timestamps, and the start time is kept. That consumed tokens
+/// lose their timestamp follows from `is_marking` of the result (`lemma_fire_fresh`).
+pub proof fn lemma_fire_times(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        fire(net, m, t, b).start == m.start,
+        forall|p: int, i: int| 0 <= p < net.places && 0 <= i < b[p].len() ==> m.time[#[trigger] b[p][i]] <= firing_time(
+            m,
+            b,
+        ),
+        (forall|p: int| 0 <= p < net.places ==> (#[trigger] b[p]).len() == 0) ==> firing_time(m, b) == m.start,
+        (exists|p: int| 0 <= p < net.places && (#[trigger] b[p]).len() > 0) ==> exists|p: int, i: int|
+            0 <= p < net.places && 0 <= i < b[p].len() && firing_time(m, b) == m.time[#[trigger] b[p][i]],
+        forall|p: int, id: TokenId|
+            0 <= p < net.places && #[trigger] fresh(net.transitions[t as int].post, m.next, p).contains(id) ==> fire(
+                net,
+                m,
+                t,
+                b,
+            ).time[id] == firing_time(m, b),
+        forall|p: int, id: TokenId|
+            0 <= p < net.places && #[trigger] fire(net, m, t, b).tokens[p].contains(id) && id < m.next ==> fire(
+                net,
+                m,
+                t,
+                b,
+            ).time[id] == m.time[id],
+{
+    let post = net.transitions[t as int].post;
+    let m2 = fire(net, m, t, b);
+    lemma_firing_time(m, b);
+    lemma_fresh(post, m.next);
+    lemma_union_all(m2.tokens);
+    assert forall|p: int, id: TokenId|
+        0 <= p < net.places && #[trigger] fresh(post, m.next, p).contains(id) implies m2.time[id] == firing_time(
+        m,
+        b,
+    ) by {
+        assert(m2.tokens[p].contains(id));
+        assert(union_all(m2.tokens).contains(id));
+    }
+    assert forall|p: int, id: TokenId|
+        0 <= p < net.places && #[trigger] m2.tokens[p].contains(id) && id < m.next implies m2.time[id]
+            == m.time[id] by {
+        assert(union_all(m2.tokens).contains(id));
+    }
+}
+
+/// NET-009, NET-005: writing into an inbox place adds exactly the token `m.next` with timestamp `time` to place `p`.
+pub proof fn lemma_write_inbox(net: SpecNet, m: SpecMarking, p: nat, time: Time)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        p < net.places,
+        net.inbox.contains(p),
+    ensures
+        is_marking(net, write_inbox(net, m, p, time)),
+        write_inbox(net, m, p, time).next == m.next + 1,
+        write_inbox(net, m, p, time).start == m.start,
+        write_inbox(net, m, p, time).tokens[p as int] == m.tokens[p as int].insert(m.next),
+        forall|q: int|
+            0 <= q < net.places && q != p ==> #[trigger] write_inbox(net, m, p, time).tokens[q] == m.tokens[q],
+        write_inbox(net, m, p, time).time[m.next] == time,
+        forall|q: int, id: TokenId| 0 <= q < net.places && #[trigger] m.tokens[q].contains(id) ==> write_inbox(
+            net,
+            m,
+            p,
+            time,
+        ).time[id] == m.time[id],
+{
+    let m2 = write_inbox(net, m, p, time);
+    assert forall|q: int, id: TokenId|
+        0 <= q < m2.tokens.len() && #[trigger] m2.tokens[q].contains(id) implies id < m2.next by {
+        if q != p || id != m.next {
+            assert(m.tokens[q].contains(id));
+        }
+    }
+    assert forall|q: int, r: int|
+        0 <= q < m2.tokens.len() && 0 <= r < m2.tokens.len() && q != r implies #[trigger] m2.tokens[q].disjoint(
+        #[trigger] m2.tokens[r],
+    ) by {
+        assert(m.tokens[q].disjoint(m.tokens[r]));
+        assert forall|id: TokenId| m2.tokens[q].contains(id) implies !m2.tokens[r].contains(id) by {
+            if m.tokens[q].contains(id) {
+                assert(id < m.next);
+            } else if m.tokens[r].contains(id) {
+                assert(id < m.next);
+            }
+        }
+    }
+    lemma_union_all(m.tokens);
+    lemma_union_all(m2.tokens);
+    assert(m2.time.dom() =~= union_all(m2.tokens)) by {
+        assert forall|id: TokenId| m2.time.dom().contains(id) <==> union_all(m2.tokens).contains(id) by {
+            if union_all(m2.tokens).contains(id) {
+                let q = choose|q: int| 0 <= q < m2.tokens.len() && #[trigger] m2.tokens[q].contains(id);
+                if id != m.next {
+                    assert(m.tokens[q].contains(id));
+                }
+            }
+            if m2.time.dom().contains(id) {
+                if id == m.next {
+                    assert(m2.tokens[p as int].contains(id));
+                } else {
+                    let q = choose|q: int| 0 <= q < m.tokens.len() && #[trigger] m.tokens[q].contains(id);
+                    assert(m2.tokens[q].contains(id));
+                }
+            }
+        }
+    }
+    assert forall|q: int, id: TokenId| 0 <= q < net.places && #[trigger] m.tokens[q].contains(id) implies m2.time[id]
+        == m.time[id] by {
+        assert(id < m.next);
+    }
+}
+
 // ---- FIRE-004 ----
 
 /// FIRE-004: if the journal of an instance replays to its live marking `m`, then after a firing the journal extended
-/// by the entry of that firing replays to the new live marking. With `replay(net, counts, [])` equal to
-/// `Some(initial(counts))`, every live marking reached by firings is the replay of its journal.
+/// by the entry of that firing replays to the new live marking. With `replay(net, counts, start, [])` equal to
+/// `Some(initial(counts, start))`, every live marking reached by firings and inbox writes is the replay of its journal.
 pub proof fn lemma_replay_extends(
     net: SpecNet,
     counts: Seq<nat>,
+    start: Time,
     j: Seq<SpecEntry>,
     m: SpecMarking,
     t: nat,
     b: SpecBinding,
 )
     requires
-        replay(net, counts, j) == Some(m),
+        replay(net, counts, start, j) == Some(m),
         enabled_by(net, m, t, b),
     ensures
-        replay(net, counts, j.push(SpecEntry { transition: t, binding: b })) == Some(fire(net, m, t, b)),
+        replay(net, counts, start, j.push(SpecEntry::Fire { transition: t, binding: b })) == Some(fire(net, m, t, b)),
 {
-    let j2 = j.push(SpecEntry { transition: t, binding: b });
+    let j2 = j.push(SpecEntry::Fire { transition: t, binding: b });
     assert(j2.drop_last() =~= j);
 }
 
-/// Replay from a marking yields a marking, and `next` never decreases.
+/// FIRE-004: ... and by a token written into an inbox place.
+pub proof fn lemma_replay_extends_inbox(
+    net: SpecNet,
+    counts: Seq<nat>,
+    start: Time,
+    j: Seq<SpecEntry>,
+    m: SpecMarking,
+    p: nat,
+    time: Time,
+)
+    requires
+        replay(net, counts, start, j) == Some(m),
+        p < net.places,
+        net.inbox.contains(p),
+    ensures
+        replay(net, counts, start, j.push(SpecEntry::Inbox { place: p, time })) == Some(write_inbox(net, m, p, time)),
+{
+    let j2 = j.push(SpecEntry::Inbox { place: p, time });
+    assert(j2.drop_last() =~= j);
+}
+
+/// One step yields a marking with the same start time, and `next` never decreases.
+proof fn lemma_step_is_marking(net: SpecNet, m: SpecMarking, e: SpecEntry)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+    ensures
+        step(net, m, e) matches Some(m2) ==> is_marking(net, m2) && m.next <= m2.next && m2.start == m.start,
+{
+    match e {
+        SpecEntry::Fire { transition, binding } => {
+            if enabled_by(net, m, transition, binding) {
+                lemma_fire_fresh(net, m, transition, binding);
+            }
+        },
+        SpecEntry::Inbox { place, time } => {
+            if place < net.places && net.inbox.contains(place) {
+                lemma_write_inbox(net, m, place, time);
+            }
+        },
+    }
+}
+
+/// Replay from a marking yields a marking with the same start time, and `next` never decreases.
 proof fn lemma_replay_from_is_marking(net: SpecNet, m: SpecMarking, j: Seq<SpecEntry>)
     requires
         well_formed(net),
         is_marking(net, m),
     ensures
-        replay_from(net, Some(m), j) matches Some(m2) ==> is_marking(net, m2) && m.next <= m2.next,
+        replay_from(net, Some(m), j) matches Some(m2) ==> is_marking(net, m2) && m.next <= m2.next && m2.start
+            == m.start,
     decreases j.len(),
 {
     if j.len() > 0 {
         lemma_replay_from_is_marking(net, m, j.drop_last());
         let s = replay_from(net, Some(m), j.drop_last());
-        if s is Some && enabled_by(net, s.unwrap(), j.last().transition, j.last().binding) {
-            lemma_fire_fresh(net, s.unwrap(), j.last().transition, j.last().binding);
+        if s is Some {
+            lemma_step_is_marking(net, s.unwrap(), j.last());
         }
     }
 }
 
-/// FIRE-004, NET-005: whatever a journal replays to is a marking, and its `next` never falls below the start.
-pub proof fn lemma_replay_is_marking(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>)
+/// FIRE-004, NET-005: whatever a journal replays to is a marking with the start time of the instance, and its `next`
+/// never falls below the start.
+pub proof fn lemma_replay_is_marking(net: SpecNet, counts: Seq<nat>, start: Time, j: Seq<SpecEntry>)
     requires
         well_formed(net),
         counts.len() == net.places,
     ensures
-        replay(net, counts, j) matches Some(m) ==> is_marking(net, m) && total(counts) <= m.next,
+        replay(net, counts, start, j) matches Some(m) ==> is_marking(net, m) && total(counts) <= m.next && m.start
+            == start,
 {
-    lemma_initial_is_marking(net, counts);
-    lemma_replay_from_is_marking(net, initial(counts), j);
+    lemma_initial_is_marking(net, counts, start);
+    lemma_replay_from_is_marking(net, initial(counts, start), j);
 }
-
 
 /// If a prefix of a journal does not replay, the whole journal does not.
 pub proof fn lemma_replay_prefix_none(net: SpecNet, s: Option<SpecMarking>, j: Seq<SpecEntry>, i: int)
@@ -310,16 +748,18 @@ pub proof fn lemma_replay_prefix_none(net: SpecNet, s: Option<SpecMarking>, j: S
 
 // ---- NET-005 over a whole journal ----
 
-/// One step of a replayed prefix: the shorter prefix replays too, and its next entry is enabled and fired.
-pub proof fn lemma_prefix_step(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>, i: int)
+/// One step of a replayed prefix: the shorter prefix replays too, and entry `i` is a step from it.
+pub proof fn lemma_prefix_step(net: SpecNet, counts: Seq<nat>, start: Time, j: Seq<SpecEntry>, i: int)
     requires
         0 <= i < j.len(),
-        replay(net, counts, j.subrange(0, i + 1)) is Some,
+        replay(net, counts, start, j.subrange(0, i + 1)) is Some,
     ensures
-        replay(net, counts, j.subrange(0, i)) is Some,
-        enabled_by(net, replay(net, counts, j.subrange(0, i)).unwrap(), j[i].transition, j[i].binding),
-        replay(net, counts, j.subrange(0, i + 1)) == Some(
-            fire(net, replay(net, counts, j.subrange(0, i)).unwrap(), j[i].transition, j[i].binding),
+        replay(net, counts, start, j.subrange(0, i)) is Some,
+        step(net, replay(net, counts, start, j.subrange(0, i)).unwrap(), j[i]) == replay(
+            net,
+            counts,
+            start,
+            j.subrange(0, i + 1),
         ),
 {
     assert(j.subrange(0, i + 1).drop_last() =~= j.subrange(0, i));
@@ -327,65 +767,84 @@ pub proof fn lemma_prefix_step(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>
 }
 
 /// Along a replayed journal, `next` never decreases.
-pub proof fn lemma_next_mono(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>, i: int, k: int)
+pub proof fn lemma_next_mono(
+    net: SpecNet,
+    counts: Seq<nat>,
+    start: Time,
+    j: Seq<SpecEntry>,
+    i: int,
+    k: int,
+)
     requires
         well_formed(net),
         counts.len() == net.places,
         0 <= i <= k <= j.len(),
-        replay(net, counts, j.subrange(0, k)) is Some,
+        replay(net, counts, start, j.subrange(0, k)) is Some,
     ensures
-        replay(net, counts, j.subrange(0, i)) is Some,
-        replay(net, counts, j.subrange(0, i)).unwrap().next <= replay(net, counts, j.subrange(0, k)).unwrap().next,
+        replay(net, counts, start, j.subrange(0, i)) is Some,
+        replay(net, counts, start, j.subrange(0, i)).unwrap().next <= replay(
+            net,
+            counts,
+            start,
+            j.subrange(0, k),
+        ).unwrap().next,
     decreases k - i,
 {
     if i < k {
-        lemma_prefix_step(net, counts, j, k - 1);
-        let m = replay(net, counts, j.subrange(0, k - 1)).unwrap();
-        lemma_replay_is_marking(net, counts, j.subrange(0, k - 1));
-        lemma_fire_fresh(net, m, j[k - 1].transition, j[k - 1].binding);
-        lemma_next_mono(net, counts, j, i, k - 1);
+        lemma_prefix_step(net, counts, start, j, k - 1);
+        let m = replay(net, counts, start, j.subrange(0, k - 1)).unwrap();
+        lemma_replay_is_marking(net, counts, start, j.subrange(0, k - 1));
+        lemma_step_is_marking(net, m, j[k - 1]);
+        lemma_next_mono(net, counts, start, j, i, k - 1);
     }
 }
 
-/// NET-005: the ids that entry `k` of a journal issues were never held by a token of the instance before: not in the
-/// initial marking and not in the marking after any prefix `0..i` with `i <= k`. Consumed tokens are covered too,
-/// since every token lies in some earlier marking.
+/// NET-005, NET-009: the ids that entry `k` of a journal issues, by a firing or by an inbox entry, were never held by
+/// a token of the instance before: not in the initial marking and not in the marking after any prefix `0..i` with
+/// `i <= k`. Consumed tokens are covered too, since every token lies in some earlier marking.
 pub proof fn lemma_ids_never_reused(
     net: SpecNet,
     counts: Seq<nat>,
+    start: Time,
     j: Seq<SpecEntry>,
     i: int,
     k: int,
     p: int,
-    q: int,
     id: TokenId,
 )
     requires
         well_formed(net),
         counts.len() == net.places,
-        replay(net, counts, j) is Some,
+        replay(net, counts, start, j) is Some,
         0 <= i <= k < j.len(),
         0 <= p < net.places,
-        0 <= q < net.places,
-        replay(net, counts, j.subrange(0, i)) is Some,
-        replay(net, counts, j.subrange(0, i)).unwrap().tokens[p].contains(id),
+        replay(net, counts, start, j.subrange(0, i)) is Some,
+        replay(net, counts, start, j.subrange(0, i)).unwrap().tokens[p].contains(id),
     ensures
-        replay(net, counts, j.subrange(0, k)) is Some,
-        !fresh(
-            net.transitions[j[k].transition as int].post,
-            replay(net, counts, j.subrange(0, k)).unwrap().next,
-            q,
-        ).contains(id),
+        replay(net, counts, start, j.subrange(0, k)) is Some,
+        !issued(net, replay(net, counts, start, j.subrange(0, k)).unwrap(), j[k]).contains(id),
 {
-    if replay(net, counts, j.subrange(0, k + 1)) is None {
-        lemma_replay_prefix_none(net, Some(initial(counts)), j, k + 1);
+    if replay(net, counts, start, j.subrange(0, k + 1)) is None {
+        lemma_replay_prefix_none(net, Some(initial(counts, start)), j, k + 1);
     }
-    lemma_prefix_step(net, counts, j, k);
-    lemma_next_mono(net, counts, j, i, k);
-    lemma_replay_is_marking(net, counts, j.subrange(0, i));
-    let mk = replay(net, counts, j.subrange(0, k)).unwrap();
-    assert(net.transitions[j[k].transition as int].post.len() == net.places);
-    lemma_fresh(net.transitions[j[k].transition as int].post, mk.next);
+    lemma_prefix_step(net, counts, start, j, k);
+    lemma_next_mono(net, counts, start, j, i, k);
+    lemma_replay_is_marking(net, counts, start, j.subrange(0, i));
+    let mk = replay(net, counts, start, j.subrange(0, k)).unwrap();
+    match j[k] {
+        SpecEntry::Fire { transition, binding } => {
+            let post = net.transitions[transition as int].post;
+            assert(post.len() == net.places);
+            lemma_fresh(post, mk.next);
+            let s = Seq::new(net.places, |q: int| fresh(post, mk.next, q));
+            lemma_union_all(s);
+            if union_all(s).contains(id) {
+                let q = choose|q: int| 0 <= q < s.len() && #[trigger] s[q].contains(id);
+                assert(fresh(post, mk.next, q).contains(id));
+            }
+        },
+        SpecEntry::Inbox { .. } => {},
+    }
 }
 
 } // verus!

@@ -5,27 +5,30 @@ use crate::store::{
     Commit, Instance, InstanceId, Store, StoreError, Version, check_ids_storable, to_stored,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Token};
+use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Timestamp, Token};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// The schema. `instance.version` is the number of committed firings and `instance.next_id` the lowest unused token
-/// id; `instance.counts` holds the initial counts per place. A journal row with `seq = s` is the firing that moved
-/// the instance from version `s - 1` to `s`.
+/// id; `instance.counts` holds the initial counts per place and `instance.start` the start time of the instance.
+/// `token.time` is the timestamp of a token (NET-008). A journal row with `seq = s` is the firing that moved the
+/// instance from version `s - 1` to `s`.
 const SCHEMA: &str = "
 CREATE TABLE instance (
     id INTEGER PRIMARY KEY CHECK (id >= 1),
     version INTEGER NOT NULL CHECK (version >= 0),
     counts TEXT NOT NULL,
-    next_id INTEGER NOT NULL CHECK (next_id >= 0)
+    next_id INTEGER NOT NULL CHECK (next_id >= 0),
+    start INTEGER NOT NULL CHECK (start >= 0)
 ) STRICT;
 CREATE TABLE token (
     instance INTEGER NOT NULL REFERENCES instance (id),
     id INTEGER NOT NULL CHECK (id >= 0),
     place INTEGER NOT NULL CHECK (place >= 0),
+    time INTEGER NOT NULL CHECK (time >= 0),
     PRIMARY KEY (instance, id)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE journal (
@@ -161,17 +164,27 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 impl Store for SqliteStore {
-    fn create(&mut self, net: &Net, counts: &[usize]) -> Result<InstanceId, StoreError> {
+    fn create(
+        &mut self,
+        net: &Net,
+        counts: &[usize],
+        start: Timestamp,
+    ) -> Result<InstanceId, StoreError> {
         self.running()?;
-        let marking = Marking::initial(net, counts)?;
+        let marking = Marking::initial(net, counts, start)?;
         check_ids_storable(marking.next_id())?;
         let tx = begin(&mut self.conn)?;
         let id: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM instance", [], |r| {
             r.get(0)
         })?;
         tx.execute(
-            "INSERT INTO instance (id, version, counts, next_id) VALUES (?1, 0, ?2, ?3)",
-            params![id, encode_counts(counts), to_stored(marking.next_id())?],
+            "INSERT INTO instance (id, version, counts, next_id, start) VALUES (?1, 0, ?2, ?3, ?4)",
+            params![
+                id,
+                encode_counts(counts),
+                to_stored(marking.next_id())?,
+                to_stored(start)?
+            ],
         )?;
         insert_tokens(&tx, id, marking.token_slice())?;
         Self::commit(&mut self.stopped, tx)?;
@@ -234,7 +247,7 @@ impl Store for SqliteStore {
                     i + 1
                 )));
             }
-            journal.push(JournalEntry {
+            journal.push(JournalEntry::Fire {
                 transition: index(transition, "transition")?,
                 binding: decode_binding(&binding)?,
             });
@@ -262,14 +275,16 @@ impl Store for SqliteStore {
             });
         }
         let mut marking = read_marking(&tx, net, &row)?;
+        let consumed = binding.clone();
         let firing = marking.fire(net, t, binding)?;
         check_ids_storable(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
         let instance = row.stored_id;
-        // Consume, produce, journal, version: the part of FIRE-002 that M1 has (no outbox, no instance data).
+        // Consume, produce, journal, version: the part of FIRE-002 the store has so far. The outputs of the firing
+        // are not stored yet (no outbox, no instance data).
         {
             let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
-            for token_id in firing.entry.binding.consumed.iter().flatten() {
+            for token_id in consumed.consumed.iter().flatten() {
                 if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
                     return Err(StoreError::Corrupt(format!(
                         "token {token_id} of instance {id} vanished during the firing"
@@ -284,7 +299,7 @@ impl Store for SqliteStore {
                 instance,
                 to_stored(new_version)?,
                 to_stored(t as u64)?,
-                encode_binding(&firing.entry.binding)
+                encode_binding(&consumed)
             ],
         )?;
         let updated = tx.execute(
@@ -316,6 +331,7 @@ struct Row {
     version: Version,
     counts: Vec<usize>,
     next: Id,
+    start: Timestamp,
 }
 
 fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
@@ -324,13 +340,14 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
     };
     let row = conn
         .query_row(
-            "SELECT version, counts, next_id FROM instance WHERE id = ?1",
+            "SELECT version, counts, next_id, start FROM instance WHERE id = ?1",
             [stored_id],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )
@@ -341,6 +358,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
         version: unsigned(row.0, "version")?,
         counts: decode_counts(&row.1)?,
         next: unsigned(row.2, "next id")?,
+        start: unsigned(row.3, "start time")?,
     })
 }
 
@@ -349,29 +367,37 @@ fn read_marking(conn: &Connection, net: &Net, row: &Row) -> Result<Marking, Stor
     if row.counts.len() != net.places() {
         return Err(StoreError::WrongNet);
     }
-    let mut stmt = conn.prepare("SELECT id, place FROM token WHERE instance = ?1 ORDER BY id")?;
+    let mut stmt =
+        conn.prepare("SELECT id, place, time FROM token WHERE instance = ?1 ORDER BY id")?;
     let rows = stmt
         .query_map([row.stored_id], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut tokens = Vec::with_capacity(rows.len());
-    for (id, place) in rows {
+    for (id, place, time) in rows {
         tokens.push(Token {
             id: unsigned(id, "token id")?,
             place: index(place, "place")?,
+            time: unsigned(time, "token time")?,
         });
     }
-    Ok(Marking::from_parts(net, tokens, row.next)?)
+    Ok(Marking::from_parts(net, tokens, row.start, row.next)?)
 }
 
 fn insert_tokens(conn: &Connection, instance: i64, tokens: &[Token]) -> Result<(), StoreError> {
-    let mut insert = conn.prepare("INSERT INTO token (instance, id, place) VALUES (?1, ?2, ?3)")?;
+    let mut insert =
+        conn.prepare("INSERT INTO token (instance, id, place, time) VALUES (?1, ?2, ?3, ?4)")?;
     for k in tokens {
         insert.execute(params![
             instance,
             to_stored(k.id)?,
-            to_stored(k.place as u64)?
+            to_stored(k.place as u64)?,
+            to_stored(k.time)?
         ])?;
     }
     Ok(())

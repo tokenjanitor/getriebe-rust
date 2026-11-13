@@ -55,7 +55,7 @@ fn crash_child() {
     .unwrap();
     ack(&mut log, "recovered");
     for _ in 0..INSTANCES {
-        let id = store.create(&net, &example::initial_counts()).unwrap();
+        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
         ack(&mut log, &format!("fired {id} 0"));
         driver::run(&mut store, &net, id, |c| {
             ack(&mut log, &format!("fired {id} {}", c.version))
@@ -258,7 +258,7 @@ impl Run {
 fn model_after(version: Version) -> (statur_store::Instance, Vec<statur_core::net::JournalEntry>) {
     let net = example::net();
     let mut model = ModelStore::new();
-    let id = model.create(&net, &example::initial_counts()).unwrap();
+    let id = model.create(&net, &example::initial_counts(), 0).unwrap();
     for _ in 0..version {
         driver::fire_next(&mut model, &net, id)
             .unwrap()

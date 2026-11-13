@@ -8,7 +8,7 @@
 //! add: persistence, encoding, the version check and atomicity, not the firing rule itself.
 
 use crate::store::{Commit, Instance, InstanceId, MAX_STORED, Store, StoreError, Version};
-use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Token};
+use statur_core::net::{Binding, Id, JournalEntry, Marking, Net, Timestamp, Token};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
@@ -21,6 +21,7 @@ struct Entry {
     version: Version,
     counts: Vec<usize>,
     tokens: Vec<Token>,
+    start: Timestamp,
     next: Id,
     journal: Vec<JournalEntry>,
 }
@@ -40,13 +41,13 @@ impl Entry {
         if self.counts.len() != net.places() {
             return Err(StoreError::WrongNet);
         }
-        Marking::from_parts(net, self.tokens.clone(), self.next)
+        Marking::from_parts(net, self.tokens.clone(), self.start, self.next)
             .map_err(|_| StoreError::Corrupt("malformed marking".to_string()))
     }
 }
 
-/// Checks that `v` (an id bound or a version) fits the range of the embedded store, so that both stores accept the
-/// same inputs.
+/// Checks that `v` (an id bound, a version or a timestamp) fits the range of the embedded store, so that both stores
+/// accept the same inputs.
 fn check_storable(v: u64) -> Result<(), StoreError> {
     if v > MAX_STORED {
         Err(StoreError::OutOfRange)
@@ -56,9 +57,15 @@ fn check_storable(v: u64) -> Result<(), StoreError> {
 }
 
 impl Store for ModelStore {
-    fn create(&mut self, net: &Net, counts: &[usize]) -> Result<InstanceId, StoreError> {
-        let marking = Marking::initial(net, counts)?;
+    fn create(
+        &mut self,
+        net: &Net,
+        counts: &[usize],
+        start: Timestamp,
+    ) -> Result<InstanceId, StoreError> {
+        let marking = Marking::initial(net, counts, start)?;
         check_storable(marking.next_id())?;
+        check_storable(start)?;
         let id = self.instances.keys().next_back().map_or(1, |last| last + 1);
         self.instances.insert(
             id,
@@ -66,6 +73,7 @@ impl Store for ModelStore {
                 version: 0,
                 counts: counts.to_vec(),
                 tokens: marking.token_slice().to_vec(),
+                start,
                 next: marking.next_id(),
                 journal: Vec::new(),
             },
@@ -136,11 +144,12 @@ mod tests {
     fn ids_above_the_stored_range_are_rejected() {
         let net = example::net();
         let mut store = ModelStore::new();
-        let id = store.create(&net, &example::initial_counts()).unwrap();
+        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
         let e = store.instances.get_mut(&id).unwrap();
         e.tokens = vec![Token {
             id: MAX_STORED - 1,
             place: example::START,
+            time: 0,
         }];
         e.next = MAX_STORED;
         let m = store.load(&net, id).unwrap().marking;

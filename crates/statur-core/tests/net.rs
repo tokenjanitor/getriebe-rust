@@ -3,8 +3,8 @@
 
 use statur_core::example;
 use statur_core::net::{
-    Binding, FireError, JournalEntry, Marking, MarkingError, Net, NetError, ReplayError, Token,
-    Transition,
+    Binding, FireError, InboxError, JournalEntry, Marking, MarkingError, Net, NetError, Output,
+    ReplayError, Request, Token, Transition,
 };
 
 const SPLIT: usize = 0;
@@ -13,8 +13,11 @@ const DIVIDE: usize = 2;
 const MERGE: usize = 3;
 const JOIN: usize = 4;
 
+/// The start time of the instances in these tests.
+const T0: u64 = 100;
+
 fn start(net: &Net) -> Marking {
-    Marking::initial(net, &example::initial_counts()).unwrap()
+    Marking::initial(net, &example::initial_counts(), T0).unwrap()
 }
 
 fn place(m: &Marking, p: usize) -> Vec<u64> {
@@ -42,10 +45,12 @@ fn initial_marking_issues_ids_from_zero() {
         m.token_slice(),
         &[Token {
             id: 0,
-            place: example::START
+            place: example::START,
+            time: T0
         }]
     );
     assert_eq!(m.next_id(), 1);
+    assert_eq!(m.start_time(), T0);
 }
 
 // NET-002
@@ -78,7 +83,18 @@ fn firing_consumes_the_binding_and_issues_fresh_ids() {
     let f = m.fire(&net, SPLIT, b).unwrap();
     assert_eq!(
         f.produced,
-        vec![Token { id: 1, place: 1 }, Token { id: 2, place: 2 }]
+        vec![
+            Token {
+                id: 1,
+                place: 1,
+                time: T0
+            },
+            Token {
+                id: 2,
+                place: 2,
+                time: T0
+            }
+        ]
     );
     assert_eq!(place(&m, example::START), Vec::<u64>::new());
     assert_eq!(m.next_id(), 3);
@@ -87,7 +103,18 @@ fn firing_consumes_the_binding_and_issues_fresh_ids() {
     let f = m.fire(&net, DIVIDE, b).unwrap();
     assert_eq!(
         f.produced,
-        vec![Token { id: 3, place: 4 }, Token { id: 4, place: 4 }]
+        vec![
+            Token {
+                id: 3,
+                place: 4,
+                time: T0
+            },
+            Token {
+                id: 4,
+                place: 4,
+                time: T0
+            }
+        ]
     );
     assert_eq!(
         m.token_slice().iter().map(|k| k.id).collect::<Vec<_>>(),
@@ -161,7 +188,7 @@ fn replay_of_the_journal_yields_the_live_marking() {
     run(&net, &mut m, &mut journal);
     assert_eq!(place(&m, example::DONE).len(), 1);
     assert_eq!(m.token_slice().len(), 1);
-    let replayed = Marking::replay(&net, &example::initial_counts(), &journal).unwrap();
+    let replayed = Marking::replay(&net, &example::initial_counts(), T0, &journal).unwrap();
     assert_eq!(replayed, m);
 }
 
@@ -169,7 +196,7 @@ fn replay_of_the_journal_yields_the_live_marking() {
 #[test]
 fn replay_rejects_a_journal_that_does_not_fit() {
     let net = example::net();
-    let entry = |transition, consumed| JournalEntry {
+    let entry = |transition, consumed| JournalEntry::Fire {
         transition,
         binding: Binding { consumed },
     };
@@ -178,11 +205,11 @@ fn replay_rejects_a_journal_that_does_not_fit() {
         entry(JOIN, vec![vec![], vec![], vec![2], vec![1], vec![], vec![]]),
     ];
     assert_eq!(
-        Marking::replay(&net, &example::initial_counts(), &journal),
-        Err(ReplayError::NotEnabled { index: 1 })
+        Marking::replay(&net, &example::initial_counts(), T0, &journal),
+        Err(ReplayError::DoesNotFit { index: 1 })
     );
     assert_eq!(
-        Marking::replay(&net, &[1], &journal),
+        Marking::replay(&net, &[1], T0, &journal),
         Err(ReplayError::WrongNet)
     );
 }
@@ -193,8 +220,9 @@ fn ids_exhausted_is_an_error() {
     let tokens = vec![Token {
         id: u64::MAX - 1,
         place: example::START,
+        time: T0,
     }];
-    let mut m = Marking::from_parts(&net, tokens, u64::MAX).unwrap();
+    let mut m = Marking::from_parts(&net, tokens, T0, u64::MAX).unwrap();
     let b = m.lowest_binding(&net, SPLIT).unwrap();
     assert_eq!(m.fire(&net, SPLIT, b), Err(FireError::IdsExhausted));
     assert_eq!(m.next_id(), u64::MAX);
@@ -205,29 +233,396 @@ fn constructors_check_their_input() {
     let bad = vec![Transition {
         pre: vec![1],
         post: vec![0, 1],
+        requests: vec![],
     }];
     assert_eq!(
-        Net::new(2, bad).unwrap_err(),
+        Net::new(2, vec![], bad).unwrap_err(),
         NetError::WeightCount { transition: 0 }
     );
     let net = example::net();
     assert_eq!(
-        Marking::initial(&net, &[1, 0]).unwrap_err(),
+        Marking::initial(&net, &[1, 0], T0).unwrap_err(),
         MarkingError::WrongNet
     );
-    let unsorted = vec![Token { id: 2, place: 0 }, Token { id: 1, place: 0 }];
+    let token = |id, place| Token {
+        id,
+        place,
+        time: T0,
+    };
+    let unsorted = vec![token(2, 0), token(1, 0)];
     assert_eq!(
-        Marking::from_parts(&net, unsorted, 3).unwrap_err(),
+        Marking::from_parts(&net, unsorted, T0, 3).unwrap_err(),
         MarkingError::Malformed
     );
-    let too_high = vec![Token { id: 3, place: 0 }];
+    let too_high = vec![token(3, 0)];
     assert_eq!(
-        Marking::from_parts(&net, too_high, 3).unwrap_err(),
+        Marking::from_parts(&net, too_high, T0, 3).unwrap_err(),
         MarkingError::Malformed
     );
-    let no_place = vec![Token { id: 0, place: 6 }];
+    let no_place = vec![token(0, 6)];
     assert_eq!(
-        Marking::from_parts(&net, no_place, 3).unwrap_err(),
+        Marking::from_parts(&net, no_place, T0, 3).unwrap_err(),
         MarkingError::Malformed
+    );
+}
+
+// ---- Inbox places, requests and timestamps ----
+
+/// A net with an effect and a timer. Places: 0 `start`, 1 `waiting`, 2 `result`, 3 `failure`, 4 `timeout`, 5 `done`;
+/// the places 2, 3 and 4 are inbox places. Transitions:
+///
+/// | Transition | Consumes | Produces | Requests |
+/// |---|---|---|---|
+/// | 0 `ask` | `start` | `waiting` | effect (`result`, `failure`), timer (`timeout`, 1000) |
+/// | 1 `accept` | `waiting`, `result` | `done` | |
+/// | 2 `fail` | `waiting`, `failure` | `done` | |
+/// | 3 `expire` | `waiting`, `timeout` | `done` | |
+mod effects {
+    use super::*;
+
+    pub const START: usize = 0;
+    pub const WAITING: usize = 1;
+    pub const RESULT: usize = 2;
+    pub const FAILURE: usize = 3;
+    pub const TIMEOUT: usize = 4;
+    pub const DONE: usize = 5;
+    pub const ASK: usize = 0;
+    pub const ACCEPT: usize = 1;
+    pub const FAIL: usize = 2;
+    pub const EXPIRE: usize = 3;
+    pub const DURATION: u64 = 1000;
+
+    pub fn only(p: usize) -> Vec<usize> {
+        (0..6).map(|q| usize::from(q == p)).collect()
+    }
+
+    pub fn these(ps: &[usize]) -> Vec<usize> {
+        (0..6).map(|q| usize::from(ps.contains(&q))).collect()
+    }
+
+    pub fn transitions() -> Vec<Transition> {
+        let t = |pre, post, requests| Transition {
+            pre,
+            post,
+            requests,
+        };
+        vec![
+            t(
+                only(START),
+                only(WAITING),
+                vec![
+                    Request::Effect {
+                        result: RESULT,
+                        failure: FAILURE,
+                    },
+                    Request::Timer {
+                        place: TIMEOUT,
+                        duration: DURATION,
+                    },
+                ],
+            ),
+            t(these(&[WAITING, RESULT]), only(DONE), vec![]),
+            t(these(&[WAITING, FAILURE]), only(DONE), vec![]),
+            t(these(&[WAITING, TIMEOUT]), only(DONE), vec![]),
+        ]
+    }
+
+    pub fn net() -> Net {
+        Net::new(6, vec![RESULT, FAILURE, TIMEOUT], transitions()).unwrap()
+    }
+
+    pub fn counts() -> Vec<usize> {
+        only(START)
+    }
+}
+
+fn fire_lowest(net: &Net, m: &mut Marking, t: usize) -> statur_core::net::Firing {
+    let b = m.lowest_binding(net, t).unwrap();
+    m.fire(net, t, b).unwrap()
+}
+
+// NET-006, NET-007
+#[test]
+fn net_checks_inbox_places_and_requests() {
+    use effects::*;
+    let net = net();
+    assert!(net.is_inbox(RESULT) && net.is_inbox(TIMEOUT));
+    assert!(!net.is_inbox(WAITING) && !net.is_inbox(99));
+    assert_eq!(
+        Net::new(6, vec![RESULT, 6], transitions()).unwrap_err(),
+        NetError::InboxPlace { index: 1 }
+    );
+    assert_eq!(
+        Net::new(6, vec![RESULT, FAILURE, TIMEOUT, DONE], transitions()).unwrap_err(),
+        NetError::ArcIntoInbox {
+            transition: 1,
+            place: DONE
+        }
+    );
+    let with_request = |r| {
+        let mut ts = transitions();
+        ts[FAIL].requests = vec![r];
+        Net::new(6, vec![RESULT, FAILURE, TIMEOUT], ts).unwrap_err()
+    };
+    let bad = NetError::Request {
+        transition: FAIL,
+        index: 0,
+    };
+    assert_eq!(
+        with_request(Request::Effect {
+            result: DONE,
+            failure: FAILURE
+        }),
+        bad
+    );
+    assert_eq!(
+        with_request(Request::Effect {
+            result: RESULT,
+            failure: RESULT
+        }),
+        bad
+    );
+    assert_eq!(
+        with_request(Request::Timer {
+            place: WAITING,
+            duration: 1
+        }),
+        bad
+    );
+}
+
+// NET-007, NET-008
+#[test]
+fn firing_hands_over_one_output_per_request_in_order() {
+    use effects::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    let f = fire_lowest(&net, &mut m, ASK);
+    assert_eq!(
+        f.outputs,
+        vec![
+            Output::Effect {
+                index: 0,
+                result: RESULT,
+                failure: FAILURE
+            },
+            Output::Timer {
+                index: 1,
+                place: TIMEOUT,
+                deadline: T0 + DURATION
+            },
+        ]
+    );
+    assert_eq!(
+        f.produced,
+        vec![Token {
+            id: 1,
+            place: WAITING,
+            time: T0
+        }]
+    );
+    m.write_inbox(&net, TIMEOUT, T0 + DURATION).unwrap();
+    let f = fire_lowest(&net, &mut m, EXPIRE);
+    assert!(f.outputs.is_empty());
+}
+
+// NET-009, NET-005, NET-008
+#[test]
+fn inbox_write_adds_one_token_and_the_firing_takes_the_latest_time() {
+    use effects::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    fire_lowest(&net, &mut m, ASK);
+    assert!(!m.is_enabled(&net, ACCEPT));
+    let w = m.write_inbox(&net, RESULT, T0 + 150).unwrap();
+    assert_eq!(
+        w.token,
+        Token {
+            id: 2,
+            place: RESULT,
+            time: T0 + 150
+        }
+    );
+    assert_eq!(
+        w.entry,
+        JournalEntry::Inbox {
+            place: RESULT,
+            time: T0 + 150
+        }
+    );
+    assert_eq!(m.next_id(), 3);
+    let f = fire_lowest(&net, &mut m, ACCEPT);
+    assert_eq!(
+        f.produced,
+        vec![Token {
+            id: 3,
+            place: DONE,
+            time: T0 + 150
+        }]
+    );
+}
+
+// NET-008
+#[test]
+fn a_firing_without_inputs_takes_the_start_time() {
+    let ts = vec![Transition {
+        pre: vec![0, 0],
+        post: vec![1, 0],
+        requests: vec![Request::Timer {
+            place: 1,
+            duration: 5,
+        }],
+    }];
+    let net = Net::new(2, vec![1], ts).unwrap();
+    let mut m = Marking::initial(&net, &[0, 0], T0).unwrap();
+    m.write_inbox(&net, 1, T0 + 50).unwrap();
+    let f = fire_lowest(&net, &mut m, 0);
+    assert_eq!(f.produced[0].time, T0);
+    assert_eq!(
+        f.outputs,
+        vec![Output::Timer {
+            index: 0,
+            place: 1,
+            deadline: T0 + 5
+        }]
+    );
+}
+
+// NET-009
+#[test]
+fn writing_into_a_place_that_is_not_an_inbox_place_fails() {
+    use effects::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    for p in [START, WAITING, DONE, 6, 99] {
+        assert_eq!(m.write_inbox(&net, p, T0), Err(InboxError::NotInbox));
+    }
+    let small = Net::new(2, vec![1], vec![]).unwrap();
+    let mut other = Marking::initial(&small, &[0, 0], T0).unwrap();
+    assert_eq!(
+        other.write_inbox(&net, RESULT, T0),
+        Err(InboxError::NotInbox)
+    );
+    assert_eq!(m.token_slice().len(), 1);
+    assert_eq!(m.next_id(), 1);
+}
+
+// NET-008
+#[test]
+fn overflowing_deadlines_and_ids_are_errors() {
+    use effects::*;
+    let net = net();
+    let late = u64::MAX - DURATION + 1;
+    let mut m = Marking::initial(&net, &counts(), late).unwrap();
+    let b = m.lowest_binding(&net, ASK).unwrap();
+    assert_eq!(m.fire(&net, ASK, b), Err(FireError::DeadlineOverflow));
+    assert_eq!(m.next_id(), 1);
+    assert_eq!(place(&m, START), vec![0]);
+
+    let tokens = vec![Token {
+        id: u64::MAX - 1,
+        place: WAITING,
+        time: T0,
+    }];
+    let mut m = Marking::from_parts(&net, tokens, T0, u64::MAX).unwrap();
+    assert_eq!(
+        m.write_inbox(&net, RESULT, T0),
+        Err(InboxError::IdsExhausted)
+    );
+    assert_eq!(m.next_id(), u64::MAX);
+}
+
+// NET-004, NET-007
+#[test]
+fn outputs_do_not_depend_on_binding_order() {
+    let ts = vec![Transition {
+        pre: vec![2, 0],
+        post: vec![0, 0],
+        requests: vec![Request::Timer {
+            place: 1,
+            duration: 7,
+        }],
+    }];
+    let net = Net::new(2, vec![1], ts).unwrap();
+    let tokens = vec![
+        Token {
+            id: 0,
+            place: 0,
+            time: T0 + 30,
+        },
+        Token {
+            id: 1,
+            place: 0,
+            time: T0 + 10,
+        },
+    ];
+    let mut outputs = Vec::new();
+    for consumed in [vec![vec![0, 1], vec![]], vec![vec![1, 0], vec![]]] {
+        let mut m = Marking::from_parts(&net, tokens.clone(), T0, 2).unwrap();
+        outputs.push(m.fire(&net, 0, Binding { consumed }).unwrap().outputs);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(
+        outputs[0],
+        vec![Output::Timer {
+            index: 0,
+            place: 1,
+            deadline: T0 + 37
+        }]
+    );
+}
+
+// FIRE-004, NET-009
+#[test]
+fn replay_over_firings_and_inbox_tokens_yields_the_live_marking() {
+    use effects::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    let mut journal = vec![fire_lowest(&net, &mut m, ASK).entry];
+    journal.push(m.write_inbox(&net, TIMEOUT, T0 + DURATION).unwrap().entry);
+    journal.push(m.write_inbox(&net, RESULT, T0 + 2000).unwrap().entry);
+    journal.push(fire_lowest(&net, &mut m, EXPIRE).entry);
+    assert_eq!(place(&m, DONE), vec![4]);
+    assert_eq!(place(&m, RESULT), vec![3]);
+    let replayed = Marking::replay(&net, &counts(), T0, &journal).unwrap();
+    assert_eq!(replayed, m);
+    assert_ne!(
+        Marking::replay(&net, &counts(), T0 + 1, &journal).unwrap(),
+        m
+    );
+}
+
+// FIRE-004
+#[test]
+fn replay_rejects_an_inbox_entry_for_another_place() {
+    use effects::*;
+    let net = net();
+    let journal = vec![
+        JournalEntry::Inbox {
+            place: RESULT,
+            time: T0,
+        },
+        JournalEntry::Inbox {
+            place: WAITING,
+            time: T0,
+        },
+    ];
+    assert_eq!(
+        Marking::replay(&net, &counts(), T0, &journal),
+        Err(ReplayError::DoesNotFit { index: 1 })
+    );
+}
+
+// FIRE-004
+#[test]
+fn replay_rejects_an_inbox_entry_for_a_place_out_of_range() {
+    use effects::*;
+    let journal = vec![JournalEntry::Inbox {
+        place: 99,
+        time: T0,
+    }];
+    assert_eq!(
+        Marking::replay(&net(), &counts(), T0, &journal),
+        Err(ReplayError::DoesNotFit { index: 0 })
     );
 }

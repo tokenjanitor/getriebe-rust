@@ -10,44 +10,97 @@ verus! {
 /// Identity of a token. Ids are issued in increasing order and never reused within a process instance.
 pub type TokenId = nat;
 
+/// Time of the injected clock in milliseconds; the net core only compares and adds. NET-008
+pub type Time = nat;
+
+/// A request of a transition, handed to the shell when the transition fires. NET-007
+pub enum SpecRequest {
+    /// An effect: its result enters place `result`, its failure place `failure`.
+    Effect { result: nat, failure: nat },
+    /// A timer: its token enters place `place` at the deadline.
+    Timer { place: nat, duration: nat },
+}
+
 /// A transition: `pre[p]` is the weight of the arc from place `p`, `post[p]` the weight of the arc to place `p`
-/// (0 means no arc).
+/// (0 means no arc), and `requests` the requests a firing hands to the shell, in order.
 pub struct SpecTransition {
     pub pre: Seq<nat>,
     pub post: Seq<nat>,
+    pub requests: Seq<SpecRequest>,
 }
 
-/// A net with the places `0..places` and the transitions `0..transitions.len()`. NET-001
+/// A net with the places `0..places` and the transitions `0..transitions.len()`; `inbox` holds the inbox places.
+/// NET-001, NET-006
 pub struct SpecNet {
     pub places: nat,
+    pub inbox: Set<nat>,
     pub transitions: Seq<SpecTransition>,
 }
 
-/// A marking: the set of tokens in each place, and the lowest id that has not been issued yet. NET-001
+/// A marking: the set of tokens in each place, the timestamp of every token, the start time of the instance, and the
+/// lowest id that has not been issued yet. NET-001, NET-008
 pub struct SpecMarking {
     pub tokens: Seq<Set<TokenId>>,
+    pub time: Map<TokenId, Time>,
+    pub start: Time,
     pub next: TokenId,
 }
 
 /// A binding: for each place, the tokens a firing consumes from it.
 pub type SpecBinding = Seq<Seq<TokenId>>;
 
-/// A journal entry: the fired transition and its binding.
-pub struct SpecEntry {
-    pub transition: nat,
-    pub binding: SpecBinding,
+/// What a firing hands to the shell for request `index` of its transition. NET-007
+pub enum SpecOutput {
+    Effect { index: nat, result: nat, failure: nat },
+    Timer { index: nat, place: nat, deadline: Time },
 }
 
-/// Every transition has one weight per place.
+/// A journal entry: a firing, or a token written into an inbox place. FIRE-004, NET-009
+pub enum SpecEntry {
+    Fire { transition: nat, binding: SpecBinding },
+    Inbox { place: nat, time: Time },
+}
+
+/// A request names inbox places only, and the result and failure places of an effect differ. NET-007
+pub open spec fn request_ok(net: SpecNet, r: SpecRequest) -> bool {
+    match r {
+        SpecRequest::Effect { result, failure } => net.inbox.contains(result) && net.inbox.contains(failure)
+            && result != failure,
+        SpecRequest::Timer { place, .. } => net.inbox.contains(place),
+    }
+}
+
+/// Every transition has one weight per place, every inbox place is a place, no transition has an arc into an inbox
+/// place, and every request names inbox places only. NET-006, NET-007
 pub open spec fn well_formed(net: SpecNet) -> bool {
-    forall|t: int|
+    &&& forall|p: nat| #[trigger] net.inbox.contains(p) ==> p < net.places
+    &&& forall|t: int|
         0 <= t < net.transitions.len() ==> {
             &&& (#[trigger] net.transitions[t]).pre.len() == net.places
             &&& net.transitions[t].post.len() == net.places
+            &&& forall|p: int|
+                0 <= p < net.places && net.inbox.contains(p as nat) ==> #[trigger] net.transitions[t].post[p] == 0
+            &&& forall|i: int|
+                0 <= i < net.transitions[t].requests.len() ==> request_ok(
+                    net,
+                    #[trigger] net.transitions[t].requests[i],
+                )
         }
 }
 
-/// A marking of `net`: one set per place, every token lies in exactly one place, and every id is below `next`.
+/// The union of the sets `s[p]`.
+pub open spec fn union_all(s: Seq<Set<TokenId>>) -> Set<TokenId>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Set::empty()
+    } else {
+        union_all(s.drop_last()).union(s.last())
+    }
+}
+
+/// A marking of `net`: one set per place, every token lies in exactly one place, every id is below `next`, and the
+/// timestamps are those of the live tokens. NET-001, NET-008
 pub open spec fn is_marking(net: SpecNet, m: SpecMarking) -> bool {
     &&& m.tokens.len() == net.places
     &&& forall|p: int, id: TokenId| 0 <= p < m.tokens.len() && #[trigger] m.tokens[p].contains(id) ==> id < m.next
@@ -55,6 +108,7 @@ pub open spec fn is_marking(net: SpecNet, m: SpecMarking) -> bool {
         0 <= p < m.tokens.len() && 0 <= q < m.tokens.len() && p != q ==> #[trigger] m.tokens[p].disjoint(
             #[trigger] m.tokens[q],
         )
+    &&& m.time.dom() == union_all(m.tokens)
 }
 
 /// The classical enabling rule: every input place holds at least as many tokens as the arc weight. NET-002
@@ -98,36 +152,125 @@ pub open spec fn fresh(w: Seq<nat>, next: TokenId, p: int) -> Set<TokenId> {
     Set::range(next + offset(w, p), next + offset(w, p) + w[p])
 }
 
-/// Firing `t` with binding `b`: the bound tokens leave their places, and `post[p]` new tokens with fresh ids enter
-/// each place `p`. Defined only for an enabled transition. NET-003, NET-004
+/// The ids a binding names, place after place.
+pub open spec fn consumed(b: SpecBinding) -> Seq<TokenId>
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        Seq::empty()
+    } else {
+        consumed(b.drop_last()) + b.last()
+    }
+}
+
+/// The latest `time[id]` over the ids `ids`, or `none` if there are none.
+pub open spec fn latest(time: Map<TokenId, Time>, ids: Seq<TokenId>, none: Time) -> Time
+    decreases ids.len(),
+{
+    if ids.len() == 0 {
+        none
+    } else {
+        let before = latest(time, ids.drop_last(), none);
+        if ids.len() == 1 || before < time[ids.last()] {
+            time[ids.last()]
+        } else {
+            before
+        }
+    }
+}
+
+/// The time of a firing: the latest timestamp among the tokens of `b`, or `m.start` if `b` names none. NET-008
+pub open spec fn firing_time(m: SpecMarking, b: SpecBinding) -> Time {
+    latest(m.time, consumed(b), m.start)
+}
+
+/// Firing `t` with binding `b`: the bound tokens leave their places and lose their timestamps, `post[p]` new tokens
+/// with fresh ids enter each place `p` and carry the time of the firing, and the start time is kept. Defined only for
+/// an enabled transition. NET-003, NET-004, NET-008
 pub open spec fn fire(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking
     recommends
         enabled_by(net, m, t, b),
 {
     let post = net.transitions[t as int].post;
+    let tokens = Seq::new(
+        net.places,
+        |p: int| m.tokens[p].difference(b[p].to_set()).union(fresh(post, m.next, p)),
+    );
+    let now = firing_time(m, b);
     SpecMarking {
-        tokens: Seq::new(
-            net.places,
-            |p: int| m.tokens[p].difference(b[p].to_set()).union(fresh(post, m.next, p)),
+        tokens,
+        time: Map::new(
+            union_all(tokens),
+            |id: TokenId|
+                if id < m.next {
+                    m.time[id]
+                } else {
+                    now
+                },
         ),
+        start: m.start,
         next: m.next + total(post),
     }
 }
 
-/// The initial marking of an instance: `counts[p]` tokens in place `p`, with the ids `0..` issued place by place.
-pub open spec fn initial(counts: Seq<nat>) -> SpecMarking {
-    SpecMarking { tokens: Seq::new(counts.len(), |p: int| fresh(counts, 0, p)), next: total(counts) }
+/// The output for request `r` at index `i` of a firing at time `now`. NET-007, NET-008
+pub open spec fn output_for(r: SpecRequest, i: nat, now: Time) -> SpecOutput {
+    match r {
+        SpecRequest::Effect { result, failure } => SpecOutput::Effect { index: i, result, failure },
+        SpecRequest::Timer { place, duration } => SpecOutput::Timer { index: i, place, deadline: now + duration },
+    }
 }
 
-/// One step of replay: fire the entry if it is enabled, otherwise the journal does not fit the net.
-pub open spec fn replay_step(net: SpecNet, m: Option<SpecMarking>, e: SpecEntry) -> Option<SpecMarking> {
-    match m {
-        None => None,
-        Some(m) => if enabled_by(net, m, e.transition, e.binding) {
-            Some(fire(net, m, e.transition, e.binding))
+/// One output per request of `t`, in order. NET-007
+pub open spec fn outputs(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> Seq<SpecOutput> {
+    let rs = net.transitions[t as int].requests;
+    Seq::new(rs.len(), |i: int| output_for(rs[i], i as nat, firing_time(m, b)))
+}
+
+/// Writing a token into place `p`: the token `m.next` with timestamp `time` enters `p`, and `next` grows by one.
+/// NET-009
+pub open spec fn write_inbox(net: SpecNet, m: SpecMarking, p: nat, time: Time) -> SpecMarking {
+    SpecMarking {
+        tokens: m.tokens.update(p as int, m.tokens[p as int].insert(m.next)),
+        time: m.time.insert(m.next, time),
+        start: m.start,
+        next: m.next + 1,
+    }
+}
+
+/// The initial marking of an instance that starts at `start`: `counts[p]` tokens in place `p`, with the ids `0..`
+/// issued place by place, every token stamped `start`. NET-008
+pub open spec fn initial(counts: Seq<nat>, start: Time) -> SpecMarking {
+    let tokens = Seq::new(counts.len(), |p: int| fresh(counts, 0, p));
+    SpecMarking { tokens, time: Map::new(union_all(tokens), |id: TokenId| start), start, next: total(counts) }
+}
+
+/// One change of either kind: `fire` for a `Fire` entry that is enabled, `write_inbox` for an `Inbox` entry into an
+/// inbox place, otherwise `None` (the entry does not fit the net or the marking).
+pub open spec fn step(net: SpecNet, m: SpecMarking, e: SpecEntry) -> Option<SpecMarking> {
+    match e {
+        SpecEntry::Fire { transition, binding } => if enabled_by(net, m, transition, binding) {
+            Some(fire(net, m, transition, binding))
         } else {
             None
         },
+        SpecEntry::Inbox { place, time } => if place < net.places && net.inbox.contains(place) {
+            Some(write_inbox(net, m, place, time))
+        } else {
+            None
+        },
+    }
+}
+
+/// The ids that entry `e` issues in `m`: the block of a firing (the union of `fresh(post, m.next, p)` over the
+/// places), or `{m.next}` for an inbox entry. NET-005, NET-009
+pub open spec fn issued(net: SpecNet, m: SpecMarking, e: SpecEntry) -> Set<TokenId> {
+    match e {
+        SpecEntry::Fire { transition, .. } => {
+            let post = net.transitions[transition as int].post;
+            union_all(Seq::new(net.places, |p: int| fresh(post, m.next, p)))
+        },
+        SpecEntry::Inbox { .. } => set![m.next],
     }
 }
 
@@ -138,13 +281,16 @@ pub open spec fn replay_from(net: SpecNet, m: Option<SpecMarking>, j: Seq<SpecEn
     if j.len() == 0 {
         m
     } else {
-        replay_step(net, replay_from(net, m, j.drop_last()), j.last())
+        match replay_from(net, m, j.drop_last()) {
+            None => None,
+            Some(m2) => step(net, m2, j.last()),
+        }
     }
 }
 
 /// Replay of the journal of an instance from its initial marking. FIRE-004
-pub open spec fn replay(net: SpecNet, counts: Seq<nat>, j: Seq<SpecEntry>) -> Option<SpecMarking> {
-    replay_from(net, Some(initial(counts)), j)
+pub open spec fn replay(net: SpecNet, counts: Seq<nat>, start: Time, j: Seq<SpecEntry>) -> Option<SpecMarking> {
+    replay_from(net, Some(initial(counts, start)), j)
 }
 
 } // verus!

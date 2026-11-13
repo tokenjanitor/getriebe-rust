@@ -18,9 +18,10 @@ fn random_net(rng: &mut Rng) -> Net {
                 .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
                 .collect(),
             post: (0..places).map(|_| rng.index(3)).collect(),
+            requests: Vec::new(),
         })
         .collect();
-    Net::new(places, transitions).unwrap()
+    Net::new(places, Vec::new(), transitions).unwrap()
 }
 
 /// A random binding that enables `t` in `m`, if there is one.
@@ -122,11 +123,18 @@ fn random_call(
         if rng.chance(10) {
             counts.push(1);
         }
-        let what = format!("create {counts:?}");
+        // Now and then a start time at or above the range of the store, which both stores must reject alike.
+        let max_stored = i64::MAX as u64;
+        let start = if rng.chance(5) {
+            [max_stored, max_stored + 1, u64::MAX][rng.index(3)]
+        } else {
+            rng.below(1_000_000)
+        };
+        let what = format!("create {counts:?} at {start}");
         return (
             what,
-            outcome(&model.create(net, &counts)),
-            outcome(&sqlite.create(net, &counts)),
+            outcome(&model.create(net, &counts, start)),
+            outcome(&sqlite.create(net, &counts, start)),
         );
     }
     let id: InstanceId = if rng.chance(3) {

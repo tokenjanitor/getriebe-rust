@@ -21,6 +21,13 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   keep their name, but facts about them must be repeated in the invariant.
 - **`use_type_invariant` needs a tracked or exec value.** A `proof fn` that relies on a type invariant takes its
   argument as `tracked`; exec values can be passed there.
+- **A struct with a type invariant is checked where it is built.** Building it before the `proof` block that
+  establishes the invariant fails with "constructed value may fail to meet its declared type invariant"; prove first,
+  construct last.
+- **A parameter used only in specifications warns in the plain build.** `cargo build` erases the specifications, so
+  the parameter is unused and clippy (`-D warnings`) fails S0. Pass it as `Ghost(x): Ghost<T>` instead.
+- **A local variable hides a spec function of the same name.** In `proof` blocks, `let outputs = ...` shadows
+  `spec::outputs`, and rustc reports "expected function" (E0618). Name locals differently.
 - **`quint compile --target=tlaplus` emits only what `init`, `step` and `--invariant` reach.** Without
   `--invariant`, TLC reports the invariant as undefined. The output also needs the `Apalache` and `Variants` modules
   from the Apalache jar and starts with server log lines; `models/quint/check.sh` handles all three.

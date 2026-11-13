@@ -10,7 +10,8 @@
 //! | 3 `merge` | 2 `d` | `c` |
 //! | 4 `join` | `b`, `c` | `done` |
 //!
-//! From one token in `start`, every maximal run ends with one token in `done`.
+//! From one token in `start`, every maximal run ends with one token in `done`. The net has no inbox places and no
+//! requests.
 
 use crate::net::{Net, Transition};
 use vstd::prelude::*;
@@ -47,8 +48,9 @@ fn transition(pre: Vec<usize>, post: Vec<usize>) -> (t: Transition)
     ensures
         t.pre == pre,
         t.post == post,
+        t.requests@.len() == 0,
 {
-    Transition { pre, post }
+    Transition { pre, post, requests: Vec::new() }
 }
 
 /// The transitions of the example net.
@@ -56,7 +58,9 @@ fn transition(pre: Vec<usize>, post: Vec<usize>) -> (t: Transition)
 pub fn transitions() -> (r: Vec<Transition>)
     ensures
         r@.len() == 5,
-        forall|t: int| 0 <= t < 5 ==> (#[trigger] r@[t]).pre@.len() == PLACES && r@[t].post@.len() == PLACES,
+        forall|t: int|
+            0 <= t < 5 ==> (#[trigger] r@[t]).pre@.len() == PLACES && r@[t].post@.len() == PLACES
+                && r@[t].requests@.len() == 0,
 {
     let mut r: Vec<Transition> = Vec::new();
     r.push(transition(row(1, 0, 0, 0, 0, 0), row(0, 1, 1, 0, 0, 0)));  // split
@@ -67,11 +71,18 @@ pub fn transitions() -> (r: Vec<Transition>)
     r
 }
 
-/// The example net.
+/// The example net. It has no inbox places and no requests.
 pub fn net() -> (n: Net) {
-    match Net::new(PLACES, transitions()) {
+    let inbox: Vec<usize> = Vec::new();
+    proof {
+        let s = inbox@.map_values(|p: usize| p as nat);
+        assert(s =~= Seq::<nat>::empty());
+        s.to_set_ensures();
+    }
+    match Net::new(PLACES, inbox, transitions()) {
         Ok(n) => n,
-        // `transitions` has one weight per place, so `Net::new` accepts it.
+        // `transitions` has one weight per place and no requests, and there are no inbox places, so `Net::new`
+        // accepts it.
         Err(_) => vstd::pervasive::unreached(),
     }
 }
