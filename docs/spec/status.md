@@ -7,7 +7,7 @@ that every id mentioned in a proof, test or document is defined.
 
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|
-| CONC-001 | concurrency.md | open | - |
+| CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs |
 | CONC-002 | concurrency.md | open | - |
 | CONC-003 | concurrency.md | open | - |
 | CONC-004 | concurrency.md | open | - |
@@ -16,11 +16,11 @@ that every id mentioned in a proof, test or document is defined.
 | CONC-007 | concurrency.md | open | - |
 | CONC-008 | concurrency.md | open | - |
 | TIME-001 | concurrency.md | open | - |
-| FIRE-001 | firing.md | open | - |
+| FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | FIRE-002 | firing.md | open | - |
 | FIRE-003 | firing.md | open | - |
-| FIRE-004 | firing.md | proven | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay |
-| FIRE-005 | firing.md | open | - |
+| FIRE-004 | firing.md | proven | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs |
+| FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs |
 | FIRE-006 | firing.md | open | - |
 | FIRE-007 | firing.md | open | - |
 | FIRE-008 | firing.md | open | - |

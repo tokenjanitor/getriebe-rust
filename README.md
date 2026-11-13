@@ -32,6 +32,9 @@ Commands, run from any directory:
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
 
+Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run outside the gates with
+`cargo test --workspace --release -- --ignored`, using the pinned toolchain.
+
 Budgets assume a warm build cache; the gates print their times and warn when a budget is exceeded. The first run
 downloads and builds the dependencies and takes longer.
 

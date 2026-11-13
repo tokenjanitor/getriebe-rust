@@ -67,6 +67,14 @@ _Avoid_: Side task, callback
 The record of fired transitions with their bindings, written in the firing's transaction and used for audit.
 _Avoid_: Event log, history
 
+**Model store**:
+An in-memory implementation of the store interface, written independently of the embedded store and used as the oracle in differential and crash tests.
+_Avoid_: Mock, fake
+
+**Durability profile**:
+The configured trade-off between durability and speed of the embedded store: `durable` survives a power loss, `dev` only a process crash.
+_Avoid_: Mode
+
 **Store contract**:
 The guarantees the engine assumes from its storage: atomic commit, durability and isolation per process instance through a version check.
 _Avoid_: Persistence layer
