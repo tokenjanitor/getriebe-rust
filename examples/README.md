@@ -4,5 +4,7 @@ Example process models live here as files in the text notation (see [the notatio
 They are compiled, and verified where possible, in CI. The documentation shows excerpts of these files and diagrams
 generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
+The introductory examples in `intro/` are drafts that follow the notation spec and cannot be compiled yet.
+
 Planned: three small introductory examples (approval, parallel work, waiting) and four main examples (crash and
 recovery, timeout and cancel, multi-instance approval, a flawed model), all in an order-handling setting.

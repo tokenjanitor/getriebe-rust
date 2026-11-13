@@ -1,0 +1,19 @@
+// Draft. Introductory example 1: approval.
+process order_approval
+
+data total: int
+data approved: bool control
+
+start    s          "Order received"
+user     check      "Check order"
+xor      decide     "Approved?"
+service  book       "Book order"
+service  reject     "Notify rejection"
+end      done_ok    "Booked"
+end      done_no    "Rejected"
+
+s -> check -> decide
+decide -[approved]-> book
+decide ==> reject
+book -> done_ok
+reject -> done_no

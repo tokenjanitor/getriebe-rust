@@ -1,0 +1,19 @@
+// Draft. Introductory example 2: parallel work, embedded sub-process, call activity.
+process fulfilment
+
+start      s        "Order paid"
+and        split    "Start work"
+subprocess pack     "Pack"
+  start    ps
+  service  pick     "Pick items"
+  service  box      "Box items"
+  end      pe
+  ps -> pick -> box -> pe
+call       invoice  "Write invoice" [process=invoicing in=order out=invoice]
+and        join     "Both done"
+end        e        "Ready to ship"
+
+s -> split
+split -> pack -> join
+split -> invoice -> join
+join -> e

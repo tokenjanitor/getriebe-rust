@@ -1,0 +1,20 @@
+// Draft. Introductory example 3: waiting with a deadline and a reminder loop.
+process payment_wait
+
+data reminders: int[0..3] control
+
+start    s          "Invoice sent"
+xor      retry      "Wait again"
+eventgw  wait       "Payment or deadline"
+catch    paid       message "payment"
+catch    late       timer "P7D"
+service  remind     "Send reminder"      // increases reminders
+xor      again      "Reminders left?"
+end      ok         "Paid"
+end      cancelled  "Cancelled"
+
+s -> retry -> wait
+wait -> paid -> ok
+wait -> late -> remind -> again
+again -[reminders < 3]-> retry
+again ==> cancelled

@@ -38,3 +38,8 @@ One row per requirement id. Status values: proven, checked, tested, assumed, ope
 | LANG-001 | notation.md | open | - |
 | LANG-002 | notation.md | open | - |
 | LANG-003 | notation.md | open | - |
+| LANG-004 | notation.md | open | - |
+| LANG-005 | notation.md | open | - |
+| LANG-006 | notation.md | open | - |
+| LANG-007 | notation.md | open | - |
+| LANG-008 | notation.md | open | - |
