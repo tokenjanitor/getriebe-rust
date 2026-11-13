@@ -14,8 +14,9 @@
   instances or between different senders.
 - **CONC-008** External work is handed out with a lease. An expired lease re-issues the work with the same effect id.
   The attempt limit and the lease duration come from the request, or from the configuration of the shell where the
-  request names none, and are stored in the outbox entry when it is created. After the last attempt expires, a failure
-  token enters the instance.
+  request names none, and are stored in the outbox entry when it is created. A handler that reports an error ends its
+  attempt early: if the attempt is still current, the shell treats its lease as expired. After the last attempt expires,
+  a failure token enters the instance.
 - **CONC-009** Every change that can enable a transition of an instance (an inbox token, the closing of an outbox
   entry) sets the ready hint of the instance. A worker that finds nothing to fire clears the hint first and then reads
   the instance again. At start the shell scans all instances and all open outbox entries.
@@ -27,9 +28,10 @@
 
 Timestamps and deadlines are milliseconds of the injected clock.
 
-- **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable and read
-  only by the timer service, by the expiry of leases and by the transactions that write a result or failure token or
-  create an instance; the firing path never reads it. A deadline is stored as data in the outbox entry (NET-008).
+- **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable; the shell
+  reads it only for the timer service, for leases (writing them, their expiry and the margin of CONC-010) and for the
+  transactions that write a result or failure token or create an instance. The firing path never receives it. A deadline
+  is stored as data in the outbox entry (NET-008).
 - **TIME-002** The timer service writes the timer token and closes the timer entry in one transaction (STORE-010), not
   before the deadline and at most once. The timer token carries the deadline as its timestamp, so a chain of timers
   does not drift by the time the engine was down.

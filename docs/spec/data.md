@@ -12,9 +12,10 @@ the net core needs for conditions on transitions comes with the gateways of the 
   fails its transaction, and nothing changes.
 - **DATA-003** Instance data change only in two kinds of transaction: a firing (FIRE-002) and the acceptance of an
   effect result (FIRE-011). The writes of a firing are computed by the data function of its transition, outside the
-  net core, deterministically from the instance data and without a clock or input and output. If the data function
-  fails or its writes fail the check, the firing does not take place, the shell reports the error, and it does not try
-  that firing again until the instance changes or the engine restarts.
+  net core, deterministically from the instance data at the version that the firing checks (STORE-003), and without a
+  clock or input and output. If the data function fails or its writes fail the check, the firing does not take place,
+  the shell reports the error, and it does not try that firing again until the instance changes or the engine
+  restarts.
 - **DATA-004** The journal record of a firing or of an accepted result holds the values it wrote. Replaying the journal
   of an instance yields its live instance data together with its marking (FIRE-004); replay applies the recorded writes
   and never calls a data function.

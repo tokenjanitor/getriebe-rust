@@ -30,10 +30,13 @@ outbox entry holds:
   the first attempt) and the expiry of the current lease;
 - for a timer: its inbox place and its deadline (NET-008).
 
-A token in an inbox place carries, besides its id and timestamp, the id of the outbox entry it answers.
+A token in an inbox place carries, besides its id and timestamp, the id of the outbox entry it answers. Its journal
+record holds the place, the timestamp, that id and the values written with the token (FIRE-011), so replay rebuilds
+the token and the instance data completely.
 
 - **FIRE-009** The id of an outbox entry is derived from the process instance, the journal position of the firing that
-  created it and the index of its request within that firing. It is unique among the outbox entries of the engine and
+  created it (the version that firing produced, counted from 1) and the index of its request within that firing
+  (counted from 0). It is unique among the outbox entries of the engine and
   never reused, and it appears to the outside as text of the form `instance-position-index`, for example `17-42-0`.
 - **FIRE-010** The inputs of an effect are a copy of the instance data variables that its request names, taken after
   the writes of the firing and stored in the outbox entry. Every attempt of the effect receives the same inputs.
@@ -51,17 +54,19 @@ SQLite and the platform (see below).
 - **STORE-001** A commit is atomic.
 - **STORE-002** A committed transaction survives a crash of the process. In the `durable` profile it also survives a
   crash of the operating system and a power loss, provided the storage device honours flushes.
-- **STORE-003** Writes to one process instance are isolated by a version check: a write with a stale version fails.
-- **STORE-004** A reply to a write request (a firing, a lease, an accepted token) leaves the store only after the
-  transaction that contains the write has committed.
+- **STORE-003** Writes to one process instance are isolated. A firing carries the version it was computed on and fails
+  if that version is stale; the other writes (a lease, an answering token) apply to the version current in their own
+  transaction.
+- **STORE-004** A reply to a write (a firing, a lease, an accepted token) leaves the store only after the transaction
+  that contains the write has committed.
 - **STORE-005** An error from a commit or a sync stops the engine: no further replies, recovery at the next start.
 - **STORE-009** Writing a lease is a conditional update of an open effect entry: it moves the entry from attempt `n` to
   attempt `n + 1` with a new lease expiry only if the entry still has attempt `n`. It changes neither the marking nor
   the version and appends no journal record.
 - **STORE-010** A token that answers an outbox entry (a result, a failure or a timer token) is accepted only if the
   entry is open and, for an effect, the token belongs to the current attempt. Accepting writes the token, the data that
-  comes with it and the journal record, increments the version and closes the entry, all in one transaction; otherwise
-  nothing changes.
+  comes with it and the journal record, increments the version current in the transaction and closes the entry, all in
+  one transaction; otherwise nothing changes.
 
 The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
 [ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:

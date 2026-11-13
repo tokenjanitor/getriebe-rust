@@ -36,7 +36,7 @@ _Avoid_: Queue, mailbox
 **Request**:
 An entry in a transition's ordered list of effects and timers. A firing hands one output per request to the shell,
 which turns it into an outbox entry.
-_Avoid_: Command, call
+_Avoid_: Call, action
 
 **Timestamp**:
 The time a token carries: for a token written into an inbox place the time of the injected clock (for a timer token
@@ -102,8 +102,8 @@ of its request. Every attempt and every token that answers the entry carries it;
 _Avoid_: Request id, correlation id (reserved for messages)
 
 **Attempt**:
-One hand-out of an effect to a worker, numbered from 1. Only a result of the current attempt is accepted.
-_Avoid_: Try, retry (an attempt after the first)
+One hand-out of an effect to its handler, numbered from 1. Only a result of the current attempt is accepted.
+_Avoid_: Try, retry
 
 **Lease**:
 The time an attempt may take, recorded at the outbox entry with the attempt number before the attempt is handed out.
@@ -146,8 +146,8 @@ The part of the engine around the net core that talks to the outside world: stor
 _Avoid_: Runtime, wrapper, host
 
 **Store thread**:
-The thread that owns the only writing connection of the embedded store. It takes write requests from a bounded queue
-and replies only after the commit.
+The thread that owns the only writing connection of the embedded store. It takes writes from a bounded queue and
+replies only after the commit.
 _Avoid_: Writer, database thread
 
 **Group commit**:
@@ -166,7 +166,7 @@ or report late or twice.
 _Avoid_: Callback, external worker
 
 **Timer service**:
-The part of the shell that reads the injected clock, waits for deadlines and writes timer tokens.
+The part of the shell that waits for deadlines, given the time of the injected clock, and writes timer tokens.
 _Avoid_: Scheduler (the part that chooses which instance fires next)
 
 **Protocol model**:

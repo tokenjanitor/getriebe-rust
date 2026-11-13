@@ -3,10 +3,11 @@
 The net core (marking, enabling, firing, journal replay) is pure, synchronous Rust code, proven with
 [Verus](https://github.com/verus-lang/verus): the proofs sit in the code and are erased by a normal `cargo build`. The
 shell around it (store access, the transaction of a firing, effects, timers, workers, delivery of messages) is ordinary
-asynchronous Rust and is tested, not proven. The interplay of shell, store and crashes over time is described by a
-separate protocol model in [Quint](https://github.com/informalsystems/quint), model-checked against the guarantees of
-[ADR 0003](0003-durability-model.md) and [ADR 0004](0004-concurrency-and-messaging-model.md), and used to drive tests
-of the shell (model-based testing).
+Rust around a state machine without input and output of its own ([ADR 0007](0007-shell-as-sans-io-state-machine.md)) and
+is tested, not proven. The interplay of shell, store and crashes over time is described by a separate protocol model in
+[Quint](https://github.com/informalsystems/quint), model-checked against the guarantees of [ADR
+0003](0003-durability-model.md) and [ADR 0004](0004-concurrency-and-messaging-model.md), and used to drive tests of the
+shell (model-based testing).
 
 A comparison spike implemented the same small net core with the same eleven properties (enabling, firing only when
 enabled, a weighted-sum invariant, replay equals the live marking, stale and repeated records are ignored, in-place

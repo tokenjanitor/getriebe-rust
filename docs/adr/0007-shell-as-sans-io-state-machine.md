@@ -3,7 +3,7 @@
 The logic of the shell (scheduler, ready hints, firing workers, effects with leases, the timer service and the restart
 scan) is a deterministic state machine without input and output of its own: it takes events (a reply of the store
 thread, a report of a handler, the current time of the injected clock, a start or a stop) and returns commands (a
-write request to the store thread, a read of an instance, an attempt to hand out, a wake-up at a time). It reads no
+write for the store thread, a read of an instance, an attempt to hand out, a wake-up at a time). It reads no
 clock, opens no file and starts no thread. A driver connects it to the world: in the first version plain threads and
 bounded channels of the Rust standard library (`std::thread`, `std::sync::mpsc::sync_channel`), with one thread for
 the store (ADR 0006), a configured number of firing workers, a pool for handlers and one thread for the clock. The

@@ -44,7 +44,9 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   that takes less than a lease (the clock waits for it). External workers run outside the engine, survive its crashes,
   may hang, and may report late or twice.
 - **Results** are written by one transaction of the owning instance that adds the token and closes the entry, only for
-  an open entry and the current attempt. After the last expired attempt a failure token is written instead.
+  an open entry and the current attempt. After the last expired attempt a failure token is written instead, into
+  the same inbox place (the specification gives it a failure place of its own, FIRE-011; for these guarantees the
+  place makes no difference).
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
   duplicates and accepts only the next sequence number of the sender; the sender's entry is closed in a separate
   transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable.
@@ -81,13 +83,13 @@ Invariants, checked in every reachable state:
 | `NoReplyAfterStoreError` | No reply and no dispatch between a store error and the restart. | STORE-005 |
 | `ReplayEqualsMarking` | Replaying the durable journal from the initial marking yields the marking. | FIRE-002, FIRE-004 |
 | `OutboxEntryRecoverable` | No durable outbox entry is orphaned: an open effect has no lease yet, or the shell watches its lease; a closed entry has arrived where it belongs. | FIRE-006 |
-| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless crashes and store errors lost every attempt. | FIRE-006 |
-| `EffectIdStable` | Every effect id comes from exactly one firing, and every attempt uses that id. | FIRE-007, CONC-008 |
-| `AtMostOneResultPerEffect` | At most one result or failure token per effect, from the attempt that was current when it was accepted. | FIRE-007 |
+| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless crashes and store errors lost every attempt. | FIRE-006, CONC-010 |
+| `EffectIdStable` | Every effect id comes from exactly one firing, and every attempt uses that id. | FIRE-007, FIRE-009, CONC-008 |
+| `AtMostOneResultPerEffect` | At most one result or failure token per effect, from the attempt that was current when it was accepted. | FIRE-007, STORE-010 |
 | `AttemptsBounded` | No effect is handed out more than `MAX_ATTEMPTS` times. | CONC-008 |
 | `InboxConsumedInCommitOrder` | The tokens of each inbox place are consumed in commit order. | CONC-007 |
 | `MessagesOnceInSenderOrder` | Each message reaches the receiver at most once, and the messages of one sender to one receiver arrive in the sender's order. | CONC-006, CONC-007 |
-| `TimerNotEarly` | A timer token is written only when the clock has reached the stored deadline. | TIME-001 |
+| `TimerNotEarly` | A timer token is written only when the clock has reached the stored deadline. | TIME-001, TIME-002 |
 | `CompleteMeansQuiet` | A completed instance has no token and no open outbox entry, and nothing is committed to it afterwards. | FIRE-008 |
 
 `Safety` is their conjunction.
@@ -109,7 +111,8 @@ instance has anything left to fire, so no ready hint was lost on the way. Two ch
   slows TLC down several times).
 - Terminal states: the action `quiescent` stutters only in a final state, so a state in which nothing else is
   enabled and that is not final is a deadlock, which TLC reports with a short counterexample. It runs on all three
-  configurations and found a real defect while the model was written (see `close_without_hint`).
+  configurations and found a real defect while the model was written (see `close_without_hint`). It checks the
+  wake-up rule of CONC-009.
 
 Together they check that every committed outbox entry is eventually carried out and closed, that every inbox token is
 eventually consumed even after a lost ready hint, and that a firing that failed the version check is retried
