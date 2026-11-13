@@ -46,8 +46,8 @@ impl Entry {
     }
 }
 
-/// Checks that `v` (an id bound, a version or a timestamp) fits the range of the embedded store, so that both stores accept the
-/// same inputs.
+/// Checks that `v` (an id bound, a version or a timestamp) fits the range of the embedded store, so that both stores
+/// accept the same inputs.
 fn check_storable(v: u64) -> Result<(), StoreError> {
     if v > MAX_STORED {
         Err(StoreError::OutOfRange)

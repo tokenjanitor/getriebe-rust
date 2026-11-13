@@ -288,6 +288,7 @@ mod effects {
     pub const DONE: usize = 5;
     pub const ASK: usize = 0;
     pub const ACCEPT: usize = 1;
+    pub const FAIL: usize = 2;
     pub const EXPIRE: usize = 3;
     pub const DURATION: u64 = 1000;
 
@@ -360,11 +361,11 @@ fn net_checks_inbox_places_and_requests() {
     );
     let with_request = |r| {
         let mut ts = transitions();
-        ts[2].requests = vec![r];
+        ts[FAIL].requests = vec![r];
         Net::new(6, vec![RESULT, FAILURE, TIMEOUT], ts).unwrap_err()
     };
     let bad = NetError::Request {
-        transition: 2,
+        transition: FAIL,
         index: 0,
     };
     assert_eq!(
@@ -506,6 +507,7 @@ fn writing_into_a_place_that_is_not_an_inbox_place_fails() {
     assert_eq!(m.next_id(), 1);
 }
 
+// NET-008
 #[test]
 fn overflowing_deadlines_and_ids_are_errors() {
     use effects::*;
@@ -608,5 +610,19 @@ fn replay_rejects_an_inbox_entry_for_another_place() {
     assert_eq!(
         Marking::replay(&net, &counts(), T0, &journal),
         Err(ReplayError::DoesNotFit { index: 1 })
+    );
+}
+
+// FIRE-004
+#[test]
+fn replay_rejects_an_inbox_entry_for_a_place_out_of_range() {
+    use effects::*;
+    let journal = vec![JournalEntry::Inbox {
+        place: 99,
+        time: T0,
+    }];
+    assert_eq!(
+        Marking::replay(&net(), &counts(), T0, &journal),
+        Err(ReplayError::DoesNotFit { index: 0 })
     );
 }

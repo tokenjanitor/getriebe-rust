@@ -88,27 +88,6 @@ pub proof fn lemma_time_of_push(s: Seq<Token>, k: Token, id: TokenId)
     assert(s.push(k).drop_last() =~= s);
 }
 
-/// `time_of` of two concatenated row sequences, for an id without a row in the second.
-pub proof fn lemma_time_of_concat(s1: Seq<Token>, s2: Seq<Token>, id: TokenId)
-    requires
-        forall|i: int| 0 <= i < s2.len() ==> (#[trigger] s2[i]).id as nat != id,
-    ensures
-        time_of(s1 + s2, id) == time_of(s1, id),
-    decreases s2.len(),
-{
-    if s2.len() == 0 {
-        assert(s1 + s2 =~= s1);
-    } else {
-        let d2 = s2.drop_last();
-        assert((s1 + s2).drop_last() =~= s1 + d2);
-        assert((s1 + s2).last() == s2[s2.len() - 1]);
-        assert forall|i: int| 0 <= i < d2.len() implies (#[trigger] d2[i]).id as nat != id by {
-            assert(d2[i] == s2[i]);
-        }
-        lemma_time_of_concat(s1, d2, id);
-    }
-}
-
 /// Membership in `ids_in`: an id is there exactly when some row of place `p` carries it.
 pub proof fn lemma_ids_in(s: Seq<Token>, p: int)
     ensures

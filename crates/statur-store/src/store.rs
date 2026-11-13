@@ -60,9 +60,8 @@ pub trait Store {
     /// Fires transition `t` of instance `id` with `binding`, if the instance still has `version` (FIRE-001,
     /// STORE-003; of FIRE-002 the tokens, the journal entry and the version: the store keeps no outbox entries or
     /// instance data yet, so the outputs of the firing are returned but not stored). On success the consumed tokens
-    /// are gone, the produced tokens are stored, the journal
-    /// has the entry with `seq = version + 1`, and the instance has version `version + 1`. On an error nothing
-    /// changed.
+    /// are gone, the produced tokens are stored, the journal has the entry with `seq = version + 1`, and the instance
+    /// has version `version + 1`. On an error nothing changed.
     fn fire(
         &mut self,
         net: &Net,

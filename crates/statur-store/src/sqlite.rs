@@ -275,10 +275,8 @@ impl Store for SqliteStore {
             });
         }
         let mut marking = read_marking(&tx, net, &row)?;
+        let consumed = binding.clone();
         let firing = marking.fire(net, t, binding)?;
-        let JournalEntry::Fire { binding, .. } = &firing.entry else {
-            unreachable!("a firing has a firing entry")
-        };
         check_ids_storable(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
         let instance = row.stored_id;
@@ -286,7 +284,7 @@ impl Store for SqliteStore {
         // are not stored yet (no outbox, no instance data).
         {
             let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
-            for token_id in binding.consumed.iter().flatten() {
+            for token_id in consumed.consumed.iter().flatten() {
                 if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
                     return Err(StoreError::Corrupt(format!(
                         "token {token_id} of instance {id} vanished during the firing"
@@ -301,7 +299,7 @@ impl Store for SqliteStore {
                 instance,
                 to_stored(new_version)?,
                 to_stored(t as u64)?,
-                encode_binding(binding)
+                encode_binding(&consumed)
             ],
         )?;
         let updated = tx.execute(

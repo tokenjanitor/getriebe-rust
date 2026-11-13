@@ -775,7 +775,6 @@ impl Marking {
         Some(b)
     }
 
-
     /// NET-003, NET-004, NET-005, NET-007, NET-008, FIRE-004: fires `t` with binding `b` in place. On success the
     /// marking is the abstract `fire`, the entry is a step from the old marking to the new one, the produced tokens
     /// are exactly the fresh ones and carry the time of the firing, and the outputs are those of the requests of `t`.
@@ -852,7 +851,8 @@ impl Marking {
             Some(o) => o,
         };
         proof {
-            assert forall|i: int| 0 <= i < rs.len() implies #[trigger] rs[i] == net.transitions@[t as int].requests@[i]@ by {
+            assert forall|i: int| 0 <= i < rs.len() implies #[trigger] rs[i]
+                == net.transitions@[t as int].requests@[i]@ by {
             }
             assert(output_views(outs@) =~= outputs(net@, m0, t as nat, b@));
         }
@@ -866,11 +866,15 @@ impl Marking {
                         post,
                         old(self)@.next,
                         p,
-                    ).contains(id) <==> exists|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i].id == id && s[i].place == p) by {
+                    ).contains(id) <==> exists|i: int|
+                        #![trigger s[i]]
+                        0 <= i < s.len() && s[i].id == id && s[i].place == p) by {
                         lemma_ids_in(s, p);
                         assert(ids_in(s, p).contains(id) == fresh(post, old(self)@.next, p).contains(id));
                         if exists|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i].id == id && s[i].place == p {
-                            let i = choose|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i].id == id && s[i].place == p;
+                            let i = choose|i: int|
+                                #![trigger s[i]]
+                                0 <= i < s.len() && s[i].id == id && s[i].place == p;
                             assert(s[i].place as int == p && s[i].id as nat == id);
                         }
                         if ids_in(s, p).contains(id) {
@@ -1288,7 +1292,6 @@ impl Marking {
         true
     }
 
-
     /// Fires `t` with binding `b`, which enables it, at the firing time `now`, and returns the produced tokens; see
     /// `fire`.
     fn apply_firing(&mut self, net: &Net, t: usize, b: &Binding, now: Timestamp) -> (r: Result<Vec<Token>, ()>)
@@ -1373,11 +1376,14 @@ impl Marking {
                 b@[k.place as int].to_set_ensures();
                 assert(keep == !b@[k.place as int].to_set().contains(k.id as nat)) by {
                     if b@[k.place as int].contains(k.id as nat) {
-                        let a = choose|a: int| 0 <= a < b@[k.place as int].len() && b@[k.place as int][a] == k.id as nat;
+                        let a = choose|a: int|
+                            0 <= a < b@[k.place as int].len() && b@[k.place as int][a] == k.id as nat;
                         assert(b.consumed@[k.place as int]@[a] == k.id);
                     }
                     if b.consumed@[k.place as int]@.contains(k.id) {
-                        let a = choose|a: int| 0 <= a < b.consumed@[k.place as int]@.len() && b.consumed@[k.place as int]@[a] == k.id;
+                        let a = choose|a: int|
+                            0 <= a < b.consumed@[k.place as int]@.len() && b.consumed@[k.place as int]@[a]
+                                == k.id;
                         assert(b@[k.place as int][a] == k.id as nat);
                     }
                 }
@@ -1571,8 +1577,12 @@ impl Marking {
                 Err(ReplayError::WrongNet) => counts@.len() != net@.places,
                 Err(ReplayError::InitialIdsExhausted) => counts@.len() == net@.places && total(weights(counts@))
                     > Id::MAX,
-                Err(ReplayError::DoesNotFit { .. }) => replay(net@, weights(counts@), start as nat, journal(j@))
-                    is None,
+                Err(ReplayError::DoesNotFit { index }) => {
+                    &&& replay(net@, weights(counts@), start as nat, journal(j@)) is None
+                    &&& index < j@.len()
+                    &&& replay(net@, weights(counts@), start as nat, journal(j@).subrange(0, index as int))
+                        matches Some(m) && step(net@, m, journal(j@)[index as int]) is None
+                },
                 Err(ReplayError::IdsExhausted { index }) => exhausted_at(
                     net@,
                     weights(counts@),

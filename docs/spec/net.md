@@ -54,6 +54,5 @@ journal position and a request index, which is unique by construction, and by NE
 journal position are determined by the replayed prefix, so the shell derives every outbox entry with its id from the
 journal and gets the same id after a restart.
 
-The executable functions `Marking::fire`, `Marking::write_inbox` and `Marking::replay` are proven against these
-definitions. A deadline above the range of `u64` is an error at run time (`FireError::DeadlineOverflow`), not a
-precondition; timestamps of tokens cannot overflow, since a firing only takes the latest of the timestamps it consumes.
+A timer deadline above the range of `u64` is an error at run time (`FireError::DeadlineOverflow`), not a precondition;
+timestamps of tokens cannot overflow, since a firing only takes the latest of the timestamps it consumes.

@@ -123,7 +123,13 @@ fn random_call(
         if rng.chance(10) {
             counts.push(1);
         }
-        let start = rng.below(1_000_000);
+        // Now and then a start time at or above the range of the store, which both stores must reject alike.
+        let max_stored = i64::MAX as u64;
+        let start = if rng.chance(5) {
+            [max_stored, max_stored + 1, u64::MAX][rng.index(3)]
+        } else {
+            rng.below(1_000_000)
+        };
         let what = format!("create {counts:?} at {start}");
         return (
             what,
