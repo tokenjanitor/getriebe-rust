@@ -4,10 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PATTERN='#\[verifier::(external_body|external|external_fn_specification|external_type_specification)\]|assume_specification|\bassume\(|\badmit\('
+SRC="${CORE_SRC:-crates/statur-core/src}"
+# Attributes in both spellings (`#[verifier::x]`, `#[verifier(x)]`) and the proof functions that assume a fact.
+PATTERN='#\[verifier(::|\()(external_body|external|external_fn_specification|external_type_specification)[])]|assume_specification|(^|[^A-Za-z0-9_])(assume|admit)[[:space:]]*\('
 
+# file:line:text of every shortcut, ignoring what stands in a `//` comment.
 matches() {
-  grep -rnE "$PATTERN" "${CORE_SRC:-crates/statur-core/src}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true
+  find "$SRC" -name '*.rs' -print0 | sort -z | RE="$PATTERN" xargs -0 awk '
+    { code = $0; sub(/\/\/.*/, "", code) }
+    code ~ ENVIRON["RE"] { print FILENAME ":" FNR ":" $0 }'
 }
 
 case "${1:-}" in
@@ -17,7 +22,7 @@ case "${1:-}" in
   '')
     found="$(matches)"
     if [ -z "$found" ]; then
-      echo "No trusted shortcuts in crates/statur-core."
+      echo "No trusted shortcuts in $SRC."
       exit 0
     fi
     echo "| place | shortcut | reason (comment above) |"

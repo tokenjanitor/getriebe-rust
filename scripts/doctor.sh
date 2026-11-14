@@ -96,7 +96,6 @@ fi
 
 # --- S3: checkpoint data ---
 if [ "$level" -ge 3 ]; then
-  have curl && ok "curl" || fail "curl is not on PATH (S3 asks the GitHub API about the tools)"
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     ok "GITHUB_TOKEN is set"
   else

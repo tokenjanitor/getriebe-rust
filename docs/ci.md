@@ -90,7 +90,8 @@ fails only if it could not collect the data.
 | `probe-verus` | with `--verus <dir>`: verification with another, already installed Verus release and the Rust toolchain it names |
 | `probe-rust` | with `--toolchain <name>`: clippy and tests with another, already installed Rust toolchain |
 
-S3 downloads nothing and changes no pinned version. `--no-bench` leaves out the benchmark.
+S3 downloads nothing and changes no pinned version. `--no-bench` leaves out the benchmark. The budget of 15 min
+(about 5 min of it the benchmark) grows by 5 min with `--verus` and by 10 min with `--toolchain`.
 
 ## Measurements
 
@@ -137,7 +138,7 @@ scripts/s3.sh --no-bench # checkpoint data without the benchmark
 - S2: Java 17 or later, curl, unzip, `sha256sum` or `shasum`, and about 20 GB of free disk for the states of TLC.
   Quint downloads Apalache, and `models/quint/check.sh` downloads `tla2tools.jar` (checked against its checksum), on
   first use.
-- S3: curl and access to the GitHub API.
+- S3: access to the GitHub API.
 
 Whoever schedules S2 and S3 runs them on a clean checkout of `main`, not on a working tree, and treats exit code 1 as
 a finding and the report as its description.

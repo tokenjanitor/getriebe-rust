@@ -16,7 +16,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --weekly) weekly=true ;;
     --seeds)
-      seeds="${2:-}"
+      [ $# -ge 2 ] || die "--seeds needs a number"
+      seeds="$2"
       shift
       ;;
     *) die "unknown argument: $1 (usage: scripts/s2.sh [--weekly] [--seeds <n>])" ;;
@@ -83,7 +84,11 @@ use_quint
 
 quick_checks
 step --budget 120 verify-fresh verify_fresh
-step --budget 300 verify-seeds verify_seeds
+if [[ " ${FAILED[*]-} " == *" verify-fresh "* ]]; then
+  echo "==> verify-seeds skipped: the verification fails with the default seed already"
+else
+  step --budget 300 verify-seeds verify_seeds
+fi
 step --budget 10 trusted count_trusted
 step --budget 600 slow-tests cargo test --workspace --release --quiet -- --ignored
 step --budget 120 quint-quick quint ./check.sh quick

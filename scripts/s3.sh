@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# S3: the data for a checkpoint (budget 15 min without a probe). See docs/ci.md.
+# S3: the data for a checkpoint (budget 15 min, plus 5 min for a Verus probe and 10 min for a Rust probe). See
+# docs/ci.md.
 #
 # Writes a report with the trusted shortcuts, the pinned tools against their latest releases, the licenses of the
 # dependencies and the full benchmark compared with docs/benchmark.md. The report is the basis of a decision, which a
@@ -19,11 +20,13 @@ bench=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --verus)
-      probe_verus="${2:-}"
+      [ $# -ge 2 ] || die "--verus needs a folder"
+      probe_verus="$2"
       shift
       ;;
     --toolchain)
-      probe_toolchain="${2:-}"
+      [ $# -ge 2 ] || die "--toolchain needs a toolchain name"
+      probe_toolchain="$2"
       shift
       ;;
     --no-bench) bench=false ;;
@@ -101,7 +104,10 @@ probe_toolchain() {
     "$cargo" test --workspace --quiet
 }
 
-begin_stage S3 900 --report
+budget=900
+[ -z "$probe_verus" ] || budget=$((budget + 300))
+[ -z "$probe_toolchain" ] || budget=$((budget + 600))
+begin_stage S3 "$budget" --report
 step --budget 30 doctor scripts/doctor.sh s3
 [ ${#FAILED[@]} -eq 0 ] || finish_stage
 use_pinned_toolchain

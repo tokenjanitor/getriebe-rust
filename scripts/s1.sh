@@ -37,7 +37,7 @@ reason() {
     echo "no merge base with ${S1_BASE:-origin/main}"
     return
   fi
-  changed="$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | grep -E "$2" || true)"
+  changed="$({ git diff --name-only --no-renames "$base"; git ls-files --others --exclude-standard; } | grep -E "$2" || true)"
   if [ -n "$changed" ]; then
     echo "changed: $(echo "$changed" | head -3 | tr '\n' ' ')"
   fi

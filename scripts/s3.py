@@ -46,10 +46,10 @@ def github(path):
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         req.add_header("Authorization", "Bearer " + token)
-    for _ in range(6):
-        with urllib.request.urlopen(req, timeout=30) as resp:
+    for _ in range(5):
+        with urllib.request.urlopen(req, timeout=20) as resp:
             if resp.status == 202:  # statistics are being computed; ask again
-                time.sleep(5)
+                time.sleep(3)
                 continue
             return json.load(resp)
     return None
@@ -95,11 +95,11 @@ def upstream():
             pinned = github(f"repos/{repo}/releases/tags/{tag}") if tag else None
             contributors = active_contributors(repo) if repo != "rust-lang/rust" else None
             license = ((github(f"repos/{repo}") or {}).get("license") or {}).get("spdx_id") or "?"
-        except (urllib.error.URLError, TimeoutError) as e:
-            print(f"| {name} | {pin} | (GitHub API: {e}) | | | | |")
+            since = days_since(latest["published_at"])
+            behind = days_since(pinned["published_at"]) - since if pinned else None
+        except Exception as e:  # one tool's failure must not hide the others
+            print(f"| {name} | {pin} | (GitHub API: {type(e).__name__}: {e}) | | | | |")
             continue
-        since = days_since(latest["published_at"])
-        behind = days_since(pinned["published_at"]) - since if pinned else None
         print(f"| {name} | {pin} | {latest['tag_name']} | {since} days ago | "
               f"{'-' if behind is None else f'{behind} days'} | {'-' if contributors is None else contributors} | {license} |")
         if repo == "verus-lang/verus":
@@ -116,14 +116,54 @@ def upstream():
 
 
 def license_ok(expr):
-    expr = ALIASES.get(expr, expr)
-    if not expr:
+    """Whether an SPDX license expression is acceptable: WITH binds tighter than AND, AND tighter than OR; an OR
+    passes if one side passes, an AND if both do. Anything that does not parse is not acceptable."""
+    expr = ALIASES.get(expr.strip(), expr.strip()) if expr else ""
+    tokens = re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def primary():
+        if peek() == "(":
+            take()
+            value = disjunction()
+            if take() != ")":
+                raise ValueError(expr)
+            return value
+        name = take()
+        if name in ("AND", "OR", "WITH", ")"):
+            raise ValueError(expr)
+        if peek() == "WITH":
+            take()
+            return name in ALLOWED and take() in ALLOWED_EXCEPTIONS
+        return name in ALLOWED
+
+    def conjunction():
+        value = primary()
+        while peek() == "AND":
+            take()
+            value = primary() and value
+        return value
+
+    def disjunction():
+        value = conjunction()
+        while peek() == "OR":
+            take()
+            value = conjunction() or value
+        return value
+
+    try:
+        value = disjunction()
+        return value and pos == len(tokens)
+    except (IndexError, ValueError):
         return False
-    for alternative in re.split(r"\s+OR\s+|/", expr.strip("() ")):
-        parts = [p.strip("() ") for p in re.split(r"\s+AND\s+", alternative)]
-        if all(all(t in ALLOWED or t in ALLOWED_EXCEPTIONS for t in re.split(r"\s+WITH\s+", p)) for p in parts):
-            return True
-    return False
 
 
 def licenses(previous=None):
