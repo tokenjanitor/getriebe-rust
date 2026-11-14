@@ -73,9 +73,12 @@ fn ending_description() -> Description {
     }
 }
 
+/// The places and transitions of the open net.
+const RESULT_OF_OPEN: usize = 1;
+const FAILURE_OF_OPEN: usize = 2;
 const LATER: usize = 3;
-const DROP: usize = 1;
-const TAKE: usize = 2;
+const DROP_TRANSITION: usize = 1;
+const TAKE_TRANSITION: usize = 2;
 
 /// A net whose `ask` consumes the start token, produces nothing and requests an effect; `drop` consumes a token in
 /// `LATER`, and `take` and `lose` consume the result or the failure.
@@ -110,9 +113,6 @@ fn open_net() -> Net {
     )
     .unwrap()
 }
-
-const RESULT_OF_OPEN: usize = 1;
-const FAILURE_OF_OPEN: usize = 2;
 
 /// The description of the open net: like that of the ending net.
 fn open_description() -> Description {
@@ -236,7 +236,7 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
         let commit = fire(store, &net, &d, a, ASK).unwrap();
         assert!(!commit.completed && commit.entries.len() == 1);
         assert!(!fire(store, &net, &d, b, ASK).unwrap().completed);
-        assert!(!fire(store, &net, &d, b, DROP).unwrap().completed);
+        assert!(!fire(store, &net, &d, b, DROP_TRANSITION).unwrap().completed);
         for id in [a, b] {
             let instance = driver::check(store, &net, &d, id).unwrap();
             assert!(!instance.completed && instance.marking.token_slice().is_empty());
@@ -255,7 +255,11 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
                 )
                 .unwrap();
             assert!(!store.load(&net, id).unwrap().completed, "{accepted:?}");
-            assert!(fire(store, &net, &d, id, TAKE).unwrap().completed);
+            assert!(
+                fire(store, &net, &d, id, TAKE_TRANSITION)
+                    .unwrap()
+                    .completed
+            );
             driver::check(store, &net, &d, id).unwrap();
         }
     });

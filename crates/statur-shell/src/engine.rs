@@ -567,9 +567,9 @@ impl Driver {
 
 /// Carries the reply of the store thread to a timer token back to the machine thread (TIME-002). An accepted token
 /// closes the entry in the machine and wakes its instance (CONC-009); a refusal drops the entry without a hint (an
-/// entry found closed already would mean another writer, which has woken nothing). Such a
-/// writer can only be a raw write through [`Engine::store`], whose token wakes nothing: it is found by the next
-/// periodic scan, or never without one. Dropped without a reply, it reports that the store thread has stopped
+/// entry found closed already would mean another writer, which has woken nothing). Such a writer can only be a raw
+/// write through [`Engine::store`], whose token wakes nothing: it is found by the next periodic scan, or never without
+/// one. Dropped without a reply, it reports that the store thread has stopped
 /// (STORE-005).
 struct TimerRespond {
     events: Sender<Input>,

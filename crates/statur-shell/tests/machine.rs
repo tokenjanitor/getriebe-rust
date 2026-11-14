@@ -334,6 +334,29 @@ fn an_instance_complete_from_its_creation_is_told() {
     assert!(h.machine.is_idle());
 }
 
+// FIRE-008: a scan may send a worker to a new instance before its `Event::Created` arrives; the firing that completes
+// it tells the completion, and the late `Created` adds no second notice.
+#[test]
+fn a_late_creation_event_tells_no_second_completion() {
+    let mut h = Harness::start(
+        ModelStore::new(),
+        waiting(),
+        waiting_description(),
+        config(1, 8),
+    );
+    let net = h.net.clone();
+    // Created in the store, its event not yet there; transition 1 consumes the only token and completes it.
+    let id = h.store.create(&net, &[0, 1, 0, 0], 0).unwrap();
+    h.event(Event::Tick);
+    h.run(100);
+    assert_eq!(h.fired(), vec![(id, 1, 1)]);
+    assert_eq!(h.completed(), vec![id]);
+    h.event(Event::Created(id));
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    assert!(h.machine.is_idle());
+}
+
 // CONC-009, FIRE-006: the scan at start gives every instance with an enabled transition its hint, without any other
 // event, and hands every open outbox entry on. After a restart the choice continues after the transition that fired
 // last, as an uninterrupted run would.
