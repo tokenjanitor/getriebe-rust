@@ -25,26 +25,31 @@ Requirements:
   if another `cargo` comes first on `PATH`.
 - For verification, the [Verus](https://github.com/verus-lang/verus) release named in `verus-version`, with `verus`
   and `cargo-verus` on `PATH` or `VERUS_DIR` set to the release folder.
+- For the protocol model, Node.js 18 or later (S1 when the model changes, and S2), and Java 17 or later (S2).
+  `scripts/doctor.sh <stage>` names what a stage needs and is missing.
 
-Commands, run from any directory:
+Commands, run from any directory. The stages and their rules are described in [docs/ci.md](docs/ci.md).
 
 | Command | Purpose | Budget |
 |---|---|---|
-| `scripts/s0.sh` | quick local gate: status check, format, clippy, build, tests | 30 s |
-| `scripts/s1.sh` | merge gate: the S0 checks plus verification of `statur-core` if the branch touches it (`--verify` forces it) | 5 min |
+| `scripts/s0.sh` | S0, quick local gate: status check, format, clippy, build, tests | 30 s |
+| `scripts/s1.sh` | S1, merge gate: the S0 checks, plus verification of `statur-core` and the quick checks of the protocol model if the branch touches them (`--verify`, `--quint`, `--all` force them) | 5 min |
+| `scripts/s2.sh` | S2, nightly stage: verification from nothing and with other solver seeds, slow tests, model checking, short benchmark; `--weekly` checks the model exhaustively | 1 h, weekly 3 h |
+| `scripts/s3.sh` | S3, data for a checkpoint: trusted shortcuts, tool versions, licenses, full benchmark, probe upgrades | 15 min |
+| `scripts/doctor.sh [stage]` | names what a stage needs and is missing | |
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
-| `scripts/bench.sh` | reference benchmark, outside the gates ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
+| `scripts/trusted.sh` | lists the trusted shortcuts of the net core | |
+| `scripts/bench.sh` | reference benchmark ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
 
-Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run outside the gates with
+Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run in S2, or by hand with
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.
 
-The protocol model has its own checks, outside the gates for now: `models/quint/check.sh quick` (type check,
-scenarios, simulation, mutants; about a minute) and `models/quint/check.sh full` (Apalache, TLC and mutants under TLC;
-about two hours). They need Node.js and Java 17 or later; see [models/quint/README.md](models/quint/README.md).
+The protocol model has its own checks, `models/quint/check.sh quick` (in S1) and `models/quint/check.sh full` (in the
+weekly S2); they need Node.js and Java 17 or later, see [models/quint/README.md](models/quint/README.md).
 
-Budgets assume a warm build cache; the gates print their times and warn when a budget is exceeded. The first run
-downloads and builds the dependencies and takes longer.
+Budgets assume a warm build cache; the stages print their times, warn when a budget is exceeded and record every run
+in `~/.local/state/statur/history.tsv`. The first run downloads and builds the dependencies and takes longer.
 
 ## License
 

@@ -19,7 +19,7 @@ retention of keys are in [server.md](../server.md) and the OpenAPI document.
 
 **Deployment.** The server receives the source text of a bundle of process models, compiles it itself and answers with
 diagnostics. A deployed net is immutable, versioned, and a running instance stays on its version (TRANS-002). As
-[ADR 0008](0008-workflow-layer-compiled-to-net-and-description.md) decides, the store keeps the compiled result of every
+[ADR 0010](0008-workflow-layer-compiled-to-net-and-description.md) decides, the store keeps the compiled result of every
 process version and not only its source, so the server never compiles a stored bundle again under running instances.
 Calls between processes are resolved inside the bundle.
 
@@ -96,7 +96,7 @@ the server crate keeps the libraries as light as ADR 0007 wants them.
 - The server needs these additions beyond today's library. Each is a statement of the specification, which the maintainer
   approves.
   - Several nets and versions in one engine, the deployment of a bundle, and messages from outside into an instance. The
-    workflow layer specifies them (ADR 0008); this server builds on them once they are implemented. Message start
+    workflow layer specifies them (ADR 0010); this server builds on them once they are implemented. Message start
     events, which create an instance, come with the events.
   - The attempt limit and the lease of an effect are written into every request (LANG-009). CONC-008 still names the
     configuration of the shell as a fallback, which then never applies; the statement should say so.

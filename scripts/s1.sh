@@ -1,51 +1,68 @@
 #!/usr/bin/env bash
-# S1: the merge gate (budget 5 min, of which 2 min for verification). A pull request merges into main only when S1
-# passes on its head.
+# S1: the merge gate (budget 5 min). A pull request merges into main only when S1 passes on its head. See docs/ci.md.
 #
-# Runs the checks of S0, then verifies statur-core if the branch touches anything verification depends on, compared
-# with the merge base of $S1_BASE (default origin/main). `--verify` forces the verification.
+# Runs the checks of S0, then two checks behind path filters, each only if the branch touches something it depends
+# on, compared with the merge base of $S1_BASE (default origin/main):
+#
+#   verify  Verus verification of statur-core (budget 2 min); --verify forces it
+#   quint   models/quint/check.sh quick (budget 2 min); --quint forces it
+#
+# --all forces both. A check runs as well when the merge base cannot be found.
 source "$(dirname "$0")/lib.sh"
 
 force_verify=false
+force_quint=false
 for arg in "$@"; do
   case "$arg" in
     --verify) force_verify=true ;;
-    *) die "unknown argument: $arg (usage: scripts/s1.sh [--verify])" ;;
+    --quint) force_quint=true ;;
+    --all) force_verify=true force_quint=true ;;
+    *) die "unknown argument: $arg (usage: scripts/s1.sh [--verify] [--quint] [--all])" ;;
   esac
 done
 
 # Paths whose change can change the verification result of statur-core.
 VERIFY_PATHS='^(crates/statur-core/|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|verus-version$|scripts/(lib|s1|verify)\.sh$)'
+# Paths whose change can change the result of the quick checks of the protocol model. The model reads no Rust code.
+QUINT_PATHS='^(models/quint/|scripts/(lib|s1)\.sh$)'
 
-# Prints why verification is needed, or nothing. Verification is needed when the merge base cannot be found.
-verify_reason() {
+# reason <forced> <paths>: prints why a check is needed, or nothing.
+reason() {
   local base changed
-  if $force_verify; then
-    echo "forced with --verify"
+  if $1; then
+    echo "forced"
     return
   fi
   if ! base="$(git merge-base HEAD "${S1_BASE:-origin/main}" 2>/dev/null)"; then
     echo "no merge base with ${S1_BASE:-origin/main}"
     return
   fi
-  changed="$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | grep -E "$VERIFY_PATHS" || true)"
+  changed="$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | grep -E "$2" || true)"
   if [ -n "$changed" ]; then
     echo "changed: $(echo "$changed" | head -3 | tr '\n' ' ')"
   fi
 }
 
+begin_stage S1 300
 use_pinned_toolchain
 quick_checks
-reason="$(verify_reason)"
-if [ -n "$reason" ]; then
-  echo "verification needed: $reason"
+
+why="$(reason $force_verify "$VERIFY_PATHS")"
+if [ -n "$why" ]; then
+  echo "verification needed: $why"
   use_pinned_verus
-  t0=$SECONDS
-  step verify cargo verus verify -p statur-core --quiet
-  if [ $((SECONDS - t0)) -gt 120 ]; then
-    echo "warning: verification took $((SECONDS - t0))s, over its budget of 120s" >&2
-  fi
+  step --budget 120 verify cargo verus verify -p statur-core --quiet
 else
   echo "==> verify skipped: nothing that verification depends on has changed"
 fi
-report S1 300
+
+why="$(reason $force_quint "$QUINT_PATHS")"
+if [ -n "$why" ]; then
+  echo "protocol model check needed: $why"
+  use_quint
+  step --budget 120 quint models/quint/check.sh quick
+else
+  echo "==> quint skipped: the protocol model has not changed"
+fi
+
+finish_stage

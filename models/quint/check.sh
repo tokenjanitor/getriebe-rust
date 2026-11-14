@@ -96,13 +96,22 @@ tla_library() {
     'tla2sany/StandardModules/Apalache.tla' 'tla2sany/StandardModules/Variants.tla')
 }
 
-# compile <file> <module> <invariant> [temporal]: write _tlc/<module>.tla and its config.
+# compile <file> <module> <invariant> [temporal]: write _tlc/<module>.tla and its config. Quint compiles through
+# the Apalache server, and under load a call can fail or end early with a module cut off at 64 KiB; the output is
+# therefore checked for a complete module, and the call is repeated up to three times.
 compile() {
-  local file=$1 module=$2 invariant=$3 temporal=${4:-}
-  "${QUINT[@]}" compile --target=tlaplus --main="$module" --invariant="$invariant" \
-    ${temporal:+--temporal="$temporal"} "$file" 2>/dev/null \
-    | sed -n '/^-* MODULE /,/^=====/p' > "_tlc/$module.tla"
-  [[ -s "_tlc/$module.tla" ]] || fail "compilation of $module"
+  local file=$1 module=$2 invariant=$3 temporal=${4:-} attempt
+  for attempt in 1 2 3; do
+    if "${QUINT[@]}" compile --target=tlaplus --main="$module" --invariant="$invariant" \
+        ${temporal:+--temporal="$temporal"} "$file" > "_tlc/$module.out" 2>/dev/null; then
+      sed -n '/^-* MODULE /,/^=====/p' "_tlc/$module.out" > "_tlc/$module.tla"
+      grep -q '^=====' "_tlc/$module.tla" && break
+    fi
+    echo "compilation of $module failed or ended early (attempt $attempt of 3)" >&2
+    : > "_tlc/$module.tla"
+  done
+  rm -f "_tlc/$module.out"
+  grep -q '^=====' "_tlc/$module.tla" || fail "compilation of $module"
   printf 'INIT q_init\nNEXT q_step\nINVARIANT q_inv\n' > "_tlc/$module.cfg"
   [[ -z "$temporal" ]] || printf 'PROPERTY q_temporalProps\n' >> "_tlc/$module.cfg"
 }

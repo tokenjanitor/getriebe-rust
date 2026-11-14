@@ -36,7 +36,7 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
 - **Compiler** (crate `statur-compiler`): parses a process model into a process graph, checks it and translates it into
   a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox places
-  ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
+  ([translation.md](spec/translation.md), [ADR 0010](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
   also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
 - **Server** (crate `statur-server`, planned): runs the engine as its own process with an HTTP API, remote handlers
   and operation tools; it adds no engine logic of its own ([ADR 0009](adr/0009-standalone-server.md),
