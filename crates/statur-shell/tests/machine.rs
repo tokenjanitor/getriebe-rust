@@ -267,6 +267,96 @@ fn an_answer_wakes_and_completes_its_instance() {
     assert!(h.machine.is_idle());
 }
 
+// FIRE-008, STORE-011, CONC-009: the firing that leaves an instance complete completes it in the store, and the reply
+// tells it once: a hint that comes late (the answer's, here after the completing firing) sends a worker that finds
+// nothing to do. A crash after the commit of that firing and before its reply loses only the notice: after the
+// restart the instance is complete in the store, the scan passes it by, and it takes no firing.
+#[test]
+fn a_completion_is_durable_and_told_once() {
+    let mut h = Harness::start(
+        ModelStore::new(),
+        waiting(),
+        waiting_description(),
+        config(1, 8),
+    );
+    let net = h.net.clone();
+    let id = h.create(&waiting_counts());
+    h.run(100);
+    answer_in(&mut h.store, &net, waiting_entry(id));
+    // A spurious hint gets there before the answer's.
+    h.event(Event::Changed(id));
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    h.event(Event::Closed(waiting_entry(id)));
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    assert!(h.machine.is_idle());
+    let journal = h.store.journal(id).unwrap();
+    assert_eq!(journal.last(), Some(&statur_store::Record::Complete));
+
+    // The crash between the commit of the completing firing and its reply.
+    let other = h.create(&waiting_counts());
+    h.run(100);
+    answer_in(&mut h.store, &net, waiting_entry(other));
+    h.event(Event::Closed(waiting_entry(other)));
+    h.step(); // read: fire transition 2
+    let fire = h.pending.pop_front().unwrap();
+    assert!(matches!(&fire, Command::Fire { fire, .. } if fire.transition == 2));
+    let event = h.outcome(&fire);
+    assert!(matches!(&event, Event::Fired { result: Ok(c), .. } if c.completed));
+    h.restart();
+    assert!(!h.machine.has_hint(other));
+    assert_eq!(h.run(100), 0, "nothing to do after the restart");
+    assert_eq!(h.completed(), vec![id]);
+    let instance = h.store.load(&net, other).unwrap();
+    assert!(instance.completed && instance.marking.token_slice().is_empty());
+}
+
+// FIRE-008: an instance that its creation completed is told complete once, by the worker that its creation sent; a
+// later hint finds nothing to do.
+#[test]
+fn an_instance_complete_from_its_creation_is_told() {
+    let mut h = Harness::start(
+        ModelStore::new(),
+        waiting(),
+        waiting_description(),
+        config(1, 8),
+    );
+    let id = h.create(&[0, 0, 0, 0]);
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    assert!(h.fired().is_empty());
+    h.event(Event::Changed(id));
+    h.run(100);
+    h.event(Event::Tick);
+    h.run(100);
+    assert_eq!(h.completed(), vec![id], "the periodic scan passes it by");
+    assert!(h.machine.is_idle());
+}
+
+// FIRE-008: a scan may send a worker to a new instance before its `Event::Created` arrives; the firing that completes
+// it tells the completion, and the late `Created` adds no second notice.
+#[test]
+fn a_late_creation_event_tells_no_second_completion() {
+    let mut h = Harness::start(
+        ModelStore::new(),
+        waiting(),
+        waiting_description(),
+        config(1, 8),
+    );
+    let net = h.net.clone();
+    // Created in the store, its event not yet there; transition 1 consumes the only token and completes it.
+    let id = h.store.create(&net, &[0, 1, 0, 0], 0).unwrap();
+    h.event(Event::Tick);
+    h.run(100);
+    assert_eq!(h.fired(), vec![(id, 1, 1)]);
+    assert_eq!(h.completed(), vec![id]);
+    h.event(Event::Created(id));
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    assert!(h.machine.is_idle());
+}
+
 // CONC-009, FIRE-006: the scan at start gives every instance with an enabled transition its hint, without any other
 // event, and hands every open outbox entry on. After a restart the choice continues after the transition that fired
 // last, as an uninterrupted run would.
@@ -292,7 +382,9 @@ fn the_scan_at_start_finds_every_instance() {
     assert!(h.machine.is_idle());
     let fired = h.fired();
     assert_eq!(fired, vec![(a, 1, 2), (a, 0, 3), (b, 0, 1), (b, 1, 2)]);
-    assert_eq!(h.store.load(&h.net, c).unwrap().version, 0);
+    // Instance `c` has no token: its creation completed it (FIRE-008), and the scan passed it by.
+    let c = h.store.load(&h.net, c).unwrap();
+    assert!(c.completed && c.version == 1);
 
     // Open outbox entries go to the effect worker at start.
     let net = waiting();

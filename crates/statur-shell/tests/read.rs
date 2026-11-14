@@ -1,41 +1,12 @@
-//! Tests of the step of a firing worker: reading an instance, preparing its firing and the check of completion.
+//! Tests of the step of a firing worker: reading an instance, preparing its firing, and what it finds in a complete
+//! instance.
 
 mod common;
 
 use common::*;
-use statur_core::net::Net;
 use statur_shell::machine::{Last, Plan};
-use statur_shell::read::{self, View};
-use statur_store::{Instance, InstanceId, ModelStore, OutboxEntry, Record, Store, StoreError};
-
-/// A view of a model store that writes the result of an effect into it right before the first read of the outbox, as
-/// an answer committed between two reads of a worker would.
-struct AnswerBetween {
-    store: ModelStore,
-    net: Net,
-    pending: Option<statur_store::OutboxId>,
-}
-
-impl View for AnswerBetween {
-    fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
-        Store::instances(&mut self.store)
-    }
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        Store::load(&mut self.store, net, id)
-    }
-    fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
-        Store::journal(&mut self.store, id)
-    }
-    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
-        if let Some(entry) = self.pending.take() {
-            answer_in(&mut self.store, &self.net, entry);
-        }
-        Store::outbox(&mut self.store, id)
-    }
-    fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
-        Store::open_entries(&mut self.store)
-    }
-}
+use statur_shell::read;
+use statur_store::{InstanceId, ModelStore, Store};
 
 /// An instance of [`waiting`] after transitions 0 and 1: no token, the effect entry open.
 fn waiting_without_tokens() -> (ModelStore, InstanceId) {
@@ -48,7 +19,12 @@ fn waiting_without_tokens() -> (ModelStore, InstanceId) {
         let Plan::Fire(fire) = p.plan else {
             panic!("{p:?}")
         };
-        store.fire(&net, &description.schema, id, &fire).unwrap();
+        assert!(
+            !store
+                .fire(&net, &description.schema, id, &fire)
+                .unwrap()
+                .completed
+        );
     }
     assert!(
         Store::load(&mut store, &net, id)
@@ -60,9 +36,11 @@ fn waiting_without_tokens() -> (ModelStore, InstanceId) {
     (store, id)
 }
 
-// FIRE-008: an instance is complete when no token is left and no outbox entry is open, not before.
+// FIRE-008: an instance without tokens but with an open entry has nothing to fire and is not complete; the firing
+// after the answer completes it in the store, and the worker then finds it complete. Tokens left in a dead marking
+// keep an instance from completing.
 #[test]
-fn complete_needs_no_token_and_no_open_entry() {
+fn a_complete_instance_has_nothing_to_fire() {
     let net = waiting();
     let description = waiting_description();
     let (mut store, id) = waiting_without_tokens();
@@ -83,11 +61,16 @@ fn complete_needs_no_token_and_no_open_entry() {
         panic!("{p:?}")
     };
     assert_eq!(fire.transition, 2);
-    store.fire(&net, &description.schema, id, &fire).unwrap();
+    assert!(
+        store
+            .fire(&net, &description.schema, id, &fire)
+            .unwrap()
+            .completed
+    );
     let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
-    assert_eq!((p.version, p.last, p.plan), (4, Some(2), Plan::Complete));
+    assert_eq!((p.version, p.plan), (5, Plan::Complete));
+    assert!(read::scan(&mut store, &net, true).unwrap().ready.is_empty());
 
-    // Tokens left in a dead marking: not complete.
     let net = countdown();
     let mut store = ModelStore::new();
     let id = store.create(&net, &[0, 1], 0).unwrap();
@@ -101,21 +84,17 @@ fn complete_needs_no_token_and_no_open_entry() {
     )
     .unwrap();
     assert_eq!(p.plan, Plan::Idle);
+    assert!(!store.load(&net, id).unwrap().completed);
 }
 
-// FIRE-008: an answer committed between the worker's read of the instance and its read of the outbox closes the last
-// open entry and writes a token; the worker does not report the instance complete.
+// FIRE-008: an instance that its creation completed is complete for the worker that reads it; the scans pass it by.
 #[test]
-fn an_answer_between_the_reads_keeps_the_instance_open() {
-    let (store, id) = waiting_without_tokens();
-    let mut view = AnswerBetween {
-        store,
-        net: waiting(),
-        pending: Some(waiting_entry(id)),
-    };
+fn an_instance_complete_from_its_creation_is_reported_by_its_read() {
     let net = waiting();
+    let mut store = ModelStore::new();
+    let id = store.create(&net, &[0, 0, 0, 0], 0).unwrap();
     let p = read::prepare(
-        &mut view,
+        &mut store,
         &net,
         &waiting_description(),
         id,
@@ -123,16 +102,6 @@ fn an_answer_between_the_reads_keeps_the_instance_open() {
         None,
     )
     .unwrap();
-    assert_eq!(p.plan, Plan::Idle);
-    assert!(view.pending.is_none(), "the answer was written in between");
-    let p = read::prepare(
-        &mut view,
-        &net,
-        &waiting_description(),
-        id,
-        Last::Unknown,
-        None,
-    )
-    .unwrap();
-    assert!(matches!(p.plan, Plan::Fire(f) if f.transition == 2));
+    assert_eq!((p.version, p.last, p.plan), (1, None, Plan::Complete));
+    assert!(read::scan(&mut store, &net, true).unwrap().ready.is_empty());
 }

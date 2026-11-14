@@ -12,7 +12,7 @@
 //! instance changes or the engine restarts; the other enabled transitions are tried meanwhile (DATA-003).
 //!
 //! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by
-//! every change that can enable one (`Event::Changed` for a creation, `Event::Closed` for an inbox token, which in the
+//! every change that can enable one (`Event::Created` for a creation, `Event::Closed` for an inbox token, which in the
 //! store closes its outbox entry in the same transaction), by the scan at start and by the periodic scan (ADR 0004),
 //! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed
 //! after the clearing sets the hint again, so a worker that finds nothing to fire cannot lose it: the instance is read
@@ -23,9 +23,12 @@
 //! (CONC-005). The choice within an instance is that of [`crate::choice`] (CONC-003, CONC-004). Everything depends
 //! only on the order of the events, so the machine is deterministic.
 //!
-//! **Completion** (FIRE-008). A worker that finds no token and no open outbox entry reports the instance complete;
-//! the check runs in the worker's step on the instance, so no other firing of it can interleave. The store keeps no
-//! record of completion yet: the notice is lost if the engine stops before the worker's read.
+//! **Completion** (FIRE-008). The store completes an instance in the transaction of the firing that leaves it without a
+//! token, an open outbox entry and an enabled transition, or of its creation (STORE-011). The machine tells the
+//! completion once: when the reply of that firing comes (`Commit::completed`), or, for an instance that its creation
+//! completed, when the first worker after `Event::Created` reads it complete at version 1. A worker sent by any other
+//! hint finds a complete instance with nothing to do. The machine then forgets the instance; the scans give it no hint.
+//! The notice is volatile; the completion is not.
 //!
 //! **Stop** (STORE-005). When the store thread stops after a commit or sync error (`Event::StoreStopped`), the
 //! machine stops: it issues no command any more and ignores every later event; only a restart, with its scan,
@@ -75,7 +78,7 @@ pub enum Plan {
     Fire(FireArgs),
     /// Nothing to fire.
     Idle,
-    /// Nothing to fire, no token left and no open outbox entry (FIRE-008).
+    /// The instance is complete (FIRE-008).
     Complete,
 }
 
@@ -123,7 +126,7 @@ pub enum Notice {
     /// The store refused a timer token for outbox entry `entry`, with `error`; the entry is not tried again until the
     /// engine restarts. The effect worker tells its refusals as `Notice::Effect`.
     AnswerRefused { entry: OutboxId, error: StoreError },
-    /// The instance is complete (FIRE-008).
+    /// The instance is complete (FIRE-008): a firing or its creation has completed it in the store.
     Completed(InstanceId),
     /// The store thread has stopped, and so has the machine (STORE-005).
     Stopped,
@@ -134,8 +137,11 @@ pub enum Notice {
 /// An event for the machine.
 #[derive(Debug)]
 pub enum Event {
-    /// A change committed that can enable a transition of the instance: its creation, or a token written into one of
-    /// its inbox places. CONC-009
+    /// The instance was created; it gets its hint, and the first read tells its completion if its creation completed
+    /// it (FIRE-008). CONC-009
+    Created(InstanceId),
+    /// A hint that the instance may have an enabled transition, from outside the machine. The engine sends none of
+    /// its own; tests use it for a spurious hint. CONC-009
     Changed(InstanceId),
     /// An outbox entry was closed by a token that answers it (STORE-010). The instance gets its hint: the token may
     /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
@@ -220,6 +226,9 @@ pub struct Machine {
     /// The transition that fired last, per instance, once known.
     last: BTreeMap<InstanceId, Option<usize>>,
     refused: BTreeMap<InstanceId, Refused>,
+    /// The instances created since the start and not read yet: a read that finds one complete at version 1 tells its
+    /// completion, since its creation completed it.
+    created: BTreeSet<InstanceId>,
     /// Whether a scan is under way.
     scanning: bool,
     outbox: Outbox,
@@ -242,6 +251,7 @@ impl Machine {
             busy: BTreeMap::new(),
             last: BTreeMap::new(),
             refused: BTreeMap::new(),
+            created: BTreeSet::new(),
             scanning: false,
             outbox: Outbox {
                 effects: Effects::new(config.effects),
@@ -261,6 +271,10 @@ impl Machine {
             return out;
         }
         match event {
+            Event::Created(id) => {
+                self.created.insert(id);
+                self.wake(id);
+            }
             Event::Changed(id) => self.wake(id),
             Event::Closed(entry) => {
                 self.wake(entry.instance);
@@ -431,6 +445,19 @@ impl Machine {
                 return;
             }
         };
+        let created = self.created.remove(&id);
+        if matches!(prepared.plan, Plan::Complete) {
+            // FIRE-008: nothing is left to do; the completion was told by its firing, unless the creation completed it.
+            self.last.remove(&id);
+            self.refused.remove(&id);
+            // A creation completes at version 1; a worker sent by a scan may have fired the instance to its completion
+            // before `Event::Created` arrived, and that firing has told it.
+            if created && prepared.version == 1 {
+                out.push(Command::Notify(Notice::Completed(id)));
+            }
+            self.end_turn(id, false);
+            return;
+        }
         self.last.insert(id, prepared.last);
         if self
             .refused
@@ -446,13 +473,7 @@ impl Machine {
                 }
                 out.push(Command::Fire { id, fire });
             }
-            Plan::Fire(_) | Plan::Idle => self.end_turn(id, false),
-            Plan::Complete => {
-                self.last.remove(&id);
-                self.refused.remove(&id);
-                out.push(Command::Notify(Notice::Completed(id)));
-                self.end_turn(id, false);
-            }
+            Plan::Fire(_) | Plan::Idle | Plan::Complete => self.end_turn(id, false),
         }
     }
 
@@ -477,6 +498,14 @@ impl Machine {
                     version: commit.version,
                     transition,
                 }));
+                if commit.completed {
+                    // FIRE-008: the firing completed the instance; nothing is left to fire.
+                    self.last.remove(&id);
+                    self.refused.remove(&id);
+                    out.push(Command::Notify(Notice::Completed(id)));
+                    self.end_turn(id, false);
+                    return;
+                }
                 self.last.insert(id, Some(transition));
                 self.refused.remove(&id);
                 out.extend(

@@ -457,6 +457,16 @@ pub const ATTEMPT_LIMIT: u32 = 2;
 /// `RESULT`, failure place `FAILURE`) and a timer (place `TIMER`); `ok` or `failed` take the answer of the effect,
 /// `timeout` the timer token, and `finish` joins both branches into `DONE`.
 pub fn effects_net() -> Net {
+    effects_net_with(false)
+}
+
+/// The effects net with one more transition, `end`, that consumes the token in `DONE` and produces nothing, so that
+/// its last firing completes the instance (FIRE-008).
+pub fn ending_effects_net() -> Net {
+    effects_net_with(true)
+}
+
+fn effects_net_with(end: bool) -> Net {
     let row = |pairs: &[(usize, usize)]| {
         let mut v = vec![0; 9];
         for &(p, w) in pairs {
@@ -499,7 +509,10 @@ pub fn effects_net() -> Net {
             ),
             t(&[(WAIT_TIMER, 1), (TIMER, 1)], &[(TIMER_DONE, 1)], vec![]),
             t(&[(EFFECT_DONE, 1), (TIMER_DONE, 1)], &[(DONE, 1)], vec![]),
-        ],
+        ]
+        .into_iter()
+        .chain(end.then(|| t(&[(DONE, 1)], &[], vec![])))
+        .collect(),
     )
     .unwrap()
 }

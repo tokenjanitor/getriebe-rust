@@ -59,6 +59,11 @@ _Avoid_: Workflow definition, template
 One execution of a process model.
 _Avoid_: Case, job
 
+**Completion**:
+The end of a process instance: it has no token, no open outbox entry and no enabled transition. The transaction that
+brings it there records it in the journal, and the instance accepts no write afterwards.
+_Avoid_: Termination, finish
+
 **Scope**:
 A properly nested part of a process model (a sub-process or the process itself) that can be cancelled as a whole.
 
@@ -128,7 +133,7 @@ _Avoid_: Error token, exception
 
 **Journal**:
 The record of every change of a process instance's marking: fired transitions with their bindings and tokens written
-into inbox places, each written in the same transaction and used for audit.
+into inbox places, and at its end the completion, each written in the same transaction and used for audit.
 _Avoid_: Event log, history
 
 **Model store**:

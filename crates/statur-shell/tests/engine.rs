@@ -313,6 +313,69 @@ fn an_answer_wakes_and_completes_its_instance() {
     driver::check(&mut store, &waiting(), &waiting_description(), id).unwrap();
 }
 
+// FIRE-008, STORE-011: through the engine and the embedded store, the last firing completes its instance and a
+// creation without tokens completes its own, each told once; after a restart both stay complete, nothing fires, and a
+// firing written past the engine is refused.
+#[test]
+fn a_completion_survives_a_restart() {
+    let scratch = Scratch::new("completion_restart");
+    let net = drain();
+    let (a, b) = {
+        let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
+        let reader = store.reader().unwrap();
+        let (engine, notices) = start(store, reader, drain(), plain(), config(2, 8));
+        let a = engine.create(&[2]).unwrap();
+        let b = engine.create(&[0]).unwrap();
+        let mut seen = Vec::new();
+        wait_until(&notices, &mut seen, |seen| completed(seen).len() == 2);
+        engine.wait_idle().unwrap();
+        seen.extend(notices.try_iter());
+        let mut done = completed(&seen);
+        done.sort();
+        assert_eq!(done, vec![a, b]);
+        assert_eq!(firings(&seen)[&a], vec![(0, 1), (0, 2)]);
+        assert!(!firings(&seen).contains_key(&b));
+        engine.stop();
+        (a, b)
+    };
+    let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
+    let reader = store.reader().unwrap();
+    let (engine, notices) = start(store, reader, drain(), plain(), config(2, 8));
+    engine.wait_idle().unwrap();
+    let refused = engine.store().call(Write::Fire {
+        net: Arc::new(drain()),
+        schema: Arc::new(Default::default()),
+        id: a,
+        fire: statur_store::FireArgs {
+            version: 3,
+            transition: 0,
+            binding: Binding {
+                consumed: vec![vec![]],
+            },
+            effects: vec![],
+            writes: Default::default(),
+        },
+    });
+    assert!(matches!(refused, Err(StoreError::Completed(id)) if id == a));
+    engine.wait_idle().unwrap();
+    assert_eq!(
+        notices.try_iter().count(),
+        0,
+        "nothing to tell after the restart"
+    );
+    let mut store = engine.stop().store;
+    for (id, version) in [(a, 3), (b, 1)] {
+        let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
+        assert!(instance.completed);
+        assert_eq!(instance.version, version);
+    }
+}
+
+/// One place whose transition consumes a token and produces nothing: an instance completes when its tokens are gone.
+fn drain() -> Net {
+    Net::new(1, vec![], vec![transition(1, &[(0, 1)], &[], vec![])]).unwrap()
+}
+
 // ADR 0004, CONC-009: the periodic scan finds an instance whose change woke nothing.
 #[test]
 fn the_periodic_scan_finds_a_lost_hint() {

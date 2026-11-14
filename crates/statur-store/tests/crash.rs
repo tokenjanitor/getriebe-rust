@@ -1,7 +1,7 @@
-//! Crash tests: a child process carries instances of the effects net (an effect, a timer and instance data) to their
-//! end in the durable store, with the deterministic policy of `common::step`, and logs every acknowledged write to a
-//! synced file; the parent kills it with SIGKILL at random points and checks the recovered store against the model
-//! store.
+//! Crash tests: a child process carries instances of the effects net (an effect, a timer and instance data), with a
+//! last transition that leaves no token, to their completion in the durable store, with the deterministic policy of
+//! `common::step`, and logs every acknowledged write to a synced file; the parent kills it with SIGKILL at random
+//! points and checks the recovered store against the model store.
 //!
 //! Every write of the policy is one step: the creation of an instance, a firing, a lease or an answer. The steps of an
 //! instance are determined by its id, so the model store repeats them and yields the state after any number of steps.
@@ -17,7 +17,7 @@
 
 mod common;
 
-use common::{Client, Gate, Phase, Rng, Scratch, effects_description, effects_net, step};
+use common::{Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, step};
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
@@ -93,7 +93,7 @@ fn crash_child() {
     let Some((db, log)) = child() else {
         return;
     };
-    let net = effects_net();
+    let net = ending_effects_net();
     let mut store = SqliteStore::open(&db, Profile::Durable).unwrap();
     recover(&mut store, &net, &log);
     for _ in 0..INSTANCES {
@@ -113,7 +113,7 @@ fn crash_child_thread() {
     let Some((db, log)) = child() else {
         return;
     };
-    let net = Arc::new(effects_net());
+    let net = Arc::new(ending_effects_net());
     let log = Arc::new(log);
     let store = SqliteStore::open(&db, Profile::Durable).unwrap();
     let reader = store.reader().unwrap();
@@ -268,7 +268,7 @@ fn state<S: Store + ?Sized>(store: &mut S, net: &Net, id: InstanceId) -> State {
 
 /// The states of instance `id` in the model store: after 1 step (the creation), 2 steps, and so on to its end.
 fn model_states(id: InstanceId) -> Vec<State> {
-    let net = effects_net();
+    let net = ending_effects_net();
     let mut model = ModelStore::new();
     for _ in 1..id {
         model.create(&net, &COUNTS, 0).unwrap();
@@ -381,10 +381,12 @@ impl Run {
     ///   its data and fits its outbox (FIRE-004, DATA-004, FIRE-007, FIRE-010). So no partial
     ///   write is visible (FIRE-005, STORE-001), and no committed outbox entry, lease or answer is lost (FIRE-006).
     /// - The outbox scan finds exactly the open entries of all instances (FIRE-006).
+    /// - An instance is complete exactly when it has taken all its steps: the kill never leaves an instance that has
+    ///   fired its last transition but is not complete (FIRE-008, STORE-011).
     ///
     /// Then the stored steps count as acknowledged: the next child continues from them.
     fn check(&mut self, crashes: usize) {
-        let net = effects_net();
+        let net = ending_effects_net();
         let mut store = SqliteStore::open(&self.scratch.db(), Profile::Durable).unwrap();
         let ids = store.instances().unwrap();
         for id in self.acked.steps.keys() {
@@ -412,6 +414,13 @@ impl Run {
                          more steps: {stored:?}"
                     )
                 });
+            // FIRE-008: the last step is the firing that completes the instance, in its own transaction.
+            assert_eq!(
+                stored.0.completed,
+                steps == models.len(),
+                "instance {id} after {steps} of {} steps",
+                models.len()
+            );
             unacked += steps - acked;
             self.acked.steps.insert(id, steps);
         }
@@ -498,6 +507,7 @@ fn crash(test: &str, thread: bool, single: usize, double: usize, must_cover: boo
         run.in_full_group,
     );
     recoveries.in_full_group = run.in_full_group;
+    assert!(finished > 0, "no instance was completed");
     if must_cover {
         assert!(
             recoveries.after_a_recovery_step > 0,
@@ -510,10 +520,11 @@ fn crash(test: &str, thread: bool, single: usize, double: usize, must_cover: boo
     }
 }
 
-// FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, FIRE-010, FIRE-011, STORE-001, STORE-002, STORE-009,
-// STORE-010, DATA-003, DATA-004: after a SIGKILL at a random point, and after a second SIGKILL during the recovery
-// that follows, the recovered store equals the model up to the last committed step: firings with their instance data
-// and outbox entries, leases, results with their values, failures and timer tokens. A short run inside the gates.
+// FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, FIRE-008, FIRE-010, FIRE-011, STORE-001, STORE-002,
+// STORE-009, STORE-010, STORE-011, DATA-003, DATA-004: after a SIGKILL at a random point, and after a second SIGKILL
+// during the recovery that follows, the recovered store equals the model up to the last committed step: firings with
+// their instance data and outbox entries, leases, results with their values, failures, timer tokens and completions.
+// A short run inside the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
     crash(

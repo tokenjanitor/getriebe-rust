@@ -6,7 +6,7 @@ use crate::profile::{self, Profile};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
     Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
-    canonical, check_stored, to_stored,
+    canonical, check_stored, is_complete, to_stored,
 };
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::types::Value as SqlValue;
@@ -19,17 +19,18 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// The schema.
 ///
 /// - `instance`: `version` is the number of journal records, `next_id` the lowest unused token id, `counts` the
-///   initial counts per place and `start` the start time of the instance.
+///   initial counts per place, `start` the start time of the instance, and `completed` whether its journal ends with
+///   the completion record (FIRE-008).
 /// - `token`: the live tokens with their timestamps (NET-008); a token written into an inbox place names the outbox
 ///   entry it answers (`answers_position`, `answers_index`).
 /// - `journal`: the row with `seq = s` moved the instance from version `s - 1` to `s`. It is a firing (`kind =
-///   'fire'`: transition and binding) or a token written into an inbox place (`kind = 'inbox'`: place, timestamp and
-///   the answered outbox entry).
+///   'fire'`: transition and binding), a token written into an inbox place (`kind = 'inbox'`: place, timestamp and
+///   the answered outbox entry) or the completion (`kind = 'complete'`, no other column), which is the last record.
 /// - `outbox`: one row per request of a committed firing, keyed by the instance, the journal position of the firing
 ///   and the index of the request (FIRE-009). A timer has its place and deadline; an effect its handler, result and
 ///   failure place, attempt limit, lease duration, current attempt (0 before the first lease) and the expiry of the
@@ -48,7 +49,8 @@ CREATE TABLE instance (
     version INTEGER NOT NULL CHECK (version >= 0),
     counts TEXT NOT NULL,
     next_id INTEGER NOT NULL CHECK (next_id >= 0),
-    start INTEGER NOT NULL CHECK (start >= 0)
+    start INTEGER NOT NULL CHECK (start >= 0),
+    completed INTEGER NOT NULL CHECK (completed IN (0, 1))
 ) STRICT;
 CREATE TABLE token (
     instance INTEGER NOT NULL REFERENCES instance (id),
@@ -64,7 +66,7 @@ CREATE TABLE token (
 CREATE TABLE journal (
     instance INTEGER NOT NULL REFERENCES instance (id),
     seq INTEGER NOT NULL CHECK (seq >= 1),
-    kind TEXT NOT NULL CHECK (kind IN ('fire', 'inbox')),
+    kind TEXT NOT NULL CHECK (kind IN ('fire', 'inbox', 'complete')),
     transition INTEGER CHECK (transition >= 0),
     binding TEXT,
     place INTEGER CHECK (place >= 0),
@@ -75,8 +77,10 @@ CREATE TABLE journal (
     CHECK (CASE kind
         WHEN 'fire' THEN transition IS NOT NULL AND binding IS NOT NULL AND place IS NULL AND time IS NULL
             AND answers_position IS NULL AND answers_index IS NULL
-        ELSE transition IS NULL AND binding IS NULL AND place IS NOT NULL AND time IS NOT NULL
+        WHEN 'inbox' THEN transition IS NULL AND binding IS NULL AND place IS NOT NULL AND time IS NOT NULL
             AND answers_position IS NOT NULL AND answers_index IS NOT NULL
+        ELSE transition IS NULL AND binding IS NULL AND place IS NULL AND time IS NULL
+            AND answers_position IS NULL AND answers_index IS NULL
     END),
     FOREIGN KEY (instance, answers_position, answers_index) REFERENCES outbox (instance, position, idx)
 ) STRICT, WITHOUT ROWID;
@@ -550,6 +554,7 @@ fn read_load(conn: &mut Connection, net: &Net, id: InstanceId) -> Result<Instanc
         marking,
         answers,
         data,
+        completed: row.completed,
     })
 }
 
@@ -594,6 +599,11 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
                 binding: decode_binding(&binding)?,
                 writes: written,
             },
+            ("complete", None, None, None, None)
+                if position.is_none() && index.is_none() && written.is_empty() =>
+            {
+                Record::Complete
+            }
             ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
                 place: index_of(place, "place")?,
                 time: unsigned(time, "journal time")?,
@@ -686,7 +696,7 @@ fn create_in(
     check_stored(marking.next_id())?;
     // `AUTOINCREMENT` issues ids in increasing order and never reuses one that was committed (FIRE-009).
     conn.execute(
-        "INSERT INTO instance (version, counts, next_id, start) VALUES (0, ?1, ?2, ?3)",
+        "INSERT INTO instance (version, counts, next_id, start, completed) VALUES (0, ?1, ?2, ?3, 0)",
         params![
             encode_counts(counts),
             to_stored(marking.next_id())?,
@@ -695,6 +705,10 @@ fn create_in(
     )?;
     let id = conn.last_insert_rowid();
     insert_tokens(conn, id, marking.token_slice())?;
+    // FIRE-008, STORE-011: an instance that starts complete is completed by its creation.
+    if is_complete(net, &marking, false) {
+        complete_in(conn, id, 1)?;
+    }
     Ok(id as InstanceId)
 }
 
@@ -707,6 +721,10 @@ fn fire_in(
 ) -> Result<Commit, StoreError> {
     let (version, t) = (fire.version, fire.transition);
     let row = read_instance(tx, id)?;
+    // STORE-011: a complete instance accepts no firing.
+    if row.completed {
+        return Err(StoreError::Completed(id));
+    }
     // STORE-003: the version check, inside the transaction that writes.
     if row.version != version {
         return Err(StoreError::Stale {
@@ -734,6 +752,18 @@ fn fire_in(
     )?;
     let stored_version = to_stored(new_version)?;
     check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
+    // FIRE-008, STORE-011: whether the firing leaves the instance complete. A firing closes no entry, so the open
+    // entries after it are those before it and those it creates.
+    let completes = entries.is_empty()
+        && marking.token_slice().is_empty()
+        && is_complete(net, &marking, has_open_entry(tx, instance)?);
+    let completion = if completes {
+        Some(to_stored(
+            new_version.checked_add(1).ok_or(StoreError::OutOfRange)?,
+        )?)
+    } else {
+        None
+    };
     // FIRE-002: consume, produce, instance data, journal, outbox, version.
     {
         let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
@@ -760,11 +790,43 @@ fn fire_in(
         insert_entry(tx, entry)?;
     }
     set_version(tx, &row, stored_version, marking.next_id())?;
+    if let Some(seq) = completion {
+        complete_in(tx, instance, seq)?;
+    }
     Ok(Commit {
         version: new_version,
         firing,
         entries,
+        completed: completion.is_some(),
     })
+}
+
+/// Whether the instance with the stored id `instance` has an open outbox entry.
+fn has_open_entry(conn: &Connection, instance: i64) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE instance = ?1 AND state = 'open')",
+        [instance],
+        |r| r.get(0),
+    )?)
+}
+
+/// Completes the instance with the stored id `instance` (FIRE-008, STORE-011): appends the completion record with
+/// `seq`, which is one above the version, and marks the instance complete at version `seq`.
+fn complete_in(conn: &Connection, instance: i64, seq: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO journal (instance, seq, kind) VALUES (?1, ?2, 'complete')",
+        params![instance, seq],
+    )?;
+    let updated = conn.execute(
+        "UPDATE instance SET version = ?2, completed = 1 WHERE id = ?1 AND version = ?2 - 1 AND completed = 0",
+        params![instance, seq],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::Corrupt(format!(
+            "instance {instance} changed during its completion"
+        )));
+    }
+    Ok(())
 }
 
 fn lease_in(
@@ -888,6 +950,7 @@ struct Row {
     counts: Vec<usize>,
     next: Id,
     start: Timestamp,
+    completed: bool,
 }
 
 fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
@@ -896,7 +959,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
     };
     let row = conn
         .query_row(
-            "SELECT version, counts, next_id, start FROM instance WHERE id = ?1",
+            "SELECT version, counts, next_id, start, completed FROM instance WHERE id = ?1",
             [stored_id],
             |r| {
                 Ok((
@@ -904,6 +967,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
@@ -915,6 +979,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
         counts: decode_counts(&row.1)?,
         next: unsigned(row.2, "next id")?,
         start: unsigned(row.3, "start time")?,
+        completed: row.4,
     })
 }
 
