@@ -29,9 +29,11 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   with leases, timer service, later delivery of messages between instances). Its logic is a state machine without
   input and output of its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)): instances
   with a ready hint wait in a queue and take turns; a firing worker reads an instance and prepares its firing, the
-  store thread commits it; open outbox entries go to the effect worker and the timer service. Only the engine reads
-  the injected clock, for the timer service, leases and the start of an instance; no firing gets it. Not proven,
-  tested; a [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
+  store thread commits it; open outbox entries go to the effect worker and the timer service. The effect worker writes
+  the lease of an attempt through the store thread and hands the attempt to its handler, on a pool of handler threads,
+  once the lease has committed; the result returns as a token. Only the engine reads the injected clock, for the timer
+  service, leases, result and failure tokens and the start of an instance; no firing gets it. Not proven, tested; a
+  [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
 - **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See

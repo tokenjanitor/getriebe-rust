@@ -6,7 +6,8 @@ mod common;
 use common::*;
 use statur_core::net::{Net, Timestamp};
 use statur_shell::choice::Refused;
-use statur_shell::engine::{Config, Engine};
+use statur_shell::engine::{Config, Embedding, Engine};
+use statur_shell::handler::Handlers;
 use statur_shell::machine::{self, Command, Event, Last, Machine, Notice, Prepared, Scan};
 use statur_shell::{Clock, TestClock, read, timers};
 use statur_store::driver::{self, Description};
@@ -278,7 +279,11 @@ impl Clock for Counting {
 
 fn config(workers: usize) -> Config {
     Config {
-        machine: machine::Config { workers, turn: 4 },
+        machine: machine::Config {
+            workers,
+            turn: 4,
+            ..machine::Config::default()
+        },
         scan_interval: None,
         ..Config::default()
     }
@@ -299,8 +304,11 @@ fn start<S: GroupStore + Send + 'static>(
         Arc::new(plain()),
         clock,
         config,
-        move |n| {
-            let _ = tx.send(n);
+        Embedding {
+            handlers: Handlers::new(),
+            observer: Box::new(move |n| {
+                let _ = tx.send(n);
+            }),
         },
     )
     .unwrap();

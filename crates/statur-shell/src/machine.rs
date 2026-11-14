@@ -32,7 +32,7 @@
 //! continues.
 
 use crate::choice::Refused;
-use crate::effects;
+use crate::effects::{self, Effects};
 use crate::outbox::{self, Outbox};
 use crate::timers;
 use statur_store::{Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, StoreError, Version};
@@ -45,6 +45,8 @@ pub struct Config {
     pub workers: usize,
     /// The most consecutive firings of one instance in a turn (CONC-005); 0 counts as 1.
     pub turn: usize,
+    /// The configuration of the effect worker.
+    pub effects: effects::Config,
 }
 
 impl Default for Config {
@@ -52,6 +54,7 @@ impl Default for Config {
         Config {
             workers: 4,
             turn: 16,
+            effects: effects::Config::default(),
         }
     }
 }
@@ -124,6 +127,8 @@ pub enum Notice {
     Completed(InstanceId),
     /// The store thread has stopped, and so has the machine (STORE-005).
     Stopped,
+    /// What the effect worker tells.
+    Effect(effects::Notice),
 }
 
 /// An event for the machine.
@@ -229,6 +234,7 @@ impl Machine {
             config: Config {
                 workers: config.workers.max(1),
                 turn: config.turn.max(1),
+                effects: config.effects,
             },
             state: State::Running,
             queue: VecDeque::new(),
@@ -237,7 +243,10 @@ impl Machine {
             last: BTreeMap::new(),
             refused: BTreeMap::new(),
             scanning: false,
-            outbox: Outbox::default(),
+            outbox: Outbox {
+                effects: Effects::new(config.effects),
+                timers: Default::default(),
+            },
         };
         let mut out = Vec::new();
         machine.scanned(scan, &mut out);
@@ -285,6 +294,7 @@ impl Machine {
             Event::Shutdown => {
                 self.state = State::Draining;
                 self.queue.clear();
+                self.outbox.effects.drain();
             }
             Event::Effects(e) => out.extend(
                 self.outbox

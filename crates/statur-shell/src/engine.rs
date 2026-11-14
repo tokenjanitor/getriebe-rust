@@ -9,11 +9,17 @@
 //!
 //! The engine serves one net and its description; every instance in the store belongs to it.
 //!
+//! The effect worker's writes (leases, results, failure tokens) go to the store thread like the firings, and their
+//! replies come back as events. Attempts go to a pool of handler threads ([`crate::handler`]), whose reports and
+//! returns come back as events too.
+//!
 //! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], and on the
-//! machine thread for the timer service: only while the service waits for a deadline, right after every input and
-//! when the channel's wait ends. The wait is bounded by the time left until the deadline, so a deadline of the system
-//! clock is met as it comes, and a test clock that is set before [`Engine::wait_idle`] is seen before the machine
-//! counts as idle. The firing workers get no clock.
+//! machine thread: for the timer service and for watched leases, only while one of them waits for a time, right after
+//! every input and when the channel's wait ends; for every write of the effect worker (a lease, a result or failure
+//! token, TIME-003); and when it takes the reply to a lease, for the margin of CONC-010. The wait is bounded by the
+//! time left until the earliest wake-up, so a deadline or an expiry of the system clock is met as it comes, and a test
+//! clock that is set before [`Engine::wait_idle`] is seen before the machine counts as idle. The firing workers get no
+//! clock.
 //!
 //! A reply of the store thread comes through a function that the thread calls after the commit. If the thread stops
 //! after a commit or sync error, it drops these functions without calling them; dropping one tells the machine that
@@ -23,6 +29,8 @@
 
 use crate::choice::Refused;
 use crate::clock::Clock;
+use crate::effects;
+use crate::handler::{Handlers, Pool, Reply as HandlerReply};
 use crate::machine::{self, Command, Event, Last, Machine, Notice};
 use crate::outbox;
 use crate::read;
@@ -31,8 +39,8 @@ use statur_core::net::{Net, Timestamp};
 use statur_store::driver::Description;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, DataSchema, GroupStore, InstanceId, OutboxId, Reader, Reply, StoreError,
-    StoreHandle, StoreThread, Write,
+    Accepted, Answer, DataSchema, GroupStore, InstanceId, OutboxEntry, OutboxId, Reader, Reply,
+    StoreError, StoreHandle, StoreThread, Write,
 };
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -67,6 +75,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// What reaches the machine thread.
 enum Input {
     Event(Event),
+    /// The reply to a lease of the effect worker; the machine thread adds the time of the clock (CONC-010).
+    Leased {
+        entry: OutboxId,
+        result: Result<OutboxEntry, StoreError>,
+    },
     /// Reply once the machine is idle, or with `Stopped` once it has stopped.
     WhenIdle(SyncSender<Result<(), StoreError>>),
 }
@@ -85,6 +98,14 @@ enum Job {
 /// not call the engine and wait for it (`wait_idle`, `create`, `answer`), which would wait for itself.
 pub type Observer = Box<dyn FnMut(Notice) + Send>;
 
+/// What an embedding gives an engine besides its store, its net and its clock.
+pub struct Embedding {
+    /// The handlers of the effects, by name.
+    pub handlers: Handlers,
+    /// The receiver of the notices (see [`Observer`]).
+    pub observer: Observer,
+}
+
 /// A running engine.
 pub struct Engine<S> {
     net: Arc<Net>,
@@ -101,7 +122,8 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
     /// Starts an engine on `store`, which every instance of `net` with `description` is in. `reader` is a reading
     /// connection to the same database; the firing workers get further ones from it. Before anything runs, the
     /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006), so every open timer is taken up
-    /// again. `clock` is the only source of time (TIME-001). Every notice goes to `observer` (see [`Observer`]).
+    /// again, and every leased effect watched. `clock` is the only source of time (TIME-001). The effects go to the
+    /// handlers of `embedding`, and every notice to its observer.
     pub fn start(
         store: S,
         mut reader: Reader,
@@ -109,9 +131,11 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         description: Arc<Description>,
         clock: Arc<dyn Clock>,
         config: Config,
-        observer: impl FnMut(Notice) + Send + 'static,
+        embedding: Embedding,
     ) -> Result<Engine<S>, StoreError> {
         let scan = read::scan(&mut reader, &net, true)?;
+        // First of the threads: if a later start fails, dropping the pool ends them.
+        let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
         let schema = Arc::new(description.schema.clone());
         let workers = config.machine.workers.max(1);
@@ -147,11 +171,12 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             handle: handle.clone(),
             jobs,
             events: events.clone(),
-            observer: Box::new(observer),
+            observer: embedding.observer,
             waiting: Vec::new(),
             scan_interval: config.scan_interval,
             clock: Arc::clone(&clock),
             timer_wake: None,
+            pool,
         };
         let machine = thread::Builder::new()
             .name("statur-shell".to_string())
@@ -188,8 +213,9 @@ impl<S> Engine<S> {
     }
 
     /// Writes the token `answer` for outbox entry `entry` (STORE-010) and wakes its instance: the token may enable a
-    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). Returns the accepted
-    /// token after the commit. A timer token is refused with `WrongKind`: only the timer service writes those, from the
+    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). The effect worker's
+    /// tokens take the same steps from the machine thread, without waiting for the reply. Returns the accepted token
+    /// after the commit. A timer token is refused with `WrongKind`: only the timer service writes those, from the
     /// machine thread, because the store knows no clock and would accept one before its deadline (TIME-002).
     pub fn answer(&self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         if matches!(answer, Answer::Timer) {
@@ -222,7 +248,7 @@ impl<S> Engine<S> {
     }
 
     /// A handle of the store thread. A write sent through it bypasses the engine: it wakes no instance, so a change
-    /// that can enable a transition is found only by the next scan. The effect worker writes its leases this way. A
+    /// that can enable a transition is found only by the next scan. A
     /// commit error on such a write stops the engine too: the machine thread watches `StoreHandle::failed`.
     pub fn store(&self) -> StoreHandle {
         self.handle.clone()
@@ -282,6 +308,7 @@ struct Driver {
     clock: Arc<dyn Clock>,
     /// When the timer service wants to be told the time (`timers::Command::WakeAt`).
     timer_wake: Option<Timestamp>,
+    pool: Pool,
 }
 
 impl Driver {
@@ -296,7 +323,11 @@ impl Driver {
                 Some(Input::Event(Event::Tick))
             } else {
                 let wait = next_scan.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
-                let wait = self.timer_wake.map_or(wait, |at| {
+                let wake = match (self.timer_wake, self.machine.outbox().effects.wake_at()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let wait = wake.map_or(wait, |at| {
                     wait.min(Duration::from_millis(at.saturating_sub(self.clock.now())))
                 });
                 match inputs.recv_timeout(wait) {
@@ -311,9 +342,16 @@ impl Driver {
                     let commands = self.machine.handle(event);
                     self.execute(commands);
                 }
+                Some(Input::Leased { entry, result }) => {
+                    let now = self.clock.now();
+                    let event = effects::Event::Leased { entry, result, now };
+                    let commands = self.machine.handle(Event::Effects(event));
+                    self.execute(commands);
+                }
                 Some(Input::WhenIdle(reply)) => self.waiting.push(reply),
             }
             self.tell_timers();
+            self.tell_effects();
             // STORE-005: the store thread may have stopped on a write that the machine did not send (a lease, say),
             // and then no reply of the machine's own tells it.
             if self.handle.failed() && !self.machine.is_stopped() {
@@ -362,7 +400,7 @@ impl Driver {
                     // If the queue is closed, the respond function is dropped unsent, which reports the stop.
                     let _ = self.handle.send(write, move |r| respond.send(r));
                 }
-                Command::Outbox(outbox::Command::Effects(c)) => match c {},
+                Command::Outbox(outbox::Command::Effects(c)) => self.effect(c),
                 Command::Outbox(outbox::Command::Timers(c)) => self.timers(c),
                 Command::Notify(notice) => (self.observer)(notice),
             }
@@ -396,6 +434,119 @@ impl Driver {
                 let _ = self.handle.send(write, move |r| respond.send(r));
             }
         }
+    }
+
+    /// CONC-008, TIME-001: tells the effect worker the time once the earliest watched lease may have expired. The clock
+    /// is read only while a lease is watched.
+    fn tell_effects(&mut self) {
+        let Some(at) = self.machine.outbox().effects.wake_at() else {
+            return;
+        };
+        let now = self.clock.now();
+        if now >= at {
+            let commands = self
+                .machine
+                .handle(Event::Effects(effects::Event::Now(now)));
+            self.execute(commands);
+        }
+    }
+
+    /// Carries out a command of the effect worker. Its writes read the clock (TIME-001, TIME-003).
+    fn effect(&mut self, command: effects::Command) {
+        match command {
+            effects::Command::Lease { entry, attempt } => {
+                let write = Write::Lease {
+                    entry,
+                    attempt,
+                    now: self.clock.now(),
+                };
+                self.write(write, move |result| {
+                    let result = result.map(|reply| match reply {
+                        Reply::Leased(e) => e,
+                        other => unreachable!("a lease replied {other:?}"),
+                    });
+                    vec![Input::Leased { entry, result }]
+                });
+            }
+            effects::Command::HandOut(call) => {
+                let (entry, attempt) = (call.entry, call.attempt);
+                let back = self.events.clone();
+                let events = self.events.clone();
+                let reply = HandlerReply::new(entry, attempt, move |entry, attempt, report| {
+                    let event = effects::Event::Reported {
+                        entry,
+                        attempt,
+                        report,
+                    };
+                    // The engine may have stopped; the report then goes nowhere.
+                    let _ = events.send(Input::Event(Event::Effects(event)));
+                });
+                self.pool.hand_out(call, reply, move || {
+                    let event = effects::Event::Returned { entry, attempt };
+                    let _ = back.send(Input::Event(Event::Effects(event)));
+                });
+            }
+            effects::Command::Result {
+                entry,
+                attempt,
+                values,
+            } => {
+                let time = self.clock.now();
+                self.answer(
+                    entry,
+                    Answer::Result {
+                        attempt,
+                        time,
+                        values,
+                    },
+                )
+            }
+            effects::Command::Fail { entry, attempt } => {
+                let time = self.clock.now();
+                self.answer(entry, Answer::Failure { attempt, time })
+            }
+            effects::Command::Notify(notice) => (self.observer)(Notice::Effect(notice)),
+        }
+    }
+
+    /// Writes the token `answer` for `entry`. CONC-009: once it is accepted, the entry is closed (the reply came after
+    /// the commit), and its instance gets the hint.
+    fn answer(&mut self, entry: OutboxId, answer: Answer) {
+        let write = Write::Answer {
+            net: Arc::clone(&self.net),
+            schema: Arc::clone(&self.schema),
+            entry,
+            answer,
+        };
+        self.write(write, move |result| {
+            let result = result.map(|reply| match reply {
+                Reply::Accepted(a) => a,
+                other => unreachable!("an answer replied {other:?}"),
+            });
+            let closed = result.is_ok();
+            let mut inputs = vec![Input::Event(Event::Effects(effects::Event::Answered {
+                entry,
+                result,
+            }))];
+            if closed {
+                inputs.push(Input::Event(Event::Closed(entry)));
+            }
+            inputs
+        });
+    }
+
+    /// Sends `write` to the store thread; its reply comes back as the inputs that `back` makes of it.
+    fn write(
+        &mut self,
+        write: Write,
+        back: impl FnOnce(Result<Reply, StoreError>) -> Vec<Input> + Send + 'static,
+    ) {
+        let back = Back {
+            events: self.events.clone(),
+            make: Some(Box::new(back)),
+        };
+        // If the queue is closed, `back` is dropped unsent, which reports the stop.
+        let _ = self.handle.send(write, move |r| back.send(r));
     }
 
     /// TIME-001: tells the timer service the time once the clock has reached the deadline it waits for. The clock is
@@ -475,6 +626,35 @@ impl Respond {
 impl Drop for Respond {
     fn drop(&mut self) {
         if !self.sent {
+            let _ = self.events.send(Input::Event(Event::StoreStopped));
+        }
+    }
+}
+
+/// Carries the reply of the store thread to a write of the effect worker back to the machine thread. Dropped without a
+/// reply, it reports that the store thread has stopped (STORE-005), which the machine thread would otherwise learn
+/// only from its next look at `StoreHandle::failed`.
+struct Back {
+    events: Sender<Input>,
+    make: Option<MakeInputs>,
+}
+
+/// Makes the inputs for the machine thread from the reply of the store thread.
+type MakeInputs = Box<dyn FnOnce(Result<Reply, StoreError>) -> Vec<Input> + Send>;
+
+impl Back {
+    fn send(mut self, result: Result<Reply, StoreError>) {
+        if let Some(make) = self.make.take() {
+            for input in make(result) {
+                let _ = self.events.send(input);
+            }
+        }
+    }
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.make.is_some() {
             let _ = self.events.send(Input::Event(Event::StoreStopped));
         }
     }

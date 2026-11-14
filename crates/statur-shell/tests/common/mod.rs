@@ -1,14 +1,15 @@
 //! Helpers shared by the tests of the shell: nets, scratch directories, and a harness that drives the state machine
-//! step by step over the model store, so that a test controls every interleaving.
+//! step by step over the model store, with a clock of its own, so that a test controls every interleaving.
 
 // Every test binary includes this module and uses a different part of it.
 #![allow(dead_code)]
 
 use statur_core::net::{Net, Request, Timestamp, Transition};
+use statur_shell::effects::{self, Call, Report};
 use statur_shell::machine::{self, Command, Event, Machine, Notice, Scan};
 use statur_shell::{outbox, read, timers};
 use statur_store::driver::Description;
-use statur_store::{Answer, ModelStore, OutboxId, Store, StoreError};
+use statur_store::{Answer, EntryKind, ModelStore, OutboxId, Store, StoreError};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,6 +136,41 @@ pub fn waiting_description() -> Description {
     }
 }
 
+/// The description of [`waiting`] with instance data: transition 0 writes the text `o-1` into `order`, and its
+/// effect, handled by `work`, receives `order` and may write `receipt`; with `limit` attempts and leases of `lease`
+/// milliseconds.
+pub fn effect_description(limit: statur_store::Attempt, lease: u64) -> Description {
+    use statur_store::driver::TransitionSpec;
+    use statur_store::{Data, DataSchema, EffectSpec, Type, Value};
+    fn order(_: &Data) -> Data {
+        Data::from([("order".to_string(), Value::Text("o-1".to_string()))])
+    }
+    Description {
+        schema: DataSchema::new([
+            ("order".to_string(), Type::Text),
+            ("receipt".to_string(), Type::Text),
+        ]),
+        transitions: vec![TransitionSpec {
+            effects: vec![EffectSpec {
+                handler: "work".to_string(),
+                attempt_limit: limit,
+                lease_duration: lease,
+                inputs: ["order".to_string()].into(),
+                results: ["receipt".to_string()].into(),
+            }],
+            data: Some(order),
+        }],
+    }
+}
+
+/// The result values of [`effect_description`]: `receipt` holds `text`.
+pub fn receipt(text: &str) -> statur_store::Data {
+    statur_store::Data::from([(
+        "receipt".to_string(),
+        statur_store::Value::Text(text.to_string()),
+    )])
+}
+
 /// The initial counts of [`waiting`]: the start token.
 pub fn waiting_counts() -> Vec<usize> {
     vec![1, 0, 0, 0]
@@ -149,16 +185,21 @@ pub fn waiting_entry(id: u64) -> statur_store::OutboxId {
     }
 }
 
-/// Leases the first attempt of `entry` and writes its result, without waking the instance.
+/// Writes the result of the current attempt of `entry`, after leasing the first one if it has none, without waking
+/// the instance.
 pub fn answer_in<S: Store>(store: &mut S, net: &Net, entry: statur_store::OutboxId) {
-    store.lease(entry, 0, 0).unwrap();
+    let mut attempt = attempt_of(store, entry);
+    if attempt == 0 {
+        store.lease(entry, 0, 0).unwrap();
+        attempt = 1;
+    }
     store
         .answer(
             net,
             &Default::default(),
             entry,
             statur_store::Answer::Result {
-                attempt: 1,
+                attempt,
                 time: 0,
                 values: Default::default(),
             },
@@ -233,6 +274,16 @@ pub fn inbox_records<S: Store>(store: &mut S, id: u64) -> Vec<(usize, Timestamp,
         .collect()
 }
 
+/// The current attempt of effect entry `entry` in `store`.
+pub fn attempt_of<S: Store>(store: &mut S, entry: statur_store::OutboxId) -> statur_store::Attempt {
+    let entries = store.outbox(entry.instance).unwrap();
+    let found = entries.iter().find(|e| e.id == entry).expect("the entry");
+    match &found.kind {
+        EntryKind::Effect(effect) => effect.attempt,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Two transitions that take from the same place: with `n` tokens in place 0, transition 0 moves one to place 1 and
 /// transition 1 one to place 2. The lowest enabled transition is always 0; the fair choice alternates.
 pub fn fork() -> Net {
@@ -247,17 +298,24 @@ pub fn fork() -> Net {
     .unwrap()
 }
 
-/// The state machine over a model store, driven one command at a time. Notices are collected; every other command
-/// waits in `pending` until a test carries it out.
+/// The state machine over a model store, driven one command at a time. Notices are collected, and the attempts that
+/// the effect worker hands out are kept in `calls`; the writes of the effect worker wait in `effects`, every other
+/// command in `pending`, until a test carries them out. The writes of the effect worker read the clock `now`. A handler
+/// call returns at once (its handler keeps the reply), unless `hold` is set; then it returns with `returned`.
 pub struct Harness {
     pub store: ModelStore,
     pub net: Arc<Net>,
     pub description: Arc<Description>,
+    pub config: machine::Config,
     pub machine: Machine,
     pub pending: VecDeque<Command>,
+    pub effects: VecDeque<effects::Command>,
+    pub calls: Vec<Call>,
     pub notices: Vec<Notice>,
     /// When the timer service wants to be told the time, as the engine keeps it.
     pub wake_at: Option<Timestamp>,
+    pub now: Timestamp,
+    pub hold: bool,
 }
 
 impl Harness {
@@ -285,13 +343,30 @@ impl Harness {
             store,
             net: Arc::new(net),
             description: Arc::new(description),
+            config,
             machine,
             pending: VecDeque::new(),
+            effects: VecDeque::new(),
+            calls: Vec::new(),
             notices: Vec::new(),
             wake_at: None,
+            now: 0,
+            hold: false,
         };
         h.take(commands);
         h
+    }
+
+    /// A crash and a restart: the machine and everything not carried out yet are lost, the store keeps what it has
+    /// committed, and a new machine starts from the scan at start. The clock goes on.
+    pub fn restart(&mut self) {
+        let scan = read::scan(&mut self.store, &self.net, true).unwrap();
+        let (machine, commands) = Machine::start(self.config, scan);
+        self.machine = machine;
+        self.pending.clear();
+        self.effects.clear();
+        self.wake_at = None;
+        self.take(commands);
     }
 
     /// Hands `event` to the machine.
@@ -301,15 +376,117 @@ impl Harness {
     }
 
     fn take(&mut self, commands: Vec<Command>) {
+        let mut returned = Vec::new();
         for c in commands {
             match c {
                 Command::Notify(n) => self.notices.push(n),
                 Command::Outbox(outbox::Command::Timers(timers::Command::WakeAt(at))) => {
                     self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
                 }
+                Command::Outbox(outbox::Command::Effects(c)) => match c {
+                    effects::Command::Notify(n) => self.notices.push(Notice::Effect(n)),
+                    effects::Command::HandOut(call) => {
+                        if !self.hold {
+                            returned.push((call.entry, call.attempt));
+                        }
+                        self.calls.push(call);
+                    }
+                    write => self.effects.push_back(write),
+                },
                 other => self.pending.push_back(other),
             }
         }
+        for (entry, attempt) in returned {
+            self.returned(entry, attempt);
+        }
+    }
+
+    /// The handler call of attempt `attempt` of `entry` returns.
+    pub fn returned(&mut self, entry: OutboxId, attempt: statur_store::Attempt) {
+        self.event(Event::Effects(effects::Event::Returned { entry, attempt }));
+    }
+
+    /// Carries out the first waiting write of the effect worker and reports its outcome, as the driver does: the reply
+    /// to a lease with the time of the clock, and after an accepted token `Event::Closed`. False if none waits.
+    pub fn step_effect(&mut self) -> bool {
+        let Some(command) = self.effects.pop_front() else {
+            return false;
+        };
+        let answer = |entry: OutboxId, answer: Answer, h: &mut Harness| {
+            let result = h.store.answer(&h.net, &h.description.schema, entry, answer);
+            let closed = result.is_ok();
+            h.event(Event::Effects(effects::Event::Answered { entry, result }));
+            if closed {
+                h.event(Event::Closed(entry));
+            }
+        };
+        match command {
+            effects::Command::Lease { entry, attempt } => {
+                let result = self.store.lease(entry, attempt, self.now);
+                let now = self.now;
+                self.event(Event::Effects(effects::Event::Leased {
+                    entry,
+                    result,
+                    now,
+                }));
+            }
+            effects::Command::Result {
+                entry,
+                attempt,
+                values,
+            } => {
+                let time = self.now;
+                answer(
+                    entry,
+                    Answer::Result {
+                        attempt,
+                        time,
+                        values,
+                    },
+                    self,
+                )
+            }
+            effects::Command::Fail { entry, attempt } => {
+                let time = self.now;
+                answer(entry, Answer::Failure { attempt, time }, self)
+            }
+            other => unreachable!("not a write: {other:?}"),
+        }
+        true
+    }
+
+    /// Hands the report of a handler for attempt `attempt` of `entry` to the machine.
+    pub fn report(&mut self, entry: OutboxId, attempt: statur_store::Attempt, report: Report) {
+        self.event(Event::Effects(effects::Event::Reported {
+            entry,
+            attempt,
+            report,
+        }));
+    }
+
+    /// Moves the clock to `now` and tells the effect worker if a watched lease may have expired, as the driver does.
+    pub fn set_time(&mut self, now: Timestamp) {
+        self.now = now;
+        if self
+            .machine
+            .outbox()
+            .effects
+            .wake_at()
+            .is_some_and(|at| now >= at)
+        {
+            self.event(Event::Effects(effects::Event::Now(now)));
+        }
+    }
+
+    /// The notices of the effect worker, in order.
+    pub fn effect_notices(&self) -> Vec<&effects::Notice> {
+        self.notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Effect(e) => Some(e),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Creates an instance in the store and wakes it, as the engine does.
@@ -396,10 +573,11 @@ impl Harness {
         true
     }
 
-    /// Steps until nothing is pending, at most `limit` times. Returns the number of steps.
+    /// Steps until nothing is pending and no write of the effect worker waits, at most `limit` times; the writes of
+    /// the effect worker go after the other commands. Returns the number of steps.
     pub fn run(&mut self, limit: usize) -> usize {
         let mut n = 0;
-        while n < limit && self.step() {
+        while n < limit && (self.step() || self.step_effect()) {
             n += 1;
         }
         n
