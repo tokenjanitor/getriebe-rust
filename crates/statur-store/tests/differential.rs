@@ -667,6 +667,14 @@ impl Coverage {
             .map(|(_, n)| n)
             .sum()
     }
+
+    /// The outcomes in `MUST_COVER` that have not occurred yet.
+    fn missing(&self) -> Vec<(&'static str, &'static str)> {
+        MUST_COVER
+            .into_iter()
+            .filter(|(l, o)| self.count(l, o) == 0)
+            .collect()
+    }
 }
 
 /// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
@@ -718,10 +726,24 @@ fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> (Net, Description
     }
 }
 
-fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: bool) {
-    let mut rng = Rng::from_env(test);
+/// How many times its `nets` nets a run of the gate may take to exercise every outcome in `MUST_COVER`.
+const COVER_WITHIN: usize = 4;
+
+/// `nets` runs of `calls` random calls on both stores. With `gate`, the run goes on after `nets` nets until it has
+/// exercised every outcome in `MUST_COVER`, and fails if it has not within `COVER_WITHIN` times `nets` nets: a few
+/// outcomes need a net with effects and instance data and come from only a few nets, so that a seed can miss them in
+/// the first nets, but a generator that cannot reach an outcome still fails. Returns the number of nets.
+fn differential(
+    test: &str,
+    mut rng: Rng,
+    profile: Profile,
+    nets: usize,
+    calls: usize,
+    gate: bool,
+) -> usize {
     let mut coverage = Coverage::default();
-    for n in 0..nets {
+    let mut n = 0;
+    while n < nets || gate && !coverage.missing().is_empty() && n < COVER_WITHIN * nets {
         let (net, description) = net_of_run(&mut rng, n, profile == Profile::Dev);
         let schema = &description.schema;
         let scratch = Scratch::new(test);
@@ -741,15 +763,17 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: b
             coverage.add(&call, &expected);
             assert_same_state(&net, &description, &mut model, &mut sqlite, &context);
         }
+        n += 1;
     }
-    eprintln!("{test}: {:?}", coverage.0);
+    eprintln!("{test}: {n} nets, {:?}", coverage.0);
     if gate {
-        let missing: Vec<_> = MUST_COVER
-            .iter()
-            .filter(|(l, o)| coverage.count(l, o) == 0)
-            .collect();
-        assert!(missing.is_empty(), "not exercised: {missing:?}");
+        let missing = coverage.missing();
+        assert!(
+            missing.is_empty(),
+            "not exercised within {n} nets: {missing:?}"
+        );
     }
+    n
 }
 
 // FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009, STORE-010,
@@ -759,37 +783,57 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: b
 // every outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
-    differential(
-        "sqlite_store_agrees_with_the_model_store",
-        Profile::Dev,
-        40,
-        80,
-        true,
-    );
+    let test = "sqlite_store_agrees_with_the_model_store";
+    differential(test, Rng::from_env(test), Profile::Dev, 40, 80, true);
 }
 
 // The same with the durable profile, shorter because every commit syncs.
 #[test]
 fn sqlite_store_agrees_with_the_model_store_durably() {
-    differential(
-        "sqlite_store_agrees_with_the_model_store_durably",
-        Profile::Durable,
-        2,
-        30,
-        false,
-    );
+    let test = "sqlite_store_agrees_with_the_model_store_durably";
+    differential(test, Rng::from_env(test), Profile::Durable, 2, 30, false);
 }
 
 // A longer run, outside the gates.
 #[test]
 #[ignore = "slow: long differential run"]
 fn sqlite_store_agrees_with_the_model_store_long() {
-    differential(
-        "sqlite_store_agrees_with_the_model_store_long",
-        Profile::Dev,
-        300,
-        200,
-        true,
+    let test = "sqlite_store_agrees_with_the_model_store_long";
+    differential(test, Rng::from_env(test), Profile::Dev, 300, 200, true);
+}
+
+// A seed whose first 40 nets give no result with a data error, so that `Data:NotResult` and `Data` of a result are
+// missing; the run goes on until it has them. A change to the generator changes what a seed does: then pick a seed
+// whose run prints more than 40 nets.
+#[test]
+fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
+    let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
+    let seed = 1794686125977759000;
+    let nets = differential(test, Rng::new(seed), Profile::Dev, 40, 80, true);
+    assert!(nets > 40, "seed {seed} was covered within 40 nets");
+}
+
+// A run that fails names its seed after the panic message, where it is not lost among the output of the run. The
+// test runs itself as a child that panics on purpose.
+#[test]
+fn a_failed_run_prints_its_seed() {
+    let test = "a_failed_run_prints_its_seed";
+    if std::env::var_os("STATUR_PANIC_ON_PURPOSE").is_some() {
+        let _rng = Rng::from_env(test);
+        panic!("on purpose");
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("STATUR_PANIC_ON_PURPOSE", "1")
+        .env("STATUR_SEED", "4242")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let panic = stderr.find("on purpose").expect(&stderr);
+    assert!(
+        stderr[panic..].contains(&format!("{test} failed with STATUR_SEED=4242")),
+        "{stderr}"
     );
 }
 
