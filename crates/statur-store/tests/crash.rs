@@ -1,6 +1,7 @@
-//! Crash tests: a child process carries instances of the effects net (an effect and a timer) to their end in the
-//! durable store, with the deterministic policy of `common::step`, and logs every acknowledged write to a synced
-//! file; the parent kills it with SIGKILL at random points and checks the recovered store against the model store.
+//! Crash tests: a child process carries instances of the effects net (an effect, a timer and instance data) to their
+//! end in the durable store, with the deterministic policy of `common::step`, and logs every acknowledged write to a
+//! synced file; the parent kills it with SIGKILL at random points and checks the recovered store against the model
+//! store.
 //!
 //! Every write of the policy is one step: the creation of an instance, a firing, a lease or an answer. The steps of an
 //! instance are determined by its id, so the model store repeats them and yields the state after any number of steps.
@@ -12,7 +13,7 @@
 
 mod common;
 
-use common::{Rng, Scratch, effects_net, step};
+use common::{Rng, Scratch, effects_net, effects_schema, step};
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
@@ -71,7 +72,7 @@ fn crash_child() {
     ack(&mut log, "recovering");
     let ids = store.instances().unwrap();
     for &id in &ids {
-        driver::check(&mut store, &net, id).unwrap();
+        driver::check(&mut store, &net, &effects_schema(), id).unwrap();
     }
     // FIRE-006: the outbox scan names the instances with open entries; the others may still have enabled
     // transitions, so every instance is driven, those of the scan first.
@@ -164,7 +165,7 @@ fn logged(path: &Path, line: &str) -> bool {
     text.split_inclusive('\n').any(|raw| raw == complete)
 }
 
-/// What the store holds of one instance: the instance, its journal and its outbox entries.
+/// What the store holds of one instance: the instance with its data, its journal and its outbox entries.
 type State = (Instance, Vec<Record>, Vec<OutboxEntry>);
 
 fn state<S: Store + ?Sized>(store: &mut S, net: &Net, id: InstanceId) -> State {
@@ -270,8 +271,9 @@ impl Run {
     ///
     /// - No acknowledged step is lost: every logged instance exists and has at least its logged steps (FIRE-005).
     /// - At most one step per killed child is not acknowledged: the one that was in flight.
-    /// - Every instance equals the model store's instance after the same number of steps: marking, journal and
-    ///   outbox entries; its journal replays to its marking and fits its outbox (FIRE-004, FIRE-007). So no partial
+    /// - Every instance equals the model store's instance after the same number of steps: marking, instance data,
+    ///   journal with the written values and outbox entries with their inputs; its journal replays to its marking and
+    ///   its data and fits its outbox (FIRE-004, DATA-004, FIRE-007, FIRE-010). So no partial
     ///   write is visible (FIRE-005, STORE-001), and no committed outbox entry, lease or answer is lost (FIRE-006).
     /// - The outbox scan finds exactly the open entries of all instances (FIRE-006).
     ///
@@ -286,7 +288,7 @@ impl Run {
         let mut unacked = 0;
         let mut open = Vec::new();
         for &id in &ids {
-            driver::check(&mut store, &net, id).unwrap();
+            driver::check(&mut store, &net, &effects_schema(), id).unwrap();
             let stored = state(&mut store, &net, id);
             open.extend(
                 stored
@@ -377,10 +379,10 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
     recoveries
 }
 
-// FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, STORE-001, STORE-002, STORE-009, STORE-010: after a
-// SIGKILL at a random point, and after a second SIGKILL during the recovery that follows, the recovered store equals
-// the model up to the last committed step: firings with their outbox entries, leases, results, failures and timer
-// tokens. A short run inside the gates.
+// FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, FIRE-010, FIRE-011, STORE-001, STORE-002, STORE-009,
+// STORE-010, DATA-003, DATA-004: after a SIGKILL at a random point, and after a second SIGKILL during the recovery
+// that follows, the recovered store equals the model up to the last committed step: firings with their instance data
+// and outbox entries, leases, results with their values, failures and timer tokens. A short run inside the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
     crash("recovered_state_equals_the_model_after_kills", 3, 2);

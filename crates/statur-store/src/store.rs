@@ -1,9 +1,12 @@
-//! The store interface: process instances with a version, their markings, their journals and their outbox entries.
+//! The store interface: process instances with a version, their markings, their instance data, their journals and
+//! their outbox entries.
 
+use crate::data::{Data, DataError, DataSchema, Value};
 use statur_core::net::{
     Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net,
     Timestamp, Token,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -34,6 +37,8 @@ pub struct Instance {
     /// For every token of the marking that was written into an inbox place, in token id order: its id and the outbox
     /// entry it answers.
     pub answers: Vec<(Id, OutboxId)>,
+    /// The instance data: the value of every variable that has been written (DATA-001).
+    pub data: Data,
 }
 
 /// The id of an outbox entry: the process instance, the journal position of the firing that created it (the version
@@ -94,13 +99,18 @@ pub(crate) fn canonical<T: FromStr>(text: &str) -> Option<T> {
 }
 
 /// What the shell adds to an effect request of the net core when it fires a transition: the handler that carries the
-/// effect out, the attempt limit and the lease duration in milliseconds (CONC-008). The outbox entry keeps them.
+/// effect out, the attempt limit and the lease duration in milliseconds (CONC-008), the variables whose values the
+/// effect receives (FIRE-010) and the variables its result may write (FIRE-011). The outbox entry keeps them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectSpec {
     pub handler: String,
     /// At least 1.
     pub attempt_limit: Attempt,
     pub lease_duration: u64,
+    /// The input variables; the schema declares them.
+    pub inputs: BTreeSet<String>,
+    /// The result variables; the schema declares them.
+    pub results: BTreeSet<String>,
 }
 
 /// An outbox entry (FIRE-009).
@@ -149,30 +159,44 @@ pub struct Effect {
     pub attempt: Attempt,
     /// The expiry of the lease of the current attempt; `None` exactly when `attempt` is 0.
     pub expiry: Option<Timestamp>,
+    /// The copy of the input variables, taken after the writes of the firing that created the entry: per input
+    /// variable its value, or `None` if it was unset (FIRE-010). Every attempt receives these inputs.
+    pub inputs: BTreeMap<String, Option<Value>>,
+    /// The names of the result variables (FIRE-011).
+    pub results: BTreeSet<String>,
 }
 
 /// A token that answers an outbox entry (STORE-010).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// The result of attempt `attempt` of an effect, written at `time` (TIME-003).
-    Result { attempt: Attempt, time: Timestamp },
+    /// The result of attempt `attempt` of an effect, written at `time` (TIME-003), with the values it writes into
+    /// result variables of the request (FIRE-011).
+    Result {
+        attempt: Attempt,
+        time: Timestamp,
+        values: Data,
+    },
     /// The failure of an effect after its last attempt `attempt` has expired, written at `time` (FIRE-011, CONC-008).
     Failure { attempt: Attempt, time: Timestamp },
     /// The token of a timer; it carries the deadline as its timestamp (TIME-002).
     Timer,
 }
 
-/// A journal record: a firing, or a token written into an inbox place together with the outbox entry it answers.
+/// A journal record: a firing with the values it wrote, or a token written into an inbox place together with the
+/// outbox entry it answers and the values written with it (DATA-004). The values of a failure or a timer token are
+/// empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Fire {
         transition: usize,
         binding: Binding,
+        writes: Data,
     },
     Inbox {
         place: usize,
         time: Timestamp,
         answers: OutboxId,
+        values: Data,
     },
 }
 
@@ -183,6 +207,7 @@ impl Record {
             Record::Fire {
                 transition,
                 binding,
+                ..
             } => JournalEntry::Fire {
                 transition: *transition,
                 binding: binding.clone(),
@@ -195,14 +220,16 @@ impl Record {
     }
 }
 
-/// What a firing names: the version it was computed on, the transition, the binding, and one effect spec per effect
-/// request of the transition, in request order.
+/// What a firing names: the version it was computed on, the transition, the binding, one effect spec per effect
+/// request of the transition, in request order, and the writes that the data function of the transition computed
+/// from the instance data at that version (DATA-003).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FireArgs {
     pub version: Version,
     pub transition: usize,
     pub binding: Binding,
     pub effects: Vec<EffectSpec>,
+    pub writes: Data,
 }
 
 /// A committed firing: the version it produced, what it changed, and the outbox entries it created, one per output in
@@ -223,13 +250,19 @@ pub struct Accepted {
 
 /// The store interface, implemented by the SQLite store and by the model store.
 ///
-/// A store keeps no nets; the caller passes the net of an instance to every call that needs it. Every write is
-/// atomic: it takes effect completely or not at all (STORE-001), and a write that fails changes nothing. The writes
-/// are `create`, `fire`, `lease` and `answer`; both stores check the conditions of a write in the order given here,
-/// so that they fail alike.
+/// A store keeps no nets and no schemas; the caller passes the net and the schema of an instance to every call that
+/// needs them. Every write is atomic: it takes effect completely or not at all (STORE-001), and a write that fails
+/// changes nothing. The writes are `create`, `fire`, `lease` and `answer`; only `fire` and `answer` change instance
+/// data (DATA-003). Both stores check the conditions of a write in the order given here, so that they fail alike.
+///
+/// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
+/// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`) and is at most the limit of a
+/// value (`TooLarge`); then, if anything is written, the sum of the sizes of the instance's values after the write is
+/// at most the limit of an instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is
+/// a result variable of the request (`NotResult`).
 pub trait Store {
-    /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0. NET-005,
-    /// NET-008
+    /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0 and no
+    /// instance data (DATA-001). NET-005, NET-008
     fn create(
         &mut self,
         net: &Net,
@@ -240,24 +273,31 @@ pub trait Store {
     /// The ids of all process instances, in increasing order.
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError>;
 
-    /// Loads instance `id` with its marking.
+    /// Loads instance `id` with its marking and its instance data.
     fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError>;
 
     /// The journal of instance `id`, in order: record `i` (from 0) produced version `i + 1`.
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError>;
 
     /// Fires transition `fire.transition` of instance `id` with `fire.binding`, if the instance still has
-    /// `fire.version` (FIRE-001, STORE-003). On success the consumed tokens are gone, the produced tokens are stored,
-    /// one outbox entry per request is stored with the id `(id, version + 1, index)` (FIRE-009), open, and for an
-    /// effect at attempt 0 with the handler, attempt limit and lease duration of its spec; the journal has the record
-    /// with `seq = version + 1`, and the instance has version `version + 1`. Of FIRE-002 the instance data are
-    /// missing still.
+    /// `fire.version` (FIRE-001, FIRE-002, STORE-003). On success the consumed tokens are gone, the produced tokens are
+    /// stored, the instance data hold `fire.writes`, one outbox entry per request is stored with the id `(id, version +
+    /// 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit, lease duration and
+    /// result variables of its spec and the copy of its input variables after the writes (FIRE-010); the journal has
+    /// the record with `seq = version + 1` and the writes (DATA-004), and the instance has version `version + 1`.
     ///
     /// Fails, in this order: `NoInstance`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
-    /// `fire.effects` does not have one spec per effect request or a spec has attempt limit 0; `OutOfRange` if a
-    /// deadline, a lease duration or the new version is above `MAX_STORED`.
-    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError>;
+    /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, or a spec names a
+    /// variable that `schema` does not declare; `OutOfRange` if a deadline, a lease duration or the new version is
+    /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002).
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError>;
 
     /// Writes the lease of the next attempt of the effect in entry `entry` (STORE-009): moves the entry from attempt
     /// `attempt` to `attempt + 1`, with the lease expiring at `now` plus the lease duration of the entry, if the entry
@@ -275,19 +315,21 @@ pub trait Store {
     ) -> Result<OutboxEntry, StoreError>;
 
     /// Accepts the token `answer` for outbox entry `entry` (STORE-010, FIRE-007): writes the token into the result
-    /// place, the failure place or the timer's place, appends the journal record, increments the version current in
-    /// this transaction (STORE-003) and closes the entry, all in one transaction. A result or failure token carries
-    /// `time`, a timer token the deadline. A result is accepted only for the current attempt; a failure only for the
-    /// current attempt when it is the last one.
+    /// place, the failure place or the timer's place, writes the values of a result into the instance data
+    /// (FIRE-011), appends the journal record with those values (DATA-004), increments the version current in this
+    /// transaction (STORE-003) and closes the entry, all in one transaction. A result or failure token carries `time`,
+    /// a timer token the deadline. A result is accepted only for the current attempt; a failure only for the current
+    /// attempt when it is the last one.
     ///
     /// Fails, in this order: `OutOfRange` if `time` is above `MAX_STORED`; `NoEntry`; `WrongKind` if the answer does
     /// not fit the kind of the entry; `EntryClosed` (a duplicate); `NoAttempt` if the effect has no lease yet;
     /// `StaleAttempt` if the attempt is not the current one; `AttemptLimit` for a failure before the last attempt;
     /// `WrongNet`; `IdsExhausted` if the token needs an id above `Id::MAX`; `OutOfRange` if the new id or the new
-    /// version is above `MAX_STORED`.
+    /// version is above `MAX_STORED`; `Data` if the values of a result fail the check (FIRE-011, DATA-002).
     fn answer(
         &mut self,
         net: &Net,
+        schema: &DataSchema,
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError>;
@@ -318,8 +360,11 @@ pub enum StoreError {
     DeadlineOverflow,
     /// A token id, place, transition, count, version, duration or timestamp is above `MAX_STORED`.
     OutOfRange,
-    /// The effect specs of a firing do not match the effect requests of the transition.
+    /// The effect specs of a firing do not match the effect requests of the transition, or name an undeclared
+    /// variable.
     WrongEffects,
+    /// A write of instance data fails the check. DATA-002, FIRE-011
+    Data(DataError),
     /// There is no outbox entry with this id.
     NoEntry(OutboxId),
     /// The write does not fit the kind of the outbox entry (a lease or an effect answer for a timer, a timer answer
@@ -372,6 +417,7 @@ impl fmt::Display for StoreError {
             StoreError::WrongEffects => {
                 write!(f, "the effect specs do not match the effect requests")
             }
+            StoreError::Data(e) => write!(f, "instance data: {e}"),
             StoreError::NoEntry(e) => write!(f, "no outbox entry {e}"),
             StoreError::WrongKind(e) => write!(f, "the write does not fit outbox entry {e}"),
             StoreError::EntryClosed(e) => write!(f, "outbox entry {e} is closed"),

@@ -1,12 +1,16 @@
 //! Helpers shared by the integration tests: a seeded random generator, scratch directories, the comparison of store
-//! results, and a net with an effect and a timer together with a deterministic policy that carries them out.
+//! results, and a net with an effect, a timer and instance data together with a deterministic policy that carries
+//! them out.
 
 // Every test binary includes this module and uses a different part of it.
 #![allow(dead_code)]
 
 use statur_core::net::{Net, Request, Transition};
-use statur_store::driver;
-use statur_store::{Answer, EffectSpec, EntryKind, EntryState, InstanceId, Store, StoreError};
+use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::{
+    Answer, Data, DataSchema, EffectSpec, EntryKind, EntryState, InstanceId, Store, StoreError,
+    Type, Value,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -178,13 +182,101 @@ pub fn effects_net() -> Net {
     .unwrap()
 }
 
-/// The effect specs of the effects net: transition `request` has one effect request.
-pub fn effects_specs() -> Vec<Vec<EffectSpec>> {
-    vec![vec![EffectSpec {
-        handler: "work".to_string(),
-        attempt_limit: ATTEMPT_LIMIT,
-        lease_duration: 1000,
-    }]]
+/// The set of the names `names`.
+pub fn names(names: &[&str]) -> std::collections::BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// Instance data from `(name, value)` pairs.
+pub fn data(pairs: &[(&str, Value)]) -> Data {
+    pairs
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.clone()))
+        .collect()
+}
+
+/// The integer variable `name` of `data`, 0 if unset.
+fn int(data: &Data, name: &str) -> i64 {
+    match data.get(name) {
+        Some(Value::Int(i)) => *i,
+        _ => 0,
+    }
+}
+
+/// The schema of the effects net: a counter, the text of the request, the reply and a flag of the result, and a note
+/// that only the end of the effect writes.
+pub fn effects_schema() -> DataSchema {
+    DataSchema::new([
+        ("count".to_string(), Type::Int),
+        ("request".to_string(), Type::Text),
+        ("reply".to_string(), Type::Bytes),
+        ("ok".to_string(), Type::Bool),
+        ("note".to_string(), Type::Text),
+    ])
+}
+
+/// The description of the effects net. `request` counts and writes the text of its request, and its effect receives
+/// `count`, `request` and `note` (unset at that time) and may write `reply` and `ok`; `ok` writes a note with the
+/// length of the reply, `failed` clears the flag, and `finish` counts once more.
+pub fn effects_description() -> Description {
+    let none = TransitionSpec::default;
+    Description {
+        schema: effects_schema(),
+        transitions: vec![
+            TransitionSpec {
+                effects: vec![EffectSpec {
+                    handler: "work".to_string(),
+                    attempt_limit: ATTEMPT_LIMIT,
+                    lease_duration: 1000,
+                    inputs: names(&["count", "note", "request"]),
+                    results: names(&["ok", "reply"]),
+                }],
+                data: Some(|d| {
+                    let count = int(d, "count") + 1;
+                    data(&[
+                        ("count", Value::Int(count)),
+                        ("request", Value::Text(format!("request {count}"))),
+                    ])
+                }),
+            },
+            TransitionSpec {
+                data: Some(|d| {
+                    let length = match d.get("reply") {
+                        Some(Value::Bytes(b)) => b.len(),
+                        _ => 0,
+                    };
+                    data(&[("note", Value::Text(format!("reply of {length} bytes")))])
+                }),
+                ..none()
+            },
+            TransitionSpec {
+                data: Some(|_| data(&[("ok", Value::Bool(false))])),
+                ..none()
+            },
+            none(),
+            TransitionSpec {
+                data: Some(|d| data(&[("count", Value::Int(int(d, "count") + 1))])),
+                ..none()
+            },
+        ],
+    }
+}
+
+/// The values of the result of the effect of instance `id`: a reply that depends on the instance, and the flag.
+pub fn result_values(id: InstanceId) -> Data {
+    data(&[
+        ("ok", Value::Bool(true)),
+        (
+            "reply",
+            Value::Bytes(
+                id.to_le_bytes()
+                    .iter()
+                    .copied()
+                    .take(1 + (id % 8) as usize)
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 /// How the policy answers the effect of instance `id`: after how many attempts, and with a result or a failure.
@@ -204,13 +296,16 @@ pub fn plan(id: InstanceId) -> (u32, bool) {
 /// nothing is left to do.
 ///
 /// The policy also tries the writes the store must refuse: an answer before the first lease, a lease of a stale
-/// attempt, the answer of a stale attempt, a failure before the last attempt, and a duplicate answer.
+/// attempt, the answer of a stale attempt, a failure before the last attempt, a result with values its request does
+/// not declare or of the wrong type, and a duplicate answer.
 pub fn step<S: Store + ?Sized>(
     store: &mut S,
     net: &Net,
     id: InstanceId,
 ) -> Result<bool, StoreError> {
-    if driver::fire_next(store, net, &effects_specs(), id)?.is_some() {
+    let description = effects_description();
+    let schema = &description.schema;
+    if driver::fire_next(store, net, &description, id)?.is_some() {
         return Ok(true);
     }
     let Some(entry) = store
@@ -223,36 +318,44 @@ pub fn step<S: Store + ?Sized>(
     let start = store.load(net, id)?.marking.start_time();
     match entry.kind {
         EntryKind::Timer { .. } => {
-            store.answer(net, entry.id, Answer::Timer)?;
+            store.answer(net, schema, entry.id, Answer::Timer)?;
         }
         EntryKind::Effect(effect) => {
             let (attempts, succeeds) = plan(id);
             let a = effect.attempt;
+            let result = |attempt, time| Answer::Result {
+                attempt,
+                time,
+                values: result_values(id),
+            };
             if a == 0 {
-                refused(store.answer(
-                    net,
-                    entry.id,
-                    Answer::Result {
-                        attempt: 0,
-                        time: start,
-                    },
-                ));
+                refused(store.answer(net, schema, entry.id, result(0, start)));
             } else {
                 refused(store.lease(entry.id, a - 1, start));
-                refused(store.answer(
-                    net,
-                    entry.id,
-                    Answer::Result {
-                        attempt: a - 1,
-                        time: start,
-                    },
-                ));
+                refused(store.answer(net, schema, entry.id, result(a - 1, start)));
+                // Values that fail the check are dropped like a stale result.
+                for values in [
+                    data(&[("count", Value::Int(7))]),
+                    data(&[("ok", Value::Int(1))]),
+                ] {
+                    refused(store.answer(
+                        net,
+                        schema,
+                        entry.id,
+                        Answer::Result {
+                            attempt: a,
+                            time: start,
+                            values,
+                        },
+                    ));
+                }
             }
             if a < attempts {
                 if a > 0 {
                     // The attempt is current but not the last one.
                     refused(store.answer(
                         net,
+                        schema,
                         entry.id,
                         Answer::Failure {
                             attempt: a,
@@ -265,10 +368,11 @@ pub fn step<S: Store + ?Sized>(
             }
             let time = start + 100 * u64::from(a) + 1;
             let answer = if succeeds {
-                Answer::Result { attempt: a, time }
+                result(a, time)
             } else {
                 refused(store.answer(
                     net,
+                    schema,
                     entry.id,
                     Answer::Failure {
                         attempt: a - 1,
@@ -277,8 +381,8 @@ pub fn step<S: Store + ?Sized>(
                 ));
                 Answer::Failure { attempt: a, time }
             };
-            store.answer(net, entry.id, answer)?;
-            refused(store.answer(net, entry.id, answer));
+            store.answer(net, schema, entry.id, answer.clone())?;
+            refused(store.answer(net, schema, entry.id, answer));
         }
     }
     Ok(true)
@@ -291,7 +395,8 @@ fn refused<T: std::fmt::Debug>(r: Result<T, StoreError>) {
             StoreError::StaleAttempt { .. }
             | StoreError::NoAttempt(_)
             | StoreError::EntryClosed(_)
-            | StoreError::AttemptLimit(_),
+            | StoreError::AttemptLimit(_)
+            | StoreError::Data(_),
         ) => {}
         other => panic!("expected a refused write, got {other:?}"),
     }

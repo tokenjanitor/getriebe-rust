@@ -26,7 +26,7 @@ names is checked in review.
 | TIME-002 | concurrency.md | open | crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::TimerNotEarly |
 | TIME-003 | concurrency.md | open | crates/statur-store/tests/driver.rs |
 | FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain |
-| FIRE-002 | firing.md | open | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
+| FIRE-002 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain, models/quint/protocol.qnt::ReplayEqualsMarking |
 | FIRE-003 | firing.md | open | models/quint/protocol.qnt::NothingUncommittedVisible |
 | FIRE-004 | firing.md | tested | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_extends_inbox, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::ReplayEqualsMarking |
 | FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible |
@@ -34,8 +34,8 @@ names is checked in review.
 | FIRE-007 | firing.md | open | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-008 | firing.md | open | models/quint/protocol.qnt::CompleteMeansQuiet |
 | FIRE-009 | firing.md | tested | crates/statur-store/src/store.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::EffectIdStable |
-| FIRE-010 | firing.md | open | - |
-| FIRE-011 | firing.md | open | crates/statur-store/tests/driver.rs |
+| FIRE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
+| FIRE-011 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs |
@@ -45,11 +45,11 @@ names is checked in review.
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |
 | STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
-| STORE-010 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
-| DATA-001 | data.md | open | - |
-| DATA-002 | data.md | open | - |
-| DATA-003 | data.md | open | - |
-| DATA-004 | data.md | open | - |
+| STORE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
+| DATA-001 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs |
+| DATA-002 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs |
+| DATA-003 | data.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
+| DATA-004 | data.md | tested | crates/statur-store/src/driver.rs::check, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | NET-001 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/rows.rs::lemma_rows_marking, crates/statur-core/tests/net.rs |
 | NET-002 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_enabled_iff_binding, crates/statur-core/src/net.rs::Marking::is_enabled, crates/statur-core/src/net.rs::Marking::lowest_binding, crates/statur-core/tests/net.rs |
 | NET-003 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_effect, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs |

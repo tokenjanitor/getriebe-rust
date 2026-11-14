@@ -5,6 +5,7 @@
 //! The wrapper produces both cases on purpose, so that tests of the layers above can check that they stop replying,
 //! and that recovery after a restart is correct either way.
 
+use crate::data::DataSchema;
 use crate::store::{
     Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, OutboxEntry, OutboxId,
     Record, Store, StoreError,
@@ -138,8 +139,14 @@ impl<S: Store> Store for Faulty<S> {
         self.inner.journal(id)
     }
 
-    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
-        self.write(|s| s.fire(net, id, fire))
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError> {
+        self.write(|s| s.fire(net, schema, id, fire))
     }
 
     fn lease(
@@ -154,10 +161,11 @@ impl<S: Store> Store for Faulty<S> {
     fn answer(
         &mut self,
         net: &Net,
+        schema: &DataSchema,
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
-        self.write(|s| s.answer(net, entry, answer))
+        self.write(|s| s.answer(net, schema, entry, answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
