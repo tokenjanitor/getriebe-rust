@@ -24,7 +24,8 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
 - **CONC-010** An attempt is handed to its handler right after its lease has committed, and well within the lease: if
   less than a configured margin of the lease is left when the shell would hand it out, it lets the lease expire
   instead. The last attempt is the exception: it is always handed out, however little of its lease is left, even none,
-  so that every effect is executed at least once (FIRE-006).
+  so that every effect is executed at least once (FIRE-006). Only a crash, a store error or a shutdown between its
+  lease and its hand-out keeps it from its handler.
 
 ## Time
 

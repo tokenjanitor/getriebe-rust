@@ -142,6 +142,7 @@ module protocol {
     replies: Set[(str, int, JournalRecord)], // replies: instance, version, the firing
     crashes: int,
     storeErrors: int,
+    lostLast: Set[Id],         // effects whose last attempt a crash or store error kept from its hand-out
     errorSinceRestart: bool,
     visibleAfterError: bool,   // a reply or dispatch happened after a store error
   }
@@ -316,6 +317,7 @@ module protocol {
       history: INSTANCES.mapBy(i => List()),
       replies: Set(),
       crashes: 0,
+      lostLast: Set(),
       storeErrors: 0,
       errorSinceRestart: false,
       visibleAfterError: false,
@@ -464,7 +466,8 @@ module protocol {
 
   /// The shell hands attempt `a` of an effect to an external worker. It may
   /// do so at any time before it watches the expiry, also after the lease has
-  /// run out: the last attempt is always handed out (CONC-010).
+  /// run out. The shell does the latter only for the last attempt (CONC-010);
+  /// allowing it for every attempt is a deliberate over-approximation.
   action dispatch(id: Id, a: int): bool = all {
     not(shell.halted),
     shell.toDispatch.contains((id, a)),
@@ -477,7 +480,7 @@ module protocol {
   /// CONC-010: the shell holds attempt `a` back and lets its lease expire
   /// unused. It does so only after time has passed since the lease was written
   /// (less than the margin is left), and never for the last attempt. Any
-  /// margin holds back less often than this.
+  /// margin holds back no more often than this.
   action holdBack(id: Id, a: int): bool = all {
     not(shell.halted),
     shell.toDispatch.contains((id, a)),
@@ -688,7 +691,9 @@ module protocol {
       env' = env,
       ghost' = { ...ghost,
                  crashes: if (shell.halted) ghost.crashes else ghost.crashes + 1,
-                 errorSinceRestart: false },
+                 errorSinceRestart: false,
+                 lostLast: ghost.lostLast.union(
+                   shell.toDispatch.filter(k => k._2 == MAX_ATTEMPTS).map(k => k._1)) },
     }
   }
 
@@ -822,12 +827,14 @@ module protocol {
           and journalOf(i)[a].entry == journalOf(i)[b].entry) implies a == b))),
   }
 
-  /// FIRE-006: an effect fails only after at least one attempt was handed to a
-  /// worker, unless every attempt was lost to a crash or a store error.
+  /// FIRE-006, CONC-010: an effect fails only after at least one attempt was
+  /// handed to a worker, unless a crash or a store error came between the
+  /// lease of its last attempt and the hand-out (the restart only watches that
+  /// lease). The last attempt is never held back.
   val EffectHandedOutBeforeFailure: bool = db.outbox.keys().forall(id => {
     val e = db.outbox.get(id)
     (e.kind == "effect" and e.outcome == "failed") implies
-      (env.issued.exists(k => k._1 == id) or ghost.crashes + ghost.storeErrors >= MAX_ATTEMPTS)
+      (env.issued.exists(k => k._1 == id) or ghost.lostLast.contains(id))
   })
 
   /// FIRE-007: at most one result or failure token per effect, from the attempt

@@ -15,11 +15,13 @@
 //! attempt waits for the lease of its first attempt. When the lease has committed, the attempt goes to its handler with
 //! the effect id, the attempt number and the copy of the inputs stored in the entry (FIRE-010), unless less than the
 //! margin of the lease is left (CONC-010); then the lease expires unused. The last attempt is always handed out,
-//! however little of its lease is left, so that the effect is executed at least once (FIRE-006). An entry that already
-//! has an attempt, found by the scan at start, is watched until its lease expires (FIRE-006): the attempt may have
-//! reached a handler before the restart, so it is not handed out again. When the lease expires, or the handler of the
-//! current attempt reports an error, the attempt ends: below the attempt limit the next attempt waits for its lease,
-//! with the same effect id and the same inputs; at the limit the failure token is written (CONC-008, FIRE-011).
+//! however little of its lease is left, so that the effect is executed at least once (FIRE-006). If none is left, the
+//! next `Event::Now` ends it at once and writes the failure token; a result reported after that is dropped. Only a
+//! crash, a store error or a shutdown between its lease and its hand-out keeps it from its handler. An entry that
+//! already has an attempt, found by the scan at start, is watched until its lease expires (FIRE-006): the attempt may
+//! have reached a handler before the restart, so it is not handed out again. When the lease expires, or the handler of
+//! the current attempt reports an error, the attempt ends: below the attempt limit the next attempt waits for its
+//! lease, with the same effect id and the same inputs; at the limit the failure token is written (CONC-008, FIRE-011).
 //!
 //! **Handler slots** (CONC-010). A lease is written only while a handler thread is free for the attempt: at most
 //! `Config::handlers` attempts are leased and not yet handed out, or handed out and with a handler call that has not

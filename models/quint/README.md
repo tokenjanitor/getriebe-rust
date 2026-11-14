@@ -70,15 +70,17 @@ Requirements on the shell that the model assumes and that its tests must cover:
   stops replies at once; in the model the halt and the reply check are one step.
 - Writing a lease is a conditional update on the current attempt number, so a restart scan and a running issuer cannot
   both hand out the same attempt; in the model the read and the write are one step.
-- An attempt is handed to a worker well within its lease.
+- An attempt is handed to a worker well within its lease, except the last attempt.
 
 The shell meets the last one as CONC-010 says: if less than a margin of the lease is left when it would hand an attempt
 out, it lets the lease expire instead, except for the last attempt, which it always hands out. The model lets time pass
 between a durable lease and its hand-out and lets the shell hold back any attempt but the last once the clock has
-moved since its lease was written (`holdBack`); a shell with any margin holds back less often. The shell decides when
+moved since its lease was written (`holdBack`); a shell with any margin holds back no more often. The shell decides when
 it takes the reply to the lease, before it watches the expiry, so in the model a lease expires only after its attempt
 was handed out or held back. A machine thread that lags by more than the margin at every attempt thus still hands out
-the last attempt, and `EffectHandedOutBeforeFailure` (FIRE-006) holds.
+the last attempt, and `EffectHandedOutBeforeFailure` (FIRE-006) holds. What can still keep an effect from every worker
+is a crash or a store error between the lease of the last attempt and its hand-out: the restart only watches that lease
+(scenario `heldBackThenCrashTest`).
 
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances, message start,
@@ -96,7 +98,7 @@ Invariants, checked in every reachable state:
 | `NoReplyAfterStoreError` | No reply and no dispatch between a store error and the restart. | STORE-005 |
 | `ReplayEqualsMarking` | Replaying the durable journal from the initial marking yields the marking. | FIRE-002, FIRE-004 |
 | `OutboxEntryRecoverable` | No durable outbox entry is orphaned: an open effect has no lease yet, or the shell watches its lease; a closed entry has arrived where it belongs. | FIRE-006 |
-| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless crashes and store errors lost every attempt. | FIRE-006, CONC-010 |
+| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless a crash or a store error came between the lease of its last attempt and its hand-out. | FIRE-006, CONC-010 |
 | `EffectIdStable` | Every effect id comes from exactly one firing, and every attempt uses that id. | FIRE-007, FIRE-009, CONC-008 |
 | `AtMostOneResultPerEffect` | At most one result or failure token per effect, from the attempt that was current when it was accepted. | FIRE-007, STORE-010 |
 | `AttemptsBounded` | No effect is handed out more than `MAX_ATTEMPTS` times. | CONC-008 |

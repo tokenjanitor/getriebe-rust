@@ -983,7 +983,19 @@ fn a_late_lease_reply_holds_back_every_attempt_but_the_last() {
         .filter(|n| matches!(n, Notice::Effect(EffectNotice::HeldBack { .. })))
         .count();
     assert_eq!(held, 1, "{seen:?}");
-    let calls: Vec<u32> = fake.calls().iter().map(|(c, _)| c.attempt).collect();
+    assert!(
+        seen.iter().any(|n| matches!(
+            n,
+            Notice::Effect(EffectNotice::HandedOut { attempt: 2, .. })
+        )),
+        "{seen:?}"
+    );
+    // The handler call runs on the pool and may be recorded after the completion.
+    let calls: Vec<u32> = fake
+        .wait_calls(1, WAIT)
+        .iter()
+        .map(|(c, _)| c.attempt)
+        .collect();
     assert_eq!(calls, vec![2], "{seen:?}");
     assert!(
         seen.iter()

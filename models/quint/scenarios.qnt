@@ -168,7 +168,28 @@ module scenarios {
         env.issued == Set((a0, 2)),
       })
 
-  /// 5c. The last attempt cannot be held back (CONC-010).
+  /// 5c. A held-back attempt and a crash before the hand-out of the last one:
+  ///     no attempt reaches a worker, and the effect fails. FIRE-006 allows
+  ///     this only because a crash lost the last attempt (CONC-010).
+  run heldBackThenCrashTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick)
+      .then(holdBack(a0, 1))
+      .then(tick)
+      .then(expire(a0))
+      .then(crash)
+      .then(tick).then(tick)
+      .then(expire(a0))
+      .expect(and {
+        Safety,
+        db.outbox.get(a0).outcome == "failed",
+        env.issued == Set(),
+        ghost.lostLast == Set(a0),
+      })
+
+  /// 5d. The last attempt cannot be held back (CONC-010).
   run lastAttemptNotHeldBackTest =
     init
       .then(fire("a", "effect", ""))
