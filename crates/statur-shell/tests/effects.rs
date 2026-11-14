@@ -98,7 +98,8 @@ fn dropped(h: &Harness) -> usize {
 // FIRE-003, CONC-010, FIRE-010, FIRE-011, CONC-009, FIRE-008, TIME-001 (happy path; dispatch_before_commit,
 // dispatch_before_lease): the effect worker sees the entry only after the commit of its firing, hands the attempt out
 // only after its lease has committed, with the effect id and the copy of the inputs, and writes the reported result
-// into the result place and the instance data; the instance then consumes the result and completes.
+// into the result place and the instance data; the instance then consumes the result and completes. The machine gets
+// the time only through events (the reply to the lease carries it), and the expiry follows from the time of the lease.
 #[test]
 fn an_attempt_is_handed_out_after_its_lease_and_its_result_returns() {
     let mut h = Harness::start(

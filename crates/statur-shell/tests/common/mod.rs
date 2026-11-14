@@ -464,9 +464,11 @@ impl Harness {
         }));
     }
 
-    /// Moves the clock to `now` and tells the effect worker if a watched lease may have expired, as the driver does.
+    /// Moves the clock to `now` and tells the effect worker if a watched lease may have expired and the timer service if
+    /// its deadline has come, as the driver does.
     pub fn set_time(&mut self, now: Timestamp) {
         self.now = now;
+        self.clock(now);
         if self
             .machine
             .outbox()

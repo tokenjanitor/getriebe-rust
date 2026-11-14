@@ -47,4 +47,6 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   machine step by step over the model store.
 - **The harness keeps the effect worker apart.** In `crates/statur-shell/tests/common`, the writes of the effect worker
   wait in `Harness::effects` and the attempts it hands out land in `Harness::calls`; `step` carries out only the other
-  commands, `step_effect` one write, and `run` both. Time moves only with `Harness::now` and `set_time`.
+  commands, `step_effect` one write, and `run` both. `set_time` moves `Harness::now` (the time of the effect worker's
+  writes) and tells both the effect worker and the timer service; `clock` tells only the timer service and leaves
+  `now` alone.

@@ -67,6 +67,13 @@ Requirements on the shell that the model assumes and that its tests must cover:
   both hand out the same attempt; in the model the read and the write are one step.
 - An attempt is handed to a worker well within its lease.
 
+The shell meets the last one as CONC-010 says: if less than a margin of the lease is left when it would hand an attempt
+out, it lets the lease expire instead. The model lets no time pass between a durable lease and its hand-out (the guard
+on `tick`), so it never holds an attempt back. In the shell, a machine thread that lags by more than the margin at
+every attempt lets an effect fail without a hand-out and without a crash, which `EffectHandedOutBeforeFailure`
+excludes. The two statements meet here: FIRE-006 asks that every entry is executed at least once, CONC-010 that a late
+attempt is not handed out. FIRE-006 stays open until this is decided.
+
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances, message start,
 retention of ids after an instance ends, and versions of deployed nets.

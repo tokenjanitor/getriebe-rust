@@ -7,7 +7,8 @@
 //! (a lease, a result, a failure token), the hand-out of an attempt to a handler and notices; its events are the
 //! replies of the store thread, the reports of handlers and the time of the injected clock. It reads no clock: the
 //! driver reads it for every write (TIME-001, TIME-003), for the reply to a lease (the margin of CONC-010), and when
-//! the earliest watched lease may have expired ([`Effects::wake_at`]).
+//! the earliest watched lease may have expired. That wake-up is a query ([`Effects::wake_at`]), not a command as the
+//! timer service's: it changes with every lease and every expiry, and the driver asks for it after every input.
 //!
 //! **An entry's way.** An open entry reaches the worker from the outbox scan at start or from the commit of the firing
 //! that created it, so never before that commit (FIRE-003); it may arrive twice and is kept once. An entry without an
@@ -165,7 +166,8 @@ pub enum Notice {
     Failed { entry: OutboxId, attempt: Attempt },
     /// The store refused a write for the entry. A refused result is dropped and the lease runs on; after any other
     /// refusal the worker lets go of the entry, which the scan at the next start finds again if it is still open. A
-    /// refusal because the entry is closed (answered elsewhere) is not told: the worker lets go of it silently.
+    /// refusal because the entry is closed is not told: the entry was answered elsewhere (by the embedding through
+    /// `Engine::answer`, whose caller sees the outcome), and the worker lets go of it silently.
     Refused { entry: OutboxId, error: StoreError },
 }
 

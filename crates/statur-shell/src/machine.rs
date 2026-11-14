@@ -120,8 +120,8 @@ pub enum Notice {
         id: Option<InstanceId>,
         error: StoreError,
     },
-    /// The store refused a token that the shell wrote to answer outbox entry `entry`, with `error`; the entry is not
-    /// tried again until the engine restarts.
+    /// The store refused a timer token for outbox entry `entry`, with `error`; the entry is not tried again until the
+    /// engine restarts. The effect worker tells its refusals as `Notice::Effect`.
     AnswerRefused { entry: OutboxId, error: StoreError },
     /// The instance is complete (FIRE-008).
     Completed(InstanceId),
@@ -141,8 +141,8 @@ pub enum Event {
     /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
     /// or the timer service. CONC-009
     Closed(OutboxId),
-    /// The store refused a token that the shell wrote to answer outbox entry `entry` (a timer token, say), with
-    /// `error`. The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
+    /// The store refused a timer token for outbox entry `entry`, with `error` (the effect worker takes the replies to
+    /// its own tokens through `effects::Event::Answered`). The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
     /// gets no hint, since nothing changed.
     AnswerRefused {
         entry: OutboxId,
