@@ -31,7 +31,7 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   property is checked for every choice among the enabled firings (CONC-003).
 - **Shell workers.** Several workers may read, compute and commit firings at the same time, also on the same
   instance. The queue per instance is not assumed; the version check is the safety net (CONC-001, CONC-002).
-- **Group commit** is not modelled separately. A batch of firings under savepoints is, for these guarantees, a sequence
+- **Group commit** is not modelled separately. A group of writes under savepoints is, for these guarantees, a sequence
   of atomic commits, provided replies and dispatches wait for the commit. The model checks exactly that: a reply must
   match the durable journal record of its firing, and an attempt may be handed out only when its lease is durable.
 - **Ready hints** tell the shell which instances may have work; the marking is the truth. A worker that finds nothing
