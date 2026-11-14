@@ -57,7 +57,8 @@ decide ==> reject                          // default edge
 - **Data.** `data name: type` at the top level of the process; sub-process blocks see the data of their process.
 - **Expressions.** Small, pure and total (DATA-006): comparisons, `and`, `or`, `not`, literals (bool, number, text,
   enum values); no arithmetic, calls or loops. Types: `bool`, `int` (optionally `int[lo..hi]`), `text`, `bytes`,
-  `enum(a, b, c)`, `list(type)`. A name that is not a declared variable is a value of the enum it is compared with.
+  `enum(a, b, c)`, `list(type)`. Enum values are written as names, not as texts: a name that is not a declared
+  variable is a value of the enum it is compared with. `true`, `false`, `and`, `or` and `not` cannot name a variable.
   Variables marked `control` have a finite domain and are known exactly to the verifier; conditions over other data
   are treated as a free choice.
 - **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole (TRANS-002).
@@ -84,7 +85,7 @@ event        <- "timer" text / "message" text / "error" text? / "terminate"
 type         <- "bool" / "int" ("[" integer ".." integer "]")? / "text" / "bytes"
               / "enum" "(" id ("," id)* ")" / "list" "(" type ")"
 attr         <- id ("=" value)?                               // no space around "="
-value        <- "(" expr ")" / word ("," word)*
+value        <- "(" expr ")" / word ("," word)*                // spaces may follow a ","
 expr         <- conj ("or" conj)*
 conj         <- neg ("and" neg)*
 neg          <- "not" neg / cmp
@@ -103,14 +104,14 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | Attribute | Value | Allowed on |
 |---|---|---|
 | `handler` | a name of letters, digits, `_`, `.` and `-` | tasks except `receive` |
-| `in` | variables | tasks except `receive`, `call`, `throw`, `end` |
-| `out` | variables | tasks, `call`, `catch … message`, `start`, `boundary` |
+| `in` | variables | tasks except `receive`, `call`, `throw`, `end … message` |
+| `out` | variables | tasks, `call`, `catch … message`, `start … message`, `boundary` |
 | `attempts`, `lease` | a whole number of at least 1, a duration | tasks except `receive`, `effects` |
 | `loop`, `while` | no value, a condition; only together | tasks, `call`, `subprocess` |
 | `process` | a process id (required) | `call` |
 | `multi`, `over`, `count` | `parallel` or `sequential`, a variable, a whole number | tasks, `call`, `subprocess` |
 | `wait` | a whole number | `and` |
-| `nonint` | no value | `boundary`, `start` |
+| `nonint` | no value | `boundary`, `start` of an event sub-process |
 
 ## Requirements
 
@@ -137,12 +138,12 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Until the model check, the compiler approximates on the graph that tokens do not multiply where the
-  translation needs one token (TRANS-014, TRANS-015). A node that produces several tokens (an `and` split, or a start
-  node or task with several outgoing edges) opens parallel branches. Every path from such a node to an end node of a
-  sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway, or a sub-process or call activity that contains one, without passing an `and` join first. Further: a
-  process and every block have exactly one start node, every node except an end node has an outgoing edge, and a node
-  with `loop` has exactly one outgoing edge.
+  translation needs one token (TRANS-014, TRANS-015). A node with several outgoing edges that is not an `xor`, `or` or
+  event-based gateway (an `and` split, a start node, a task, any other node) produces a token on each of them and opens
+  parallel branches. Every path from such a node to an end node of a sub-process block or a called process passes
+  through an `and` join, and no path from it reaches an event-based gateway, or a sub-process or call activity that
+  contains one, without passing an `and` join first. Further: a process and every block have exactly one start node,
+  every node except an end node has an outgoing edge, and a node with `loop` has exactly one outgoing edge.
 
 ## Diagnostic codes
 

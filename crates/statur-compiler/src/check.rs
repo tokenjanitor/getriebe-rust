@@ -323,7 +323,9 @@ impl<'a> Checker<'a> {
                 (Form::Id, Value::Words(w)) => w.len() == 1 && is_id(&w[0]),
                 (Form::Ids, Value::Words(w)) => w.iter().all(|x| is_id(x)),
                 (Form::Count, Value::Words(w)) => {
-                    w.len() == 1 && w[0].parse::<u32>().is_ok_and(|n| n >= 1)
+                    w.len() == 1
+                        && w[0].bytes().all(|b| b.is_ascii_digit())
+                        && w[0].parse::<u32>().is_ok_and(|n| n >= 1)
                 }
                 (Form::Handler, Value::Words(w)) => w.len() == 1 && is_handler(&w[0]),
                 (Form::OneOf(values), Value::Words(w)) => {
@@ -357,7 +359,12 @@ impl<'a> Checker<'a> {
         }
         let mut outs: Vec<Vec<&Edge>> = vec![Vec::new(); b.nodes.len()];
         let mut ins = vec![0usize; b.nodes.len()];
+        // Whether a node has an outgoing edge at all, also one that is reported as unknown or crossing.
+        let mut leaves = vec![false; b.nodes.len()];
         for e in &b.edges {
+            if let Some(&f) = local.get(e.from.as_str()) {
+                leaves[f] = true;
+            }
             match (local.get(e.from.as_str()), local.get(e.to.as_str())) {
                 (Some(&f), Some(&t)) => {
                     outs[f].push(e);
@@ -418,7 +425,7 @@ impl<'a> Checker<'a> {
         let in_event_sub = owner.is_some_and(|o| o.kind == Kind::EventSubprocess);
         for (i, n) in b.nodes.iter().enumerate() {
             self.node(p, n, in_event_sub, owner_of);
-            self.flow(p, n, &outs[i], ins[i], |id| {
+            self.flow(p, n, &outs[i], ins[i], leaves[i], |id| {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
@@ -564,6 +571,22 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let message_event = matches!(n.event, Some(Event::Message(_)));
+        let pointless = match n.kind {
+            Kind::Start if !in_event_sub && n.attr("nonint").is_some() => {
+                Some("`nonint` belongs to the start event of an event sub-process.")
+            }
+            Kind::Start if !message_event && n.attr("out").is_some() => {
+                Some("`out` belongs to a start event with a message.")
+            }
+            Kind::End if !message_event && n.attr("in").is_some() => {
+                Some("`in` belongs to an end event with a message.")
+            }
+            _ => None,
+        };
+        if let Some(message) = pointless {
+            self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
+        }
         if n.kind == Kind::Call && n.attr("process").is_none() {
             let hint = "Write `[process=<id>]`.";
             self.report(
@@ -602,6 +625,7 @@ impl<'a> Checker<'a> {
         n: &Node,
         outs: &[&Edge],
         ins: usize,
+        leaves: bool,
         lookup: impl Fn(&str) -> Option<&'b Node>,
     ) {
         if n.kind.is_gateway() && ins > 1 && outs.len() > 1 {
@@ -619,11 +643,18 @@ impl<'a> Checker<'a> {
         }
         let splits = matches!(n.kind, Kind::Xor | Kind::Or);
         let mut well_formed = true;
-        let edge = |e: &Edge| format!("`{} -> {}`", e.from, e.to);
+        let edge = |e: &Edge| {
+            let op = match e.cond {
+                Cond::Always => "->".to_string(),
+                Cond::When(ref c) => format!("-[{c}]->"),
+                Cond::Default => "==>".to_string(),
+            };
+            format!("`{} {op} {}`", e.from, e.to)
+        };
         for e in outs.iter().filter(|e| e.cond != Cond::Always) {
             if !splits {
                 let message = format!(
-                    "Edge {} has a condition or is a default, but `{}` is no gateway.",
+                    "Edge {} has a condition or is a default, but `{}` is no `xor` gateway.",
                     edge(e),
                     n.id
                 );
@@ -711,7 +742,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if outs.is_empty() && !matches!(n.kind, Kind::End | Kind::EventSubprocess) {
+        if !leaves && !matches!(n.kind, Kind::End | Kind::EventSubprocess) {
             let message = format!("`{}` has no outgoing edge.", n.id);
             let hint = "Connect it to the next node, or end the path with an end node.";
             self.report(p, n.line, Code::FlowDangling, message, hint);
@@ -742,10 +773,12 @@ impl<'a> Checker<'a> {
             let d = declared(p, v).expect("a variable of a typed condition is declared");
             let count = match (&d.ty, d.control) {
                 (Type::Bool, true) => 2,
-                (Type::Int(Some((lo, hi))), true) => {
-                    u128::try_from(i128::from(*hi) - i128::from(*lo) + 1).unwrap_or(0)
+                (Type::Int(Some((lo, hi))), true) if lo <= hi => {
+                    u128::try_from(i128::from(*hi) - i128::from(*lo) + 1).unwrap_or(u128::MAX)
                 }
                 (Type::Enum(values), true) => values.len() as u128,
+                // A declaration with an error (E-DATA-TYPE) leaves exhaustiveness undecided.
+                (_, true) => return,
                 _ => {
                     let message = format!(
                         "The conditions of `{}` read `{v}`, which is not control data, {no_default}.",

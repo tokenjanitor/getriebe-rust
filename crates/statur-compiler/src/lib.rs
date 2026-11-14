@@ -49,6 +49,7 @@ pub fn check(sources: &[Source<'_>]) -> Result<Vec<Process>, Vec<Diagnostic>> {
     }
     let complete = diagnostics.is_empty();
     diagnostics.extend(check::check(&processes, complete));
+    diagnostics.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     if diagnostics.is_empty() {
         Ok(processes)
     } else {

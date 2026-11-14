@@ -436,6 +436,8 @@ struct Reader<'a> {
     opened: bool,
     /// Lines indented deeper than this belong to a line with a syntax error and are skipped.
     skip_below: Option<usize>,
+    /// The current line is indented with a tab.
+    tabbed: bool,
 }
 
 impl Reader<'_> {
@@ -467,7 +469,7 @@ impl Reader<'_> {
 
     fn line(&mut self, line: u32, raw: &str) {
         let content = strip_comment(raw).trim_end();
-        let body = content.trim_start_matches(' ');
+        let body = content.trim_start_matches([' ', '\t']);
         if body.is_empty() {
             return;
         }
@@ -481,6 +483,7 @@ impl Reader<'_> {
             }
             self.skip_below = None;
         }
+        self.tabbed = content[..indent].contains('\t');
         if let Err(f) = self.statement(line, indent, body) {
             self.report(line, f);
             self.opened = false;
@@ -489,12 +492,6 @@ impl Reader<'_> {
     }
 
     fn statement(&mut self, line: u32, indent: usize, body: &str) -> Result<(), Fail> {
-        if body.starts_with('\t') {
-            return fail(
-                "A line is indented with a tab.",
-                "Indent blocks with spaces.",
-            );
-        }
         let mut c = Cursor { s: body, pos: 0 };
         if self.process.is_none() {
             if indent > 0 || !c.keyword("process") {
@@ -537,6 +534,12 @@ impl Reader<'_> {
                 "Indent the lines of a sub-process block below its `subprocess` line, all by the same amount.",
             );
         }
+        if self.tabbed {
+            return fail(
+                "The line is indented with a tab.",
+                "Indent blocks with spaces.",
+            );
+        }
         let top_level = self.stack.len() == 1;
         let Some(first) = c.word() else {
             return fail(
@@ -567,6 +570,14 @@ impl Reader<'_> {
             ),
             "data" => {
                 let name = c.id("variable name")?;
+                if crate::expr::RESERVED.contains(&name.as_str()) {
+                    return fail(
+                        format!(
+                            "`{name}` is a reserved word of expressions and cannot name a variable."
+                        ),
+                        "Choose another name.",
+                    );
+                }
                 if !c.eat(":") {
                     return fail(
                         "A `:` is missing after the variable name.",
@@ -626,6 +637,7 @@ pub fn parse(file: &str, text: &str) -> Result<Process, Vec<Diagnostic>> {
         stack: Vec::new(),
         opened: false,
         skip_below: None,
+        tabbed: false,
     };
     for (i, raw) in text.lines().enumerate() {
         r.line(u32::try_from(i + 1).unwrap_or(u32::MAX), raw);

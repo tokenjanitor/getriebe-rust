@@ -112,10 +112,10 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                         .map_err(|_| format!("`{}` is not a 64-bit integer", &s[i..end]))?,
                 )
             }
-            c if c.is_ascii_alphabetic() || c == '_' => {
+            c if c.is_ascii_lowercase() || c == '_' => {
                 let mut end = i + 1;
                 while let Some(&(j, d)) = chars.peek() {
-                    if !(d.is_ascii_alphanumeric() || d == '_') {
+                    if !(d.is_ascii_lowercase() || d.is_ascii_digit() || d == '_') {
                         break;
                     }
                     end = j + 1;
@@ -142,6 +142,7 @@ pub fn parse(s: &str) -> Result<Expr, String> {
     let mut p = Parser {
         toks: lex(s)?,
         pos: 0,
+        depth: 0,
     };
     let e = p.or()?;
     match p.toks.get(p.pos) {
@@ -166,9 +167,16 @@ fn describe(t: &Tok) -> String {
     }
 }
 
+/// The deepest nesting of `not` and parentheses that an expression may have.
+pub const MAX_DEPTH: usize = 64;
+
+/// The reserved words of expressions, which cannot name a variable.
+pub const RESERVED: [&str; 5] = ["true", "false", "and", "or", "not"];
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -196,9 +204,21 @@ impl Parser {
         Ok(left)
     }
 
+    /// Counts one level of nesting, so that a deep expression is an error, not a stack overflow.
+    fn nest(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(format!("it is nested deeper than {MAX_DEPTH} levels"));
+        }
+        Ok(())
+    }
+
     fn not(&mut self) -> Result<Expr, String> {
         if self.eat(&Tok::Not) {
-            Ok(Expr::Not(Box::new(self.not()?)))
+            self.nest()?;
+            let e = self.not()?;
+            self.depth -= 1;
+            Ok(Expr::Not(Box::new(e)))
         } else {
             self.comparison()
         }
@@ -226,7 +246,9 @@ impl Parser {
             Tok::Text(s) => Ok(Expr::Text(s)),
             Tok::Name(n) => Ok(Expr::Name(n)),
             Tok::Open => {
+                self.nest()?;
                 let e = self.or()?;
+                self.depth -= 1;
                 if self.eat(&Tok::Close) {
                     Ok(e)
                 } else {

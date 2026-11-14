@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use statur_compiler::graph::{Block, Process};
-use statur_compiler::{Source, check, parse};
+use statur_compiler::{Code, Source, check, check_graphs, parse};
 
 fn examples() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -64,6 +64,7 @@ fn round_trip(file: &str, text: &str) {
     );
 }
 
+// LANG-010, LANG-012
 #[test]
 fn introductory_examples_pass_the_checks() {
     let files = examples();
@@ -85,6 +86,16 @@ fn introductory_examples_pass_the_checks() {
         )
     });
     assert_eq!(processes.len(), files.len());
+}
+
+// LANG-010: the checks take graphs from any reader; here, a graph changed after reading.
+#[test]
+fn checks_work_on_graphs() {
+    let mut p = parse("p.statur", "process p\nstart s\nend e\ns -> e\n").unwrap();
+    assert_eq!(check_graphs(std::slice::from_ref(&p)), []);
+    p.body.edges.clear();
+    let codes: Vec<Code> = check_graphs(&[p]).iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::FlowDangling]);
 }
 
 // LANG-010
@@ -129,8 +140,13 @@ boundary be error "failed" on sv
 call c "Call" [process=other in=amount out=name multi=parallel count=3]
 subprocess sub "Inner" [loop while=(kind = small)]
   start is
+  subprocess deeper
+    start ds
+    end de
+    ds -> de
   end ie terminate
-  is -> ie
+  is -> deeper -> ie
+  is -[flag]-> ie ==> deeper
 subprocess handler "Handler" event
   start hs error "failed" [nonint]
   end he error
@@ -140,7 +156,7 @@ end e2
 
 s -> u -> x
 x -[flag = true and (kind != large or not (count >= 0))]-> sv
-x -[name = "a ]-> b" or amount <= -3]-> sc
+x -[name = "a ]-> b" or amount <= -3]-> sc -> rc ==> mn -[true]-> rl
 x ==> sd
 sv -> a -> e2
 "#;
