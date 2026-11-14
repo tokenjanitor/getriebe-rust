@@ -6,24 +6,28 @@
 //! Every write of the policy is one step: the creation of an instance, a firing, a lease or an answer. The steps of an
 //! instance are determined by its id, so the model store repeats them and yields the state after any number of steps.
 //!
-//! The child is this test binary, started again with the ignored test `crash_child` as filter and the scratch
-//! directory in `STATUR_CRASH_DIR`. Run without that variable, `crash_child` does nothing.
+//! The child is this test binary, started again with an ignored child test as filter and the scratch directory in
+//! `STATUR_CRASH_DIR`; run without that variable, a child test does nothing. `crash_child` writes through the store
+//! directly, one instance at a time. `crash_child_thread` writes through the store thread with group commit, from
+//! several worker threads at once, each with instances of its own, so that the kills also hit full groups.
 
 #![cfg(unix)]
 
 mod common;
 
-use common::{Rng, Scratch, effects_description, effects_net, step};
+use common::{Client, Rng, Scratch, effects_description, effects_net, step};
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
-    EntryState, Instance, InstanceId, ModelStore, OutboxEntry, Profile, Record, SqliteStore, Store,
+    Config, EntryState, Instance, InstanceId, ModelStore, OutboxEntry, Profile, Record,
+    SqliteStore, Store, StoreThread,
 };
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DIR: &str = "STATUR_CRASH_DIR";
@@ -40,17 +44,41 @@ fn start_of(id: InstanceId) -> u64 {
     10 * id
 }
 
+/// The worker threads of `crash_child_thread`.
+const WORKERS: usize = 4;
+
 /// Appends one line to the log and syncs it, so that the line survives the kill that may follow.
-fn ack(log: &mut File, line: &str) {
+fn ack(log: &Mutex<File>, line: &str) {
+    let mut log = log.lock().unwrap();
     log.write_all(format!("{line}\n").as_bytes()).unwrap();
     log.sync_data().unwrap();
 }
 
 /// Carries instance `id` to its end, logging every step.
-fn drive(store: &mut SqliteStore, net: &Net, id: InstanceId, log: &mut File) {
+fn drive<S: Store>(store: &mut S, net: &Net, id: InstanceId, log: &Mutex<File>) {
     while step(store, net, id).unwrap() {
         ack(log, &format!("step {id}"));
     }
+}
+
+/// The scratch directory and the log of a child, if this process is one.
+fn child() -> Option<(PathBuf, Mutex<File>)> {
+    let (Ok(dir), Ok(log)) = (std::env::var(DIR), std::env::var(LOG)) else {
+        return None;
+    };
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    Some((Path::new(&dir).join("statur.db"), Mutex::new(log)))
+}
+
+/// Creates instance `next` and logs its first step; fails if the store issues another id.
+fn create_next<S: Store>(store: &mut S, net: &Net, next: InstanceId, log: &Mutex<File>) {
+    let id = store.create(net, &COUNTS, start_of(next)).unwrap();
+    assert_eq!(id, next);
+    ack(log, &format!("step {id}"));
 }
 
 /// The child: recovery (check every instance, then carry every instance to its end), then new instances one after
@@ -58,21 +86,65 @@ fn drive(store: &mut SqliteStore, net: &Net, id: InstanceId, log: &mut File) {
 #[test]
 #[ignore = "child process of the crash tests"]
 fn crash_child() {
-    let (Ok(dir), Ok(log)) = (std::env::var(DIR), std::env::var(LOG)) else {
+    let Some((db, log)) = child() else {
         return;
     };
-    let mut log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .unwrap();
     let net = effects_net();
-    let mut store =
-        SqliteStore::open(&Path::new(&dir).join("statur.db"), Profile::Durable).unwrap();
-    ack(&mut log, "recovering");
+    let mut store = SqliteStore::open(&db, Profile::Durable).unwrap();
+    recover(&mut store, &net, &log);
+    for _ in 0..INSTANCES {
+        let next = store.instances().unwrap().last().map_or(1, |l| l + 1);
+        create_next(&mut store, &net, next, &log);
+        drive(&mut store, &net, next, &log);
+    }
+}
+
+/// The child with the store thread: recovery through one client, then `WORKERS` threads, each with a client of its
+/// own, that create instances one after another (the creation under a lock, so that ids follow the start times) and
+/// carry them to their end. Every step is logged after the store thread replied to it.
+#[test]
+#[ignore = "child process of the crash tests"]
+fn crash_child_thread() {
+    let Some((db, log)) = child() else {
+        return;
+    };
+    let net = Arc::new(effects_net());
+    let store = SqliteStore::open(&db, Profile::Durable).unwrap();
+    let reader = store.reader().unwrap();
+    let config = Config {
+        max_group: WORKERS,
+        ..Config::default()
+    };
+    let thread = StoreThread::spawn(store, config).unwrap();
+    let mut client = Client::new(thread.handle(), reader.another().unwrap(), Arc::clone(&net));
+    recover(&mut client, &net, &log);
+    let next = Mutex::new(client.instances().unwrap().last().map_or(1, |l| l + 1));
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS {
+            let mut client =
+                Client::new(thread.handle(), reader.another().unwrap(), Arc::clone(&net));
+            let (net, next, log) = (&net, &next, &log);
+            s.spawn(move || {
+                for _ in 0..INSTANCES / WORKERS {
+                    let id = {
+                        let mut next = next.lock().unwrap();
+                        create_next(&mut client, net, *next, log);
+                        *next += 1;
+                        *next - 1
+                    };
+                    drive(&mut client, net, id, log);
+                }
+            });
+        }
+    });
+}
+
+/// Recovery: check every instance, then carry every instance to its end, logging every step.
+fn recover<S: Store>(store: &mut S, net: &Net, log: &Mutex<File>) {
+    ack(log, "recovering");
     let ids = store.instances().unwrap();
     for &id in &ids {
-        driver::check(&mut store, &net, &effects_description(), id).unwrap();
+        driver::check(store, net, &effects_description(), id).unwrap();
     }
     // FIRE-006: the outbox scan names the instances with open entries; the others may still have enabled
     // transitions, so every instance is driven, those of the scan first.
@@ -89,16 +161,9 @@ fn crash_child() {
             .collect::<Vec<_>>(),
     );
     for id in order {
-        drive(&mut store, &net, id, &mut log);
+        drive(store, net, id, log);
     }
-    ack(&mut log, "recovered");
-    for _ in 0..INSTANCES {
-        let next = store.instances().unwrap().last().map_or(1, |l| l + 1);
-        let id = store.create(&net, &COUNTS, start_of(next)).unwrap();
-        assert_eq!(id, next);
-        ack(&mut log, &format!("step {id}"));
-        drive(&mut store, &net, id, &mut log);
-    }
+    ack(log, "recovered");
 }
 
 /// What the logs of the children acknowledged: per instance the number of acknowledged steps.
@@ -192,24 +257,33 @@ fn model_states(id: InstanceId) -> Vec<State> {
 }
 
 struct Run {
+    /// The child test: `crash_child` or `crash_child_thread`.
+    child: &'static str,
+    /// How many writes a child has in flight at most: one per worker.
+    in_flight_per_child: usize,
     scratch: Scratch,
     acked: Acked,
     children: usize,
     /// Checks that found a step the killed child had not acknowledged: the kill landed inside a commit or between a
     /// commit and its acknowledgement.
     in_flight: usize,
+    /// The most unacknowledged steps one check found.
+    most_in_flight: usize,
     /// The model states per instance, computed once.
     models: BTreeMap<InstanceId, Vec<State>>,
     rng: Rng,
 }
 
 impl Run {
-    fn new(test: &str) -> Run {
+    fn new(test: &str, child: &'static str, in_flight_per_child: usize) -> Run {
         Run {
+            child,
+            in_flight_per_child,
             scratch: Scratch::new(test),
             acked: Acked::default(),
             children: 0,
             in_flight: 0,
+            most_in_flight: 0,
             models: BTreeMap::new(),
             rng: Rng::from_env(test),
         }
@@ -225,7 +299,7 @@ impl Run {
         self.children += 1;
         Command::new(std::env::current_exe().unwrap())
             .args([
-                "crash_child",
+                self.child,
                 "--exact",
                 "--ignored",
                 "--test-threads=1",
@@ -270,7 +344,8 @@ impl Run {
     /// Opens the store after `crashes` kills since the last check and compares it with the model.
     ///
     /// - No acknowledged step is lost: every logged instance exists and has at least its logged steps (FIRE-005).
-    /// - At most one step per killed child is not acknowledged: the one that was in flight.
+    /// - At most one step per instance and killed child is not acknowledged, and at most one per worker of the
+    ///   killed children: the ones that were in flight.
     /// - Every instance equals the model store's instance after the same number of steps: marking, instance data,
     ///   journal with the written values and outbox entries with their inputs; its journal replays to its marking and
     ///   its data and fits its outbox (FIRE-004, DATA-004, FIRE-007, FIRE-010). So no partial
@@ -312,12 +387,13 @@ impl Run {
         }
         assert_eq!(store.open_entries().unwrap(), open, "the outbox scan");
         assert!(
-            unacked <= crashes,
+            unacked <= crashes * self.in_flight_per_child,
             "{unacked} unacknowledged steps after {crashes} kills"
         );
         if unacked > 0 {
             self.in_flight += 1;
         }
+        self.most_in_flight = self.most_in_flight.max(unacked);
     }
 }
 
@@ -331,8 +407,12 @@ struct Recoveries {
 
 /// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill of a running
 /// child, then a kill of the next child shortly after it started recovery, then a check.
-fn crash(test: &str, single: usize, double: usize) -> Recoveries {
-    let mut run = Run::new(test);
+fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
+    let mut run = if thread {
+        Run::new(test, "crash_child_thread", WORKERS)
+    } else {
+        Run::new(test, "crash_child", 1)
+    };
     for _ in 0..single {
         let child = run.spawn();
         let ms = run.rng.below(60);
@@ -370,9 +450,10 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
         .count();
     eprintln!(
         "{test}: {instances} instances, {finished} of them finished, {} of {} checks found an unacknowledged \
-         step, {} of {double} second kills during recovery, {} of them after a recovery step",
+         step (at most {}), {} of {double} second kills during recovery, {} of them after a recovery step",
         run.in_flight,
         single + double + 1,
+        run.most_in_flight,
         recoveries.during,
         recoveries.after_a_recovery_step,
     );
@@ -385,14 +466,48 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
 // and outbox entries, leases, results with their values, failures and timer tokens. A short run inside the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
-    crash("recovered_state_equals_the_model_after_kills", 3, 2);
+    crash("recovered_state_equals_the_model_after_kills", false, 3, 2);
+}
+
+// FIRE-005, FIRE-001, STORE-004, STORE-001, STORE-002, CONC-001: the same with the store thread, group commit and
+// several workers: after a SIGKILL, also of a full group in flight, no step that had a reply is lost, and no write of
+// a group that did not commit is visible.
+#[test]
+fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
+    crash(
+        "recovered_state_equals_the_model_after_kills_of_the_store_thread",
+        true,
+        3,
+        2,
+    );
 }
 
 // The same with many kills, outside the gates. Some second kills land while recovery is writing.
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills() {
-    let recoveries = crash("recovered_state_equals_the_model_after_many_kills", 100, 50);
+    let recoveries = crash(
+        "recovered_state_equals_the_model_after_many_kills",
+        false,
+        100,
+        50,
+    );
+    assert!(
+        recoveries.after_a_recovery_step > 0,
+        "no second kill landed while recovery was writing"
+    );
+}
+
+// The same with the store thread, outside the gates.
+#[test]
+#[ignore = "slow: many kills"]
+fn recovered_state_equals_the_model_after_many_kills_of_the_store_thread() {
+    let recoveries = crash(
+        "recovered_state_equals_the_model_after_many_kills_of_the_store_thread",
+        true,
+        100,
+        50,
+    );
     assert!(
         recoveries.after_a_recovery_step > 0,
         "no second kill landed while recovery was writing"

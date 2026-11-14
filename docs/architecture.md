@@ -21,8 +21,10 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 - **Net core** (crate `statur-core`): marking, enabling, firing. Pure, synchronous, the part that is proven (Rust
   with Verus, see [ADR 0005](adr/0005-verification-approach.md)).
 - **Store** (crate `statur-store`): satisfies the store contract (see [spec](spec/firing.md)). The embedded
-  implementation is SQLite in WAL mode behind one writer thread ([ADR 0006](adr/0006-embedded-store-sqlite.md)); an
-  in-memory model store serves as test oracle.
+  implementation is SQLite in WAL mode behind the store thread, which owns the only writing connection, commits the
+  writes waiting in its bounded queue together (group commit) and replies only after the commit
+  ([ADR 0006](adr/0006-embedded-store-sqlite.md)); readers serve scans and tools. An in-memory model store serves as
+  test oracle.
 - **Shell:** input and output around the net core (scheduler, firing workers, effect handlers with leases, timer
   service, later delivery of messages between instances). Its logic is a state machine without input and output of
   its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)). Not proven, tested; a

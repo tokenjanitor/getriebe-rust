@@ -1,21 +1,24 @@
 //! Differential tests: random sequences of store calls on random nets with random schemas run against the model store
 //! and the SQLite store; after every call both return the same result and hold the same instances, markings, instance
 //! data, journals and outbox entries. A second test injects a commit or sync error into one accepted write and checks
-//! both outcomes after a restart.
+//! both outcomes after a restart. The same sequences of writes run through the store thread, with and without group
+//! commit, and with a commit or sync error in a full group.
 
 mod common;
 
-use common::{Rng, Scratch, kind};
+use common::{Gate, Rng, Scratch, hold_first, kind, reply_text};
 use statur_core::example;
 use statur_core::net::{Binding, Marking, Net, Request, Transition};
 use statur_store::driver;
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::fault::{self, Durability, Fault, Faulty};
 use statur_store::{
-    Answer, Data, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, InstanceId, Limits,
-    ModelStore, OutboxEntry, OutboxId, Profile, SqliteStore, Store, StoreError, Type, Value,
+    Answer, Config, Data, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, InstanceId,
+    Limits, ModelStore, OutboxEntry, OutboxId, Profile, SqliteStore, Store, StoreError,
+    StoreThread, Type, Value, Write,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, mpsc};
 
 /// Values at and above the range of the store, which both stores must reject alike.
 const MAX_STORED: u64 = i64::MAX as u64;
@@ -882,4 +885,268 @@ fn a_failed_commit_stops_the_store_and_either_outcome_recovers() {
         "a_failed_commit_stops_the_store_and_either_outcome_recovers",
         4,
     );
+}
+
+// ---- Through the store thread ----
+
+/// The nets of a run as the store thread receives them: the net, one more place (it fits no instance), the schema.
+struct Shared {
+    net: Arc<Net>,
+    other: Arc<Net>,
+    schema: Arc<DataSchema>,
+}
+
+impl Shared {
+    fn new(net: Net, schema: &DataSchema) -> Shared {
+        let other = Net::new(net.places() + 1, vec![], vec![]).unwrap();
+        Shared {
+            net: Arc::new(net),
+            other: Arc::new(other),
+            schema: Arc::new(schema.clone()),
+        }
+    }
+
+    fn pick(&self, wrong: bool) -> Arc<Net> {
+        Arc::clone(if wrong { &self.other } else { &self.net })
+    }
+
+    /// The write that `call` stands for, or `None` for a read; as `apply` does it.
+    fn write(&self, call: &Call) -> Option<Write> {
+        Some(match call {
+            Call::Create { counts, start } => Write::Create {
+                net: Arc::clone(&self.net),
+                counts: counts.clone(),
+                start: *start,
+            },
+            Call::Fire {
+                id,
+                fire,
+                wrong_net,
+            } => Write::Fire {
+                net: self.pick(*wrong_net),
+                schema: Arc::clone(&self.schema),
+                id: *id,
+                fire: fire.clone(),
+            },
+            Call::Lease {
+                entry,
+                attempt,
+                now,
+            } => Write::Lease {
+                entry: *entry,
+                attempt: *attempt,
+                now: *now,
+            },
+            Call::Answer {
+                entry,
+                answer,
+                wrong_net,
+            } => Write::Answer {
+                net: self.pick(*wrong_net),
+                schema: Arc::clone(&self.schema),
+                entry: *entry,
+                answer: answer.clone(),
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// `count` random writes on the net of run `n`, with the model store after each of them (`models[k]` after `k`
+/// writes) and the outcome of each in the model store.
+struct Writes {
+    description: Description,
+    shared: Shared,
+    calls: Vec<Call>,
+    writes: Vec<Write>,
+    outcomes: Vec<String>,
+    models: Vec<ModelStore>,
+}
+
+impl Writes {
+    fn new(rng: &mut Rng, n: usize, count: usize) -> Writes {
+        let (net, description) = net_of_run(rng, n, true);
+        let mut model = ModelStore::new();
+        let mut w = Writes {
+            shared: Shared::new(net, &description.schema),
+            description,
+            calls: Vec::new(),
+            writes: Vec::new(),
+            outcomes: Vec::new(),
+            models: vec![model.clone()],
+        };
+        while w.writes.len() < count {
+            let call = random_call(rng, &w.shared.net, &w.description, &mut model);
+            let Some(write) = w.shared.write(&call) else {
+                continue;
+            };
+            let r = apply(&call, &w.shared.net, &w.description.schema, &mut model);
+            w.outcomes.push(outcome(&r));
+            w.calls.push(call);
+            w.writes.push(write);
+            w.models.push(model.clone());
+        }
+        w
+    }
+}
+
+/// The replies of a run, each with the number of its write.
+type Replies = Vec<(usize, Result<String, StoreError>)>;
+
+/// Runs `writes` through a store thread on `store`: the first commit is held until every write is queued, so that the
+/// groups after it are full. Returns how the thread ended and the replies that arrived, each with the number of its
+/// write, in the order they arrived.
+fn through_thread<S: statur_store::GroupStore + Send + 'static>(
+    store: S,
+    writes: &[Write],
+    group_commit: bool,
+    max_group: usize,
+) -> (statur_store::Ended<Gate<S>>, Replies) {
+    let (hold, held, release) = hold_first();
+    let config = Config {
+        queue: writes.len(),
+        group_commit,
+        max_group,
+    };
+    let thread = StoreThread::spawn(Gate::new(store, hold), config).unwrap();
+    let handle = thread.handle();
+    let (replies, arrived) = mpsc::channel();
+    for (k, w) in writes.iter().enumerate() {
+        let replies = replies.clone();
+        handle
+            .send(w.clone(), move |r| {
+                replies.send((k, reply_text(r))).unwrap()
+            })
+            .unwrap();
+        if k == 0 {
+            held.recv().unwrap();
+        }
+    }
+    drop(replies);
+    release.send(()).unwrap();
+    let ended = thread.join();
+    (ended, arrived.iter().collect())
+}
+
+/// `nets` runs of `count` random writes through the store thread: every write gets the reply the model store gives,
+/// in order, and after a restart the SQLite store holds what the model store holds. With group commit the groups are
+/// full, of a random size.
+fn thread_differential(test: &str, nets: usize, count: usize, group_commit: bool) {
+    let mut rng = Rng::from_env(test);
+    let mut refused = 0;
+    for n in 0..nets {
+        let w = Writes::new(&mut rng, n, count);
+        let max_group = 2 + rng.index(10);
+        let scratch = Scratch::new(test);
+        let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+        let (ended, replies) = through_thread(store, &w.writes, group_commit, max_group);
+        assert!(ended.error.is_none(), "net {n}: {:?}", ended.error);
+        assert_eq!(replies.len(), count, "net {n}");
+        for (i, (k, r)) in replies.iter().enumerate() {
+            assert_eq!(*k, i, "net {n}: replies out of order");
+            assert_eq!(
+                outcome(r),
+                w.outcomes[i],
+                "net {n} write {i} ({:?})",
+                w.calls[i]
+            );
+            refused += usize::from(r.is_err());
+        }
+        // The first commit was held with one write; the next group takes as many as fit.
+        let largest = if group_commit {
+            max_group.min(count - 1)
+        } else {
+            1
+        };
+        assert_eq!(ended.stats.largest, largest, "net {n}");
+        drop(ended.store);
+        let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+        let mut model = w.models[count].clone();
+        let context = format!("net {n} after the thread");
+        assert_same_state(
+            &w.shared.net,
+            &w.description,
+            &mut model,
+            &mut sqlite,
+            &context,
+        );
+    }
+    eprintln!("{test}: {refused} refused writes");
+    assert!(refused > 0, "no write was refused");
+}
+
+// CONC-001, STORE-004, FIRE-001, FIRE-002, STORE-001, STORE-003, STORE-009, STORE-010: with group commit, full
+// groups of random writes (accepted and refused, each under its own savepoint) give every write the reply of the
+// model store that runs them one after another, in order, and leave the same state.
+#[test]
+fn the_store_thread_agrees_with_the_model_store_with_group_commit() {
+    thread_differential(
+        "the_store_thread_agrees_with_the_model_store_with_group_commit",
+        20,
+        60,
+        true,
+    );
+}
+
+// The same without group commit: every write is a transaction of its own.
+#[test]
+fn the_store_thread_agrees_with_the_model_store_without_group_commit() {
+    thread_differential(
+        "the_store_thread_agrees_with_the_model_store_without_group_commit",
+        8,
+        60,
+        false,
+    );
+}
+
+// STORE-005, STORE-004, STORE-001, STORE-002: a commit or sync error in the second commit, a full group of random
+// writes (or one write without group commit), leaves the reply of the first commit as the only one; after a restart
+// the store holds the state after the whole failed group if it was durable, and the state after the first commit if
+// it was lost.
+#[test]
+fn a_failed_group_commit_stops_the_replies_and_either_outcome_recovers() {
+    let test = "a_failed_group_commit_stops_the_replies_and_either_outcome_recovers";
+    let mut rng = Rng::from_env(test);
+    let mut n = 0;
+    for group_commit in [true, false] {
+        for kind in [fault::Kind::Commit, fault::Kind::Sync] {
+            for durability in [Durability::Durable, Durability::Lost] {
+                for _ in 0..2 {
+                    let context = format!("group commit {group_commit}, {kind:?}, {durability:?}");
+                    let count = 24;
+                    let w = Writes::new(&mut rng, n, count);
+                    n += 1;
+                    let max_group = 2 + rng.index(10);
+                    let scratch = Scratch::new(test);
+                    let mut store =
+                        Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
+                    store.fail_after(1, Fault { kind, durability });
+                    let (ended, replies) =
+                        through_thread(store, &w.writes, group_commit, max_group);
+                    assert!(
+                        matches!(ended.error, Some(StoreError::CommitFailed(_))),
+                        "{context}: {:?}",
+                        ended.error
+                    );
+                    assert_eq!(replies.len(), 1, "{context}: {replies:?}");
+                    assert_eq!(outcome(&replies[0].1), w.outcomes[0], "{context}");
+                    let failed = if group_commit { max_group } else { 1 };
+                    let after = match durability {
+                        Durability::Durable => 1 + failed,
+                        Durability::Lost => 1,
+                    };
+                    drop(ended.store);
+                    let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+                    let mut model = w.models[after].clone();
+                    assert_same_state(
+                        &w.shared.net,
+                        &w.description,
+                        &mut model,
+                        &mut sqlite,
+                        &context,
+                    );
+                }
+            }
+        }
+    }
 }

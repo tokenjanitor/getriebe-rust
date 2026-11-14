@@ -1,5 +1,6 @@
-//! Fault injection at the store interface (ADR 0006): a wrapper around a store that fails one chosen write with a
-//! commit or sync error, with either outcome, and then stops like the embedded store after such an error (STORE-005).
+//! Fault injection at the store interface (ADR 0006): a wrapper around a store that fails one chosen commit (of a
+//! write or of a group of writes) with a commit or sync error, with either outcome, and then stops like the embedded
+//! store after such an error (STORE-005).
 //!
 //! A commit or sync error leaves the outcome of the write unknown: the transaction may have reached the disk or not.
 //! The wrapper produces both cases on purpose, so that tests of the layers above can check that they stop replying,
@@ -10,6 +11,7 @@ use crate::store::{
     Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, OutboxEntry, OutboxId,
     Record, Store, StoreError,
 };
+use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::ffi;
 use statur_core::net::{Net, Timestamp};
 
@@ -22,13 +24,13 @@ pub enum Kind {
     Sync,
 }
 
-/// What the failed write did.
+/// What the failed commit did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durability {
-    /// The write was passed on to the inner store: if the inner store accepted it, it is there and will be found
+    /// The write or group was passed on to the inner store: what the inner store accepted is there and will be found
     /// after a restart.
     Durable,
-    /// The write did not take effect: the inner store never saw it.
+    /// The write or group did not take effect: the inner store never saw it.
     Lost,
 }
 
@@ -39,16 +41,18 @@ pub struct Fault {
     pub durability: Durability,
 }
 
-/// A store that passes every call to `inner` until a fault is armed with `fail_next`. The next write (`create`,
-/// `fire`, `lease` or `answer`) then fails with `StoreError::CommitFailed`, after it was passed on (`Durable`) or
-/// without it (`Lost`); from then on every call fails with `StoreError::Stopped`. Reads never fail by injection.
+/// A store that passes every call to `inner` until an armed fault comes due. A commit is a write (`create`, `fire`,
+/// `lease` or `answer`) or a group of writes (`write_group`). The commit the fault is armed for fails with
+/// `StoreError::CommitFailed`, after it was passed on (`Durable`) or without it (`Lost`); from then on every call
+/// fails with `StoreError::Stopped`. Reads never fail by injection.
 ///
 /// To produce a durable outcome that changed something, arm the fault only for a write the inner store will accept;
 /// a write the inner store refuses commits nothing, whatever the fault says.
 #[derive(Debug)]
 pub struct Faulty<S> {
     inner: S,
-    armed: Option<Fault>,
+    /// The fault and the number of commits that pass before it.
+    armed: Option<(usize, Fault)>,
     stopped: bool,
 }
 
@@ -62,14 +66,24 @@ impl<S: Store> Faulty<S> {
         }
     }
 
-    /// Arms `fault` for the next write.
+    /// Arms `fault` for the next commit.
     pub fn fail_next(&mut self, fault: Fault) {
-        self.armed = Some(fault);
+        self.fail_after(0, fault);
+    }
+
+    /// Arms `fault` for the commit after the next `commits` commits, which pass.
+    pub fn fail_after(&mut self, commits: usize, fault: Fault) {
+        self.armed = Some((commits, fault));
     }
 
     /// Whether the fault has happened.
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The inner store, for example to hand out a reader of it.
+    pub fn inner(&self) -> &S {
+        &self.inner
     }
 
     /// The inner store, for example to drop it and open the database again, as a restart would.
@@ -85,20 +99,24 @@ impl<S: Store> Faulty<S> {
         }
     }
 
-    /// Runs the write `call` on the inner store, or fails it as the fault says.
+    /// Runs the commit `call` on the inner store, or fails it as the fault says.
     fn write<T>(
         &mut self,
         call: impl FnOnce(&mut S) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.running()?;
         match self.armed.take() {
-            Some(fault) => {
+            Some((0, fault)) => {
                 if fault.durability == Durability::Durable {
                     // The reply is lost with the error.
                     let _ = call(&mut self.inner);
                 }
                 self.stopped = true;
                 Err(StoreError::CommitFailed(injected(fault.kind)))
+            }
+            Some((n, fault)) => {
+                self.armed = Some((n - 1, fault));
+                call(&mut self.inner)
             }
             None => call(&mut self.inner),
         }
@@ -179,6 +197,15 @@ impl<S: Store> Store for Faulty<S> {
     }
 }
 
+impl<S: GroupStore> GroupStore for Faulty<S> {
+    fn write_group(
+        &mut self,
+        writes: &[Write],
+    ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
+        self.write(|s| s.write_group(writes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +247,50 @@ mod tests {
                 };
                 assert_eq!(store.into_inner().instances().unwrap(), expected);
             }
+        }
+    }
+
+    // STORE-005: a fault armed after two commits lets them pass and fails the third, here a group of writes, which
+    // takes effect only when durable.
+    #[test]
+    fn a_fault_after_some_commits_fails_the_group_that_comes_due() {
+        let net = std::sync::Arc::new(example::net());
+        let create = Write::Create {
+            net: std::sync::Arc::clone(&net),
+            counts: example::initial_counts(),
+            start: 0,
+        };
+        for durability in [Durability::Durable, Durability::Lost] {
+            let mut store = Faulty::new(ModelStore::new());
+            store.fail_after(
+                2,
+                Fault {
+                    kind: Kind::Sync,
+                    durability,
+                },
+            );
+            store.create(&net, &example::initial_counts(), 0).unwrap();
+            assert_eq!(
+                store
+                    .write_group(std::slice::from_ref(&create))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(!store.stopped());
+            assert!(matches!(
+                store.write_group(&[create.clone(), create.clone()]),
+                Err(StoreError::CommitFailed(_))
+            ));
+            assert!(matches!(
+                store.write_group(std::slice::from_ref(&create)),
+                Err(StoreError::Stopped)
+            ));
+            let expected = match durability {
+                Durability::Durable => vec![1, 2, 3, 4],
+                Durability::Lost => vec![1, 2],
+            };
+            assert_eq!(store.into_inner().instances().unwrap(), expected);
         }
     }
 

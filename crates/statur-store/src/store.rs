@@ -393,9 +393,10 @@ pub enum StoreError {
     },
     /// Another store holds the lock on this database.
     Locked(PathBuf),
-    /// A commit or a sync failed. Whether the write took effect is unknown, and the store has stopped. STORE-005
+    /// A commit or a sync failed (or the rollback of a group of writes). Whether the write took effect is unknown,
+    /// and the store has stopped. STORE-005
     CommitFailed(rusqlite::Error),
-    /// An earlier commit failed; the store accepts no further calls. STORE-005
+    /// The store accepts no further calls: an earlier commit failed (STORE-005), or its store thread has ended.
     Stopped,
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
@@ -443,7 +444,7 @@ impl fmt::Display for StoreError {
             ),
             StoreError::Locked(path) => write!(f, "{} is locked by another store", path.display()),
             StoreError::CommitFailed(e) => write!(f, "commit failed, the store stopped: {e}"),
-            StoreError::Stopped => write!(f, "the store stopped after a failed commit"),
+            StoreError::Stopped => write!(f, "the store has stopped"),
             StoreError::Io(e) => write!(f, "i/o error: {e}"),
             StoreError::Sqlite(e) => write!(f, "sqlite error: {e}"),
         }

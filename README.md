@@ -9,7 +9,7 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 | Path | Content |
 |---|---|
 | `crates/statur-core` | net core: pure, synchronous, verified with Verus |
-| `crates/statur-store` | store: embedded SQLite store and in-memory model store |
+| `crates/statur-store` | store: embedded SQLite store with its store thread, and in-memory model store |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
 | `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |

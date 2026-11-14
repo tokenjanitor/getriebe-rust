@@ -1,18 +1,21 @@
 //! Helpers shared by the integration tests: a seeded random generator, scratch directories, the comparison of store
-//! results, and a net with an effect, a timer and instance data together with a deterministic policy that carries
-//! them out.
+//! results, a store wrapper that runs a hook around every commit, a client of the store thread, and a net with an
+//! effect, a timer and instance data together with a deterministic policy that carries them out.
 
 // Every test binary includes this module and uses a different part of it.
 #![allow(dead_code)]
 
-use statur_core::net::{Net, Request, Transition};
+use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::{
-    Answer, Data, DataSchema, EffectSpec, EntryKind, EntryState, InstanceId, Store, StoreError,
-    Type, Value,
+    Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
+    FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Reader, Record, Reply,
+    Store, StoreError, StoreHandle, Type, Value, Write,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A small seeded generator (SplitMix64). The tests print the seed; `STATUR_SEED=<seed>` repeats a run.
@@ -109,6 +112,291 @@ pub fn kind(e: &StoreError) -> String {
             panic!("backend error: {e}")
         }
         other => format!("{other:?}"),
+    }
+}
+
+// ---- A store with a hook around every commit ----
+
+/// Where a commit stands when the hook of a gate runs: before the gate passes it on, or after the inner store has
+/// returned from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Before,
+    After,
+}
+
+/// The hook of a gate: it receives the phase and the number of writes of the commit (1 for a single write).
+pub type Hook = Box<dyn FnMut(Phase, usize) + Send>;
+
+/// A store that runs a hook before and after every commit it passes on to `inner`: a write or a group of writes.
+/// Reads pass without the hook.
+pub struct Gate<S> {
+    pub inner: S,
+    hook: Hook,
+}
+
+impl<S> Gate<S> {
+    pub fn new(inner: S, hook: impl FnMut(Phase, usize) + Send + 'static) -> Gate<S> {
+        Gate {
+            inner,
+            hook: Box::new(hook),
+        }
+    }
+
+    fn pass<T>(&mut self, writes: usize, call: impl FnOnce(&mut S) -> T) -> T {
+        (self.hook)(Phase::Before, writes);
+        let result = call(&mut self.inner);
+        (self.hook)(Phase::After, writes);
+        result
+    }
+}
+
+impl<S: Store> Store for Gate<S> {
+    fn create(
+        &mut self,
+        net: &Net,
+        counts: &[usize],
+        start: Timestamp,
+    ) -> Result<InstanceId, StoreError> {
+        self.pass(1, |s| s.create(net, counts, start))
+    }
+
+    fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner.instances()
+    }
+
+    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+        self.inner.load(net, id)
+    }
+
+    fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
+        self.inner.journal(id)
+    }
+
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError> {
+        self.pass(1, |s| s.fire(net, schema, id, fire))
+    }
+
+    fn lease(
+        &mut self,
+        entry: OutboxId,
+        attempt: Attempt,
+        now: Timestamp,
+    ) -> Result<OutboxEntry, StoreError> {
+        self.pass(1, |s| s.lease(entry, attempt, now))
+    }
+
+    fn answer(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        entry: OutboxId,
+        answer: Answer,
+    ) -> Result<Accepted, StoreError> {
+        self.pass(1, |s| s.answer(net, schema, entry, answer))
+    }
+
+    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.inner.outbox(id)
+    }
+
+    fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.inner.open_entries()
+    }
+}
+
+impl<S: GroupStore> GroupStore for Gate<S> {
+    fn write_group(
+        &mut self,
+        writes: &[Write],
+    ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
+        self.pass(writes.len(), |s| s.write_group(writes))
+    }
+}
+
+/// A hook that holds the first commit before it is passed on, so that writes can pile up in the queue of a store
+/// thread: it sends on the first channel when it holds, and waits until the second channel receives. Later commits
+/// pass.
+pub fn hold_first() -> (
+    impl FnMut(Phase, usize) + Send + 'static,
+    Receiver<()>,
+    Sender<()>,
+) {
+    let (held, on_hold) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let mut first = true;
+    let hook = move |phase, _| {
+        if phase == Phase::Before && first {
+            first = false;
+            held.send(()).unwrap();
+            released.recv().unwrap();
+        }
+    };
+    (hook, on_hold, release)
+}
+
+/// The reply of a store thread as the text of its value, comparable with the result of the same call of the store
+/// interface, as `format!("{v:?}")` gives it.
+pub fn reply_text(r: Result<Reply, StoreError>) -> Result<String, StoreError> {
+    r.map(|reply| match reply {
+        Reply::Created(id) => format!("{id:?}"),
+        Reply::Fired(commit) => format!("{commit:?}"),
+        Reply::Leased(entry) => format!("{entry:?}"),
+        Reply::Accepted(accepted) => format!("{accepted:?}"),
+    })
+}
+
+// ---- A client of the store thread ----
+
+/// The store interface on a store thread and a reader, for the instances of one net: writes go through the thread and
+/// wait for their reply, reads go through the reader and see every write that has replied. Once the thread has
+/// stopped after a commit error, every call fails with `Stopped`, as with the store itself.
+///
+/// The store thread takes nets shared, and a net cannot be copied, so a client holds the one net it serves; every call
+/// must pass that very net.
+pub struct Client {
+    handle: StoreHandle,
+    reader: Reader,
+    net: Arc<Net>,
+}
+
+impl Client {
+    pub fn new(handle: StoreHandle, reader: Reader, net: Arc<Net>) -> Client {
+        Client {
+            handle,
+            reader,
+            net,
+        }
+    }
+
+    fn shared(&self, net: &Net) -> Arc<Net> {
+        assert!(
+            std::ptr::eq(net, &*self.net),
+            "a client serves only the net it was made with"
+        );
+        Arc::clone(&self.net)
+    }
+
+    fn running(&self) -> Result<(), StoreError> {
+        if self.handle.failed() {
+            Err(StoreError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn call(&self, write: Write) -> Result<Reply, StoreError> {
+        self.running()?;
+        self.handle.call(write)
+    }
+}
+
+/// The reply of a write was not of its kind; the store thread never does this.
+fn mismatch(reply: Reply) -> ! {
+    unreachable!("the store thread replied with {reply:?} to a write of another kind")
+}
+
+impl Store for Client {
+    fn create(
+        &mut self,
+        net: &Net,
+        counts: &[usize],
+        start: Timestamp,
+    ) -> Result<InstanceId, StoreError> {
+        let net = self.shared(net);
+        match self.call(Write::Create {
+            net,
+            counts: counts.to_vec(),
+            start,
+        })? {
+            Reply::Created(id) => Ok(id),
+            other => mismatch(other),
+        }
+    }
+
+    fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
+        self.running()?;
+        self.reader.instances()
+    }
+
+    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+        self.running()?;
+        self.reader.load(net, id)
+    }
+
+    fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
+        self.running()?;
+        self.reader.journal(id)
+    }
+
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError> {
+        let net = self.shared(net);
+        match self.call(Write::Fire {
+            net,
+            schema: Arc::new(schema.clone()),
+            id,
+            fire: fire.clone(),
+        })? {
+            Reply::Fired(commit) => Ok(commit),
+            other => mismatch(other),
+        }
+    }
+
+    fn lease(
+        &mut self,
+        entry: OutboxId,
+        attempt: Attempt,
+        now: Timestamp,
+    ) -> Result<OutboxEntry, StoreError> {
+        match self.call(Write::Lease {
+            entry,
+            attempt,
+            now,
+        })? {
+            Reply::Leased(entry) => Ok(entry),
+            other => mismatch(other),
+        }
+    }
+
+    fn answer(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        entry: OutboxId,
+        answer: Answer,
+    ) -> Result<Accepted, StoreError> {
+        let net = self.shared(net);
+        match self.call(Write::Answer {
+            net,
+            schema: Arc::new(schema.clone()),
+            entry,
+            answer,
+        })? {
+            Reply::Accepted(accepted) => Ok(accepted),
+            other => mismatch(other),
+        }
+    }
+
+    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.running()?;
+        self.reader.outbox(id)
+    }
+
+    fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.running()?;
+        self.reader.open_entries()
     }
 }
 
