@@ -26,7 +26,7 @@ use statur_store::{
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -277,6 +277,7 @@ fn engine_run(
     let exhausted = Mutex::new(None);
     let replied = AtomicUsize::new(0);
     let window = OnceLock::new();
+    let failed = AtomicBool::new(false);
     let work = Work {
         handle: &handle,
         net: &net,
@@ -289,6 +290,7 @@ fn engine_run(
         warm: Instant::now() + secs(o.warmup),
         window: &window,
         seconds: secs(o.seconds),
+        failed: &failed,
     };
     let samples = thread::scope(|s| {
         let workers: Vec<_> = readers
@@ -398,12 +400,22 @@ struct Work<'a> {
     /// reply, whichever comes later. Until then the queue has not yet filled.
     window: &'a OnceLock<Instant>,
     seconds: Duration,
+    /// A worker has failed; the others stop, since the measured time may never begin.
+    failed: &'a AtomicBool,
 }
 
 impl Work<'_> {
     /// Fires instances from the pool to completion until the measured time is over; returns for every firing when its
     /// reply arrived and how long it took from the load.
-    fn run(&self, mut reader: Reader) -> Result<Vec<(Instant, Duration)>, StoreError> {
+    fn run(&self, reader: Reader) -> Result<Vec<(Instant, Duration)>, StoreError> {
+        let result = self.fire(reader);
+        if result.is_err() {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+
+    fn fire(&self, mut reader: Reader) -> Result<Vec<(Instant, Duration)>, StoreError> {
         let mut samples: Vec<(Instant, Duration)> = Vec::new();
         'pool: loop {
             let Some(&id) = self.ids.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
@@ -413,6 +425,9 @@ impl Work<'_> {
             };
             loop {
                 let began = Instant::now();
+                if self.failed.load(Ordering::SeqCst) {
+                    break 'pool;
+                }
                 if let Some(&from) = self.window.get()
                     && began >= from + self.seconds
                 {

@@ -25,7 +25,7 @@ case "$(uname -s)" in
     ;;
   Linux)
     cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)"
-    echo "- ${cpu:-$(uname -m) CPU}, $(nproc) cores, $(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo) GiB"
+    echo "- ${cpu:-$(uname -m) CPU}, $(nproc) cores, $(awk '/^MemTotal:/ { print int($2 / 1048576 + 0.5) }' /proc/meminfo) GiB"
     echo "- $(uname -sr), $(uname -m)"
     ;;
   *)

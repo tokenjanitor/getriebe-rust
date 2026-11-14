@@ -45,7 +45,8 @@ numbers that vary from run to run; the spread is part of the result.
 
 ## Results
 
-Measured on 14 November 2026 with `scripts/bench.sh` (defaults) on `main` at `6ba6c55` with the benchmark added:
+Measured on 14 November 2026 with `scripts/bench.sh` (defaults), with the benchmark as it was added together with
+these results; the engine was that of `6ba6c55`:
 
 - Apple M3 Pro, 12 cores, 36 GiB, internal SSD (APFS)
 - macOS 27.0.1 (26A434), arm64
@@ -103,5 +104,5 @@ Measured on 14 November 2026 with `scripts/bench.sh` (defaults) on `main` at `6b
 - **Spread:** the three runs of a variant lie within about 7 % of their median. An earlier full run on the same
   machine, before the warm-up waited for every worker, gave medians within about 7 % of these, except `durable` with
   group commit at 16 workers, which was 11 % faster.
-- **Outliers:** with a plain `fsync`, single commits took about half a second in every run; the cause was not
-  investigated.
+- **Outliers:** with a plain `fsync`, single commits took about half a second in every invocation of the benchmark so
+  far; the cause was not investigated.
