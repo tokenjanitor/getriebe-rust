@@ -9,13 +9,15 @@
 //! The child is this test binary, started again with an ignored child test as filter and the scratch directory in
 //! `STATUR_CRASH_DIR`; run without that variable, a child test does nothing. `crash_child` writes through the store
 //! directly, one instance at a time. `crash_child_thread` writes through the store thread with group commit, from
-//! several worker threads at once, each with instances of its own, so that the kills also hit full groups.
+//! several worker threads at once, each with instances of its own, so that the kills also hit full groups. That child
+//! logs `group` before a full group runs and `committed` after its commit returned, so the parent can count the kills
+//! that land while one is in flight.
 
 #![cfg(unix)]
 
 mod common;
 
-use common::{Client, Rng, Scratch, effects_description, effects_net, step};
+use common::{Client, Gate, Phase, Rng, Scratch, effects_description, effects_net, step};
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
@@ -44,8 +46,10 @@ fn start_of(id: InstanceId) -> u64 {
     10 * id
 }
 
-/// The worker threads of `crash_child_thread`.
-const WORKERS: usize = 4;
+/// The worker threads of `crash_child_thread`, and the most writes in a group of its store thread. With as many
+/// workers as fit in a group, groups are never full: the thread starts a commit as soon as one write waits.
+const WORKERS: usize = 8;
+const GROUP: usize = 4;
 
 /// Appends one line to the log and syncs it, so that the line survives the kill that may follow.
 fn ack(log: &Mutex<File>, line: &str) {
@@ -101,7 +105,8 @@ fn crash_child() {
 
 /// The child with the store thread: recovery through one client, then `WORKERS` threads, each with a client of its
 /// own, that create instances one after another (the creation under a lock, so that ids follow the start times) and
-/// carry them to their end. Every step is logged after the store thread replied to it.
+/// carry them to their end. Every step is logged after the store thread replied to it; a full group (`GROUP` writes)
+/// is logged before it runs and after its commit returned.
 #[test]
 #[ignore = "child process of the crash tests"]
 fn crash_child_thread() {
@@ -109,10 +114,24 @@ fn crash_child_thread() {
         return;
     };
     let net = Arc::new(effects_net());
+    let log = Arc::new(log);
     let store = SqliteStore::open(&db, Profile::Durable).unwrap();
     let reader = store.reader().unwrap();
+    let full = Arc::clone(&log);
+    let store = Gate::new(store, move |phase, writes| {
+        if writes == GROUP {
+            ack(
+                &full,
+                if phase == Phase::Before {
+                    "group"
+                } else {
+                    "committed"
+                },
+            );
+        }
+    });
     let config = Config {
-        max_group: WORKERS,
+        max_group: GROUP,
         ..Config::default()
     };
     let thread = StoreThread::spawn(store, config).unwrap();
@@ -180,6 +199,8 @@ struct Log {
     recovered: bool,
     /// Steps the child acknowledged during recovery.
     recovery_steps: usize,
+    /// A full group had started and its commit had not returned: the kill landed in it.
+    in_full_group: bool,
 }
 
 impl Log {
@@ -201,11 +222,14 @@ impl Acked {
             None => "",
         };
         let (mut recovering, mut recovered, mut recovery_steps) = (false, false, 0);
+        let mut in_full_group = false;
         for line in complete.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words.as_slice() {
                 ["recovering"] => recovering = true,
                 ["recovered"] => recovered = true,
+                ["group"] => in_full_group = true,
+                ["committed"] => in_full_group = false,
                 ["step", id] => {
                     if recovering && !recovered {
                         recovery_steps += 1;
@@ -219,6 +243,7 @@ impl Acked {
             recovering,
             recovered,
             recovery_steps,
+            in_full_group,
         }
     }
 }
@@ -269,6 +294,8 @@ struct Run {
     in_flight: usize,
     /// The most unacknowledged steps one check found.
     most_in_flight: usize,
+    /// Kills that landed while a full group was in flight.
+    in_full_group: usize,
     /// The model states per instance, computed once.
     models: BTreeMap<InstanceId, Vec<State>>,
     rng: Rng,
@@ -284,6 +311,7 @@ impl Run {
             children: 0,
             in_flight: 0,
             most_in_flight: 0,
+            in_full_group: 0,
             models: BTreeMap::new(),
             rng: Rng::from_env(test),
         }
@@ -338,7 +366,9 @@ impl Run {
         child.kill().unwrap();
         child.wait().unwrap();
         let path = self.log_path();
-        self.acked.read(&path)
+        let log = self.acked.read(&path);
+        self.in_full_group += usize::from(log.in_full_group);
+        log
     }
 
     /// Opens the store after `crashes` kills since the last check and compares it with the model.
@@ -403,32 +433,38 @@ struct Recoveries {
     during: usize,
     /// Of those, kills after recovery had committed at least one step.
     after_a_recovery_step: usize,
+    /// Kills, first or second, that landed while a full group of the store thread was in flight.
+    in_full_group: usize,
 }
 
 /// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill of a running
 /// child, then a kill of the next child shortly after it started recovery, then a check.
 fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
-    let mut run = if thread {
-        Run::new(test, "crash_child_thread", WORKERS)
+    // The workers of the store thread start one after another, since creations wait for each other; full groups
+    // form only after that, so the kills of a running child come later; the store holds more instances then, and
+    // recovery takes longer before its first step, so the second kills come later too.
+    let (mut run, window, second) = if thread {
+        (Run::new(test, "crash_child_thread", WORKERS), 300, 300)
     } else {
-        Run::new(test, "crash_child", 1)
+        (Run::new(test, "crash_child", 1), 60, 20)
     };
     for _ in 0..single {
         let child = run.spawn();
-        let ms = run.rng.below(60);
+        let ms = run.rng.below(window);
         run.kill_after_line(child, "recovered", ms);
         run.check(1);
     }
     let mut recoveries = Recoveries {
         during: 0,
         after_a_recovery_step: 0,
+        in_full_group: 0,
     };
     for _ in 0..double {
         let child = run.spawn();
-        let ms = run.rng.below(60);
+        let ms = run.rng.below(window);
         run.kill_after_line(child, "recovered", ms);
         let child = run.spawn();
-        let ms = run.rng.below(20);
+        let ms = run.rng.below(second);
         let log = run.kill_after_line(child, "recovering", ms);
         if log.killed_during_recovery() {
             recoveries.during += 1;
@@ -450,13 +486,16 @@ fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
         .count();
     eprintln!(
         "{test}: {instances} instances, {finished} of them finished, {} of {} checks found an unacknowledged \
-         step (at most {}), {} of {double} second kills during recovery, {} of them after a recovery step",
+         step (at most {}), {} of {double} second kills during recovery, {} of them after a recovery step, {} \
+         kills in a full group",
         run.in_flight,
         single + double + 1,
         run.most_in_flight,
         recoveries.during,
         recoveries.after_a_recovery_step,
+        run.in_full_group,
     );
+    recoveries.in_full_group = run.in_full_group;
     recoveries
 }
 
@@ -469,9 +508,10 @@ fn recovered_state_equals_the_model_after_kills() {
     crash("recovered_state_equals_the_model_after_kills", false, 3, 2);
 }
 
-// FIRE-005, FIRE-001, STORE-004, STORE-001, STORE-002, CONC-001: the same with the store thread, group commit and
-// several workers: after a SIGKILL, also of a full group in flight, no step that had a reply is lost, and no write of
-// a group that did not commit is visible.
+// FIRE-005, FIRE-001, STORE-004, STORE-001, STORE-002: the same with the store thread, group commit and several
+// workers: after a SIGKILL, also one that lands while a full group is in flight, no step that had a reply is lost,
+// and no write of a group that did not commit is visible. The short run does not require a kill in a full group; the
+// long one does.
 #[test]
 fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
     crash(
@@ -511,5 +551,9 @@ fn recovered_state_equals_the_model_after_many_kills_of_the_store_thread() {
     assert!(
         recoveries.after_a_recovery_step > 0,
         "no second kill landed while recovery was writing"
+    );
+    assert!(
+        recoveries.in_full_group > 0,
+        "no kill landed while a full group was in flight"
     );
 }

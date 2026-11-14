@@ -96,9 +96,14 @@ fn replies_leave_only_after_the_commit() {
                 held.recv().unwrap();
             }
         }
+        drop(replies);
         release.send(()).unwrap();
         for k in 0..21 {
-            let (j, r) = arrived.recv_timeout(PATIENCE).unwrap();
+            // A panic in the hook ends the thread; joining it shows the panic.
+            let Ok((j, r)) = arrived.recv_timeout(PATIENCE) else {
+                thread.join();
+                panic!("no reply to write {k}");
+            };
             assert_eq!(j, k);
             assert_eq!(r.unwrap(), Reply::Created(k as InstanceId + 1));
         }
@@ -368,8 +373,8 @@ fn several_threads_run_instances_through_one_store_thread() {
     }
 }
 
-// STORE-005: once the thread has stopped after a commit error, a client refuses reads as well as writes, as the store
-// itself does.
+// Once the thread has stopped after a commit error, the client of the tests refuses reads as well as writes, as the
+// store itself does.
 #[test]
 fn a_client_stops_with_its_store_thread() {
     let scratch = Scratch::new("a_client_stops_with_its_store_thread");
@@ -397,4 +402,78 @@ fn a_client_stops_with_its_store_thread() {
     assert!(matches!(client.instances(), Err(StoreError::Stopped)));
     assert!(matches!(client.load(&net, 1), Err(StoreError::Stopped)));
     assert!(thread.join().error.is_some());
+}
+
+// CONC-001, STORE-003: two firings of one instance computed on the same version, in one group: the second sees the
+// first and is stale, as it would be in a transaction after it.
+#[test]
+fn a_firing_in_a_group_sees_the_firing_before_it() {
+    let scratch = Scratch::new("a_firing_in_a_group_sees_the_firing_before_it");
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let net = Arc::new(example::net());
+    store.create(&net, &example::initial_counts(), 0).unwrap();
+    let marking = store.load(&net, 1).unwrap().marking;
+    let (transition, binding) = statur_store::driver::choose(&net, &marking).unwrap();
+    let fire = Write::Fire {
+        net: Arc::clone(&net),
+        schema: Arc::new(statur_store::DataSchema::default()),
+        id: 1,
+        fire: statur_store::FireArgs {
+            version: 0,
+            transition,
+            binding,
+            effects: vec![],
+            writes: statur_store::Data::new(),
+        },
+    };
+    let (hold, held, release) = hold_first();
+    let thread = StoreThread::spawn(Gate::new(store, hold), config(true)).unwrap();
+    let handle = thread.handle();
+    let (replies, arrived) = mpsc::channel();
+    for k in 0..3 {
+        let replies = replies.clone();
+        let write = if k == 0 { create(&net) } else { fire.clone() };
+        handle
+            .send(write, move |r| replies.send((k, r)).unwrap())
+            .unwrap();
+        if k == 0 {
+            held.recv().unwrap();
+        }
+    }
+    drop(replies);
+    release.send(()).unwrap();
+    let ended = thread.join();
+    assert_eq!(ended.stats.largest, 2, "the firings were not in one group");
+    let replies: Vec<_> = arrived.iter().collect();
+    assert_eq!(replies.len(), 3);
+    assert!(matches!(&replies[1].1, Ok(Reply::Fired(c)) if c.version == 1));
+    assert!(matches!(
+        replies[2].1,
+        Err(StoreError::Stale {
+            expected: 0,
+            actual: 1
+        })
+    ));
+}
+
+// A panic in the store thread ends it like a commit error: no reply, and the handles report it.
+#[test]
+fn a_panic_of_the_store_thread_stops_it() {
+    let scratch = Scratch::new("a_panic_of_the_store_thread_stops_it");
+    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let hook = |phase, _| {
+        if phase == Phase::Before {
+            panic!("injected panic");
+        }
+    };
+    let thread = StoreThread::spawn(Gate::new(store, hook), config(true)).unwrap();
+    let handle = thread.handle();
+    let net = Arc::new(example::net());
+    assert!(matches!(
+        handle.call(create(&net)),
+        Err(StoreError::Stopped)
+    ));
+    assert!(handle.failed());
+    let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread.join()));
+    assert!(joined.is_err());
 }

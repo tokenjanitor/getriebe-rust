@@ -366,11 +366,18 @@ impl SqliteStore {
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.running()?;
-        // FIRE-001: everything `f` does runs in one write transaction; an early return drops `tx` and rolls it back.
+        // FIRE-001: everything `f` does runs in one write transaction; if `f` fails, the transaction is rolled back.
         let tx = begin(&mut self.conn)?;
-        let value = f(&tx)?;
-        Self::commit(&mut self.stopped, tx)?;
-        Ok(value)
+        match f(&tx) {
+            Ok(value) => {
+                Self::commit(&mut self.stopped, tx)?;
+                Ok(value)
+            }
+            Err(e) => {
+                Self::roll_back(&mut self.stopped, tx)?;
+                Err(e)
+            }
+        }
     }
 
     /// The group commit of `writes`, each carried out by `run` (`write_in`; a unit test passes one that breaks the
@@ -431,14 +438,19 @@ impl SqliteStore {
         Ok(Some(results))
     }
 
-    /// Rolls back a group whose transaction did not hold, unless SQLite has done so already. A failed rollback leaves
-    /// the state of the connection unknown, so it stops the store like a failed commit (STORE-005).
+    /// Rolls back a group whose transaction did not hold.
     fn abandon<T>(stopped: &mut bool, tx: Transaction<'_>) -> Result<Option<T>, StoreError> {
+        Self::roll_back(stopped, tx)?;
+        Ok(None)
+    }
+
+    /// Rolls `tx` back, unless SQLite has done so already. A failed rollback leaves the connection in an unknown
+    /// state, possibly inside the transaction, so it stops the store like a failed commit (STORE-005).
+    fn roll_back(stopped: &mut bool, tx: Transaction<'_>) -> Result<(), StoreError> {
         tx.finish().map_err(|e| {
             *stopped = true;
             StoreError::CommitFailed(e)
-        })?;
-        Ok(None)
+        })
     }
 
     /// The connection for a read, if the store has not stopped.
@@ -451,6 +463,9 @@ impl SqliteStore {
 /// A reading connection to the database of a store, for scans and tools (ADR 0006). It cannot write
 /// (`query_only`), and every call runs in a read transaction of its own, so it sees only committed writes, each
 /// completely or not at all. A store hands out its readers; they may outlive it and move to other threads.
+///
+/// A reader does not know whether the store or its store thread has stopped after a commit error (STORE-005): what it
+/// reads is committed, but a caller that acts on it checks `StoreHandle::failed` first.
 #[derive(Debug)]
 pub struct Reader {
     conn: Connection,
@@ -1707,25 +1722,25 @@ mod tests {
             },
         };
         let calls = Cell::new(0);
-        // The second write of the group, the first firing, writes everything and then fails.
+        // The second and the fourth write of the group, a firing and a creation, write everything and then fail.
         let run = |conn: &Connection, w: &Write| {
             calls.set(calls.get() + 1);
             let reply = write_in(conn, w)?;
-            if calls.get() == 2 {
+            if calls.get() == 2 || calls.get() == 4 {
                 return Err(StoreError::Corrupt("refused after writing".to_string()));
             }
             Ok(reply)
         };
-        let results = store
-            .group(&[create(&net), fire.clone(), fire, create(&net)], run)
-            .unwrap();
-        assert_eq!(calls.get(), 4, "the group ran once, without falling back");
+        let writes = [create(&net), fire.clone(), fire, create(&net), create(&net)];
+        let results = store.group(&writes, run).unwrap();
+        assert_eq!(calls.get(), 5, "the group ran once, without falling back");
         assert!(matches!(results[0], Ok(Reply::Created(2))));
         assert!(matches!(results[1], Err(StoreError::Corrupt(_))));
         // The same firing again: the version is still 0.
         assert!(matches!(&results[2], Ok(Reply::Fired(c)) if c.version == 1));
-        // The id of the rolled-back write is not taken.
-        assert!(matches!(results[3], Ok(Reply::Created(3))));
+        assert!(matches!(results[3], Err(StoreError::Corrupt(_))));
+        // The id of the rolled-back creation is not taken.
+        assert!(matches!(results[4], Ok(Reply::Created(3))));
         drop(store);
         let mut store = temp.open();
         assert_eq!(store.instances().unwrap(), vec![1, 2, 3]);

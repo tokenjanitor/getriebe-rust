@@ -12,7 +12,7 @@ names is checked in review.
 
 | Id | Specified in | Status | Evidence |
 |---|---|---|---|
-| CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::FiringsFormChain |
+| CONC-001 | concurrency.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::FiringsFormChain |
 | CONC-002 | concurrency.md | open | models/quint/protocol.qnt::EventuallyResolved |
 | CONC-003 | concurrency.md | checked | models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
 | CONC-004 | concurrency.md | open | - |
@@ -38,7 +38,7 @@ names is checked in review.
 | FIRE-011 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
-| STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs |
+| STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs |
 | STORE-004 | firing.md | tested | crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::NothingUncommittedVisible |
 | STORE-005 | firing.md | open | crates/statur-store/tests/differential.rs, crates/statur-store/src/fault.rs, crates/statur-store/tests/thread.rs, models/quint/protocol.qnt::NoReplyAfterStoreError |
 | STORE-006 | firing.md | assumed | crates/statur-store/tests/profile.rs |

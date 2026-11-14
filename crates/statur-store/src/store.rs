@@ -393,8 +393,8 @@ pub enum StoreError {
     },
     /// Another store holds the lock on this database.
     Locked(PathBuf),
-    /// A commit or a sync failed (or the rollback of a group of writes). Whether the write took effect is unknown,
-    /// and the store has stopped. STORE-005
+    /// A commit or a sync failed, or a rollback. Whether the write took effect is unknown, and the store has
+    /// stopped. STORE-005
     CommitFailed(rusqlite::Error),
     /// The store accepts no further calls: an earlier commit failed (STORE-005), or its store thread has ended.
     Stopped,

@@ -149,7 +149,8 @@ impl Default for Config {
 /// What the thread did: the transactions it ran, the writes in them, and the largest group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Transactions committed (with group commit, one per group).
+    /// Groups committed (without group commit, writes). A group whose transaction SQLite abandoned runs its writes
+    /// in transactions of their own, but counts once.
     pub commits: u64,
     /// Writes in the committed transactions, accepted or refused.
     pub writes: u64,
@@ -165,7 +166,8 @@ pub struct Ended<S> {
 }
 
 /// The function that receives the reply to a write. The store thread calls it after the commit, at most once; it
-/// must not block for long, since the thread waits for it.
+/// must not block for long, since the thread waits for it, and it must not send to the store thread, which would wait
+/// for itself.
 pub type Respond = Box<dyn FnOnce(Result<Reply, StoreError>) + Send>;
 
 enum Job {
@@ -260,7 +262,7 @@ impl StoreHandle {
         wait.recv().unwrap_or(Err(StoreError::Stopped))
     }
 
-    /// Whether the thread has stopped after a commit or sync error (STORE-005).
+    /// Whether the thread has stopped after a commit or sync error (STORE-005), or because it panicked.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
     }
@@ -273,6 +275,16 @@ fn run<S: GroupStore>(
     queue: Receiver<Job>,
     failed: &AtomicBool,
 ) -> Ended<S> {
+    // A panic of the store or of a respond function ends the thread without replies, like a commit error.
+    struct OnPanic<'a>(&'a AtomicBool);
+    impl Drop for OnPanic<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let _guard = OnPanic(failed);
     let max = if config.group_commit {
         config.max_group.max(1)
     } else {
@@ -312,6 +324,7 @@ fn run<S: GroupStore>(
                 stats.commits += 1;
                 stats.writes += writes.len() as u64;
                 stats.largest = stats.largest.max(writes.len());
+                debug_assert_eq!(results.len(), responds.len());
                 // STORE-004: the commit has returned; only now do the replies leave.
                 for (respond, result) in responds.into_iter().zip(results) {
                     respond(result);
