@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/statur-core", "crates/statur-store", "crates/statur-shell"]
+members = ["crates/statur-core", "crates/statur-store", "crates/statur-shell", "crates/statur-compiler"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,15 @@
+[package]
+name = "statur-compiler"
+description = "Compiler of Statur: parses the text notation into a process graph and checks it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "staturc"
+path = "src/bin/staturc.rs"
+
+[lints]
+workspace = true

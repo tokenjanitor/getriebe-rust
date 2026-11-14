@@ -1,0 +1,493 @@
+//! One test per diagnostic code of `docs/spec/notation.md`. Each test checks the codes a model produces, not the
+//! wording of the messages, and expects exactly the listed codes, so that a rule does not drag others along.
+
+use statur_compiler::{Code, Diagnostic, Source, check};
+
+fn diagnostics(files: &[(&str, &str)]) -> Vec<Diagnostic> {
+    let sources: Vec<Source> = files
+        .iter()
+        .map(|&(file, text)| Source { file, text })
+        .collect();
+    match check(&sources) {
+        Ok(_) => Vec::new(),
+        Err(diagnostics) => diagnostics,
+    }
+}
+
+fn codes_of(files: &[(&str, &str)]) -> Vec<Code> {
+    diagnostics(files).iter().map(|d| d.code).collect()
+}
+
+fn codes(text: &str) -> Vec<Code> {
+    codes_of(&[("model.statur", text)])
+}
+
+/// A valid process; the tests below change one thing in it.
+const BASE: &str = "
+process p
+data ok: bool control
+data n: int
+start s
+service a
+end e
+s -> a -> e
+";
+
+#[test]
+fn base_is_valid() {
+    assert_eq!(codes(BASE), []);
+}
+
+// LANG-007
+#[test]
+fn every_diagnostic_has_code_file_line_sentence_and_hint() {
+    let bad = [
+        "process p\nstart s\nfoo bar\n",
+        "process p\nstart s\nservice a [colour=red]\ns -> a\n",
+        "process p\nservice a\n",
+        "process p\ndata x: int control\nstart s\nend e\ns -> e\n",
+    ];
+    for text in bad {
+        let found = diagnostics(&[("bad.statur", text)]);
+        assert!(!found.is_empty(), "no diagnostic for {text:?}");
+        for d in found {
+            assert_eq!(d.file, "bad.statur");
+            assert!(d.line >= 1, "{d}");
+            assert!(d.message.ends_with('.') && d.message.len() > 10, "{d}");
+            assert!(!d.hint.is_empty(), "{d}");
+            assert!(d.to_string().starts_with(&format!(
+                "bad.statur:{}: {}",
+                d.line,
+                d.code.as_str()
+            )));
+        }
+    }
+}
+
+// LANG-007: several diagnostics per run, also across files.
+#[test]
+fn several_diagnostics_per_run() {
+    assert_eq!(
+        codes("process p\nstart s\nfoo\nbar\n"),
+        [Code::Syntax, Code::Syntax]
+    );
+    let found = codes_of(&[
+        (
+            "a.statur",
+            "process a\nstart s\nservice x [colour=red]\ns -> x\n",
+        ),
+        ("b.statur", "process b\nstart s\nend e\nend e\ns -> e\n"),
+    ]);
+    assert_eq!(found, [Code::Attr, Code::FlowDangling, Code::IdDup]);
+}
+
+#[test]
+fn syntax() {
+    assert_eq!(codes("start s\n"), [Code::Syntax]);
+    assert_eq!(
+        codes("process p\nstart s \"unterminated\nend e\n"),
+        [Code::Syntax]
+    );
+    assert_eq!(codes("process p\nstart s\nend e\ns -> \n"), [Code::Syntax]);
+    assert_eq!(codes("process p\nstart s\n  end e\n"), [Code::Syntax]);
+    assert_eq!(
+        codes("process p\nstart s\nend e\ns -[ok and]-> e\n"),
+        [Code::Syntax]
+    );
+    assert_eq!(
+        codes("process p\nstart s\nend e\ns -> e\nprocess q\n"),
+        [Code::Syntax]
+    );
+}
+
+#[test]
+fn node_unknown() {
+    assert_eq!(
+        codes(&BASE.replace("s -> a -> e", "s -> a -> x")),
+        [Code::FlowDangling, Code::NodeUnknown]
+    );
+}
+
+// LANG-005
+#[test]
+fn edge_cond() {
+    // a condition on an edge that does not leave a gateway
+    assert_eq!(
+        codes(&BASE.replace("s -> a -> e", "s -> a -[ok]-> e")),
+        [Code::EdgeCond]
+    );
+    // a plain edge next to a conditional one at a split
+    let split = "process p\ndata ok: bool control\nstart s\nxor g\nend e\nend f\ns -> g\ng -[ok]-> e\ng -> f\n";
+    assert_eq!(codes(split), [Code::EdgeCond]);
+    // two default edges
+    let defaults = "process p\ndata ok: bool control\nstart s\nxor g\nend e\nend f\nend h\n\
+                    s -> g\ng -[ok]-> e\ng ==> f\ng ==> h\n";
+    assert_eq!(codes(defaults), [Code::EdgeCond]);
+}
+
+// LANG-004
+#[test]
+fn gateway_mixed() {
+    let text = "process p\ndata ok: bool control\nstart s\nand f\nxor g\nend e\nend h\n\
+                s -> f\nf -> g\nf -> g\ng -[ok]-> e\ng ==> h\n";
+    assert_eq!(codes(text), [Code::GwMixed]);
+}
+
+// LANG-005
+#[test]
+fn xor_without_default() {
+    let split = |data: &str, conds: &[&str]| {
+        let mut text = format!("process p\n{data}\nstart s\nxor g\n");
+        for (i, _) in conds.iter().enumerate() {
+            text += &format!("end e{i}\n");
+        }
+        text += "s -> g\n";
+        for (i, c) in conds.iter().enumerate() {
+            text += &format!("g -[{c}]-> e{i}\n");
+        }
+        codes(&text)
+    };
+    // exhaustive over control data: no default needed
+    assert_eq!(split("data ok: bool control", &["ok", "not ok"]), []);
+    assert_eq!(
+        split("data k: enum(a, b, c) control", &["k = a", "k != a"]),
+        []
+    );
+    assert_eq!(split("data r: int[0..3] control", &["r < 2", "r >= 2"]), []);
+    // not exhaustive: a value combination matches no condition
+    assert_eq!(
+        split("data ok: bool control", &["ok"]),
+        [Code::XorNoDefault]
+    );
+    assert_eq!(
+        split("data k: enum(a, b, c) control", &["k = a", "k = b"]),
+        [Code::XorNoDefault]
+    );
+    assert_eq!(
+        split("data r: int[0..3] control", &["r < 2", "r > 2"]),
+        [Code::XorNoDefault]
+    );
+    // a condition over data that is not control data
+    assert_eq!(
+        split("data n: int", &["n < 2", "n >= 2"]),
+        [Code::XorNoDefault]
+    );
+    // more than 4096 combinations: a default is required even if the conditions are exhaustive
+    assert_eq!(
+        split("data r: int[0..4095] control", &["r < 2", "r >= 2"]),
+        []
+    );
+    assert_eq!(
+        split("data r: int[0..4096] control", &["r < 2", "r >= 2"]),
+        [Code::XorNoDefault]
+    );
+}
+
+// LANG-006
+#[test]
+fn flow_cross_scope() {
+    let text = "process p\nstart s\nsubprocess b\n  start bs\n  service x\n  end be\n  bs -> x -> be\nend e\n\
+                s -> b -> e\ns -> x\n";
+    assert_eq!(codes(text), [Code::FlowCrossScope]);
+}
+
+#[test]
+fn eventgw_target() {
+    let text = "process p\nstart s\neventgw w\ncatch t timer \"PT1H\"\nservice a\nend e\n\
+                s -> w\nw -> t -> e\nw -> a -> e\n";
+    assert_eq!(codes(text), [Code::EventGwTarget]);
+}
+
+// LANG-008
+#[test]
+fn call_cycle() {
+    let a = "process a\nstart s\ncall c [process=b]\nend e\ns -> c -> e\n";
+    let b = "process b\nstart s\ncall c [process=a]\nend e\ns -> c -> e\n";
+    assert_eq!(
+        codes_of(&[("a.statur", a), ("b.statur", b)]),
+        [Code::CallCycle]
+    );
+    let own = "process a\nstart s\ncall c [process=a]\nend e\ns -> c -> e\n";
+    assert_eq!(codes_of(&[("a.statur", own)]), [Code::CallCycle]);
+}
+
+#[test]
+fn call_missing() {
+    let a = "process a\nstart s\ncall c [process=b]\nend e\ns -> c -> e\n";
+    assert_eq!(codes_of(&[("a.statur", a)]), [Code::CallMissing]);
+    let no_process = "process a\nstart s\ncall c\nend e\ns -> c -> e\n";
+    assert_eq!(codes_of(&[("a.statur", no_process)]), [Code::Attr]);
+}
+
+#[test]
+fn call_data() {
+    let a = "process a\ndata x: int\ndata y: text\nstart s\ncall c [process=b in=x out=y]\nend e\ns -> c -> e\n";
+    let same = "process b\ndata x: int\ndata y: text\nstart s\nend e\ns -> e\n";
+    assert_eq!(codes_of(&[("a.statur", a), ("b.statur", same)]), []);
+    let other_type = "process b\ndata x: bool\ndata y: text\nstart s\nend e\ns -> e\n";
+    assert_eq!(
+        codes_of(&[("a.statur", a), ("b.statur", other_type)]),
+        [Code::CallData]
+    );
+    let missing = "process b\ndata x: int\nstart s\nend e\ns -> e\n";
+    assert_eq!(
+        codes_of(&[("a.statur", a), ("b.statur", missing)]),
+        [Code::CallData]
+    );
+}
+
+#[test]
+fn id_dup() {
+    assert_eq!(codes(&BASE.replace("end e", "end e\nend a")), [Code::IdDup]);
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: int\ndata n: text")),
+        [Code::IdDup]
+    );
+    let p = "process p\nstart s\nend e\ns -> e\n";
+    assert_eq!(codes_of(&[("a.statur", p), ("b.statur", p)]), [Code::IdDup]);
+    // node ids and variable names live apart
+    assert_eq!(
+        codes(
+            &BASE
+                .replace("service a", "service a\nservice n")
+                .replace("a -> e", "a -> n -> e")
+        ),
+        []
+    );
+}
+
+// LANG-002, DATA-006
+#[test]
+fn expr_type() {
+    let cond = |c: &str| {
+        codes(&format!(
+            "process p\ndata ok: bool control\ndata n: int\ndata t: text\ndata k: enum(a, b) control\n\
+             data raw: bytes\nstart s\nxor g\nend e\nend f\ns -> g\ng -[{c}]-> e\ng ==> f\n"
+        ))
+    };
+    assert_eq!(
+        cond("ok and n < 3 and t = \"x\" and k != b and not (n = 1 or ok)"),
+        []
+    );
+    assert_eq!(cond("n"), [Code::ExprType]);
+    assert_eq!(cond("ok < true"), [Code::ExprType]);
+    assert_eq!(cond("n = \"3\""), [Code::ExprType]);
+    assert_eq!(cond("not n"), [Code::ExprType]);
+    assert_eq!(cond("raw = raw"), [Code::ExprType]);
+    assert_eq!(cond("k = c"), [Code::ExprType]);
+    let looped = BASE.replace("service a", "service a [loop while=(n)]");
+    assert_eq!(codes(&looped), [Code::ExprType]);
+}
+
+#[test]
+fn data_unknown() {
+    let text = "process p\nstart s\nxor g\nend e\nend f\ns -> g\ng -[missing]-> e\ng ==> f\n";
+    assert_eq!(codes(text), [Code::DataUnknown]);
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [in=n,x]")),
+        [Code::DataUnknown]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [out=y]")),
+        [Code::DataUnknown]
+    );
+}
+
+// DATA-001
+#[test]
+fn data_type() {
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: int control")),
+        [Code::DataType]
+    );
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: int[3..1]")),
+        [Code::DataType]
+    );
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: enum(a, a)")),
+        [Code::DataType]
+    );
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: text control")),
+        [Code::DataType]
+    );
+}
+
+// DATA-007
+#[test]
+fn msg_out() {
+    let text = "process p\ndata x: int\ndata y: int\nstart s\ncatch c1 message \"m\" [out=x]\n\
+                receive c2 message \"m\" [out=x,y]\nend e\ns -> c1 -> c2 -> e\n";
+    assert_eq!(codes(text), [Code::MsgOut]);
+    let same = "process p\ndata x: int\ndata y: int\nstart s\ncatch c1 message \"m\" [out=y,x]\n\
+                receive c2 message \"m\" [out=x,y]\nend e\ns -> c1 -> c2 -> e\n";
+    assert_eq!(codes(same), []);
+}
+
+#[test]
+fn attr() {
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [colour=red]")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [attempts=x]")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [attempts=0]")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [in=n in=n]")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [loop]")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a timer \"PT1M\"")),
+        [Code::Attr]
+    );
+    assert_eq!(
+        codes(&BASE.replace("data n: int", "data n: int\neffects attempts=2 handler=x")),
+        [Code::Attr]
+    );
+    let catch = "process p\nstart s\ncatch c\nend e\ns -> c -> e\n";
+    assert_eq!(codes(catch), [Code::Attr]);
+    let valid = BASE.replace(
+        "service a",
+        "service a \"A\" [handler=billing.write in=n out=ok attempts=5 lease=PT2M loop while=(not ok)]",
+    );
+    assert_eq!(
+        codes(&valid.replace("data n: int", "data n: int\neffects attempts=3 lease=PT1M")),
+        []
+    );
+}
+
+// LANG-009
+#[test]
+fn duration() {
+    let timer = |d: &str| {
+        codes(&format!(
+            "process p\nstart s\ncatch t timer \"{d}\"\nend e\ns -> t -> e\n"
+        ))
+    };
+    for valid in ["P7D", "PT30M", "P1DT12H", "P2W", "PT1H30M15S", "PT0S"] {
+        assert_eq!(timer(valid), [], "{valid}");
+    }
+    for invalid in [
+        "P1M", "P1Y", "PT", "P", "7D", "P1.5D", "PT30M1H", "P1W2D", "P1DT",
+    ] {
+        assert_eq!(timer(invalid), [Code::Duration], "{invalid}");
+    }
+    assert_eq!(
+        codes(&BASE.replace("service a", "service a [lease=P1M]")),
+        [Code::Duration]
+    );
+}
+
+// LANG-012
+#[test]
+fn start_missing() {
+    assert_eq!(codes("process p\nend e\n"), [Code::StartMissing]);
+    let block = "process p\nstart s\nsubprocess b\n  end be\nend e\ns -> b -> e\n";
+    assert_eq!(codes(block), [Code::StartMissing]);
+    let empty = "process p\nstart s\nsubprocess b\nend e\ns -> b -> e\n";
+    assert_eq!(codes(empty), [Code::StartMissing]);
+}
+
+// LANG-012
+#[test]
+fn start_many() {
+    assert_eq!(
+        codes(&BASE.replace("start s", "start s\nstart t\nt -> e")),
+        [Code::StartMany]
+    );
+}
+
+// LANG-011
+#[test]
+fn not_yet() {
+    let cases = [
+        "process p\ndata ok: bool control\nstart s\nor g\nend e\nend f\ns -> g\ng -[ok]-> e\ng ==> f\n",
+        "process p\nstart s\nservice a [multi=parallel count=3]\nend e\ns -> a -> e\n",
+        "process p\nstart s\nand j \"2 of 3\" [wait=2]\nend e\ns -> j -> e\n",
+        "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a [nonint]\nend e\nend f\ns -> a -> e\nb -> f\n",
+        "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
+        "process p\nstart s\nend e terminate\ns -> e\n",
+        "process p\nstart s\nend e error \"failed\"\ns -> e\n",
+        "process p\nstart s\nend e message \"done\"\ns -> e\n",
+        "process p\nstart s\nthrow t message \"invoice\"\nend e\ns -> t -> e\n",
+        "process p\nstart s message \"order\"\nend e\ns -> e\n",
+        "process p\ndata items: list(int)\nstart s\nend e\ns -> e\n",
+    ];
+    for text in cases {
+        assert_eq!(codes(text), [Code::NotYet], "{text}");
+    }
+    // the diagnostic names the construct
+    let found = diagnostics(&[("m.statur", cases[0])]);
+    assert!(
+        found[0].message.contains("inclusive gateway"),
+        "{}",
+        found[0]
+    );
+}
+
+// LANG-012
+#[test]
+fn block_split() {
+    let block = |inner: &str| {
+        codes(&format!(
+            "process p\nstart s\nsubprocess b\n  start bs\n  and f\n  service x\n  service y\n{inner}\nend e\n\
+             s -> b -> e\n"
+        ))
+    };
+    let joined = "  and j\n  end be\n  bs -> f\n  f -> x -> j\n  f -> y -> j\n  j -> be";
+    assert_eq!(block(joined), []);
+    let split = "  end be\n  end bf\n  bs -> f\n  f -> x -> be\n  f -> y -> bf";
+    assert_eq!(block(split), [Code::BlockSplit]);
+    // in the top level of a process that is not called, parallel branches may end on their own
+    let top = "process p\nstart s\nservice x\nservice y\nend e\nend f\ns -> x -> e\ns -> y -> f\n";
+    assert_eq!(codes(top), []);
+    // a called process counts like a block
+    let caller = "process a\nstart s\ncall c [process=p]\nend e\ns -> c -> e\n";
+    assert_eq!(
+        codes_of(&[("a.statur", caller), ("p.statur", top)]),
+        [Code::BlockSplit]
+    );
+}
+
+// LANG-012
+#[test]
+fn eventgw_parallel() {
+    let text = "process p\nstart s\nand f\nservice x\neventgw w\ncatch t timer \"PT1H\"\nend e\n\
+                s -> f\nf -> x -> w\nf -> w\nw -> t -> e\n";
+    assert_eq!(codes(text), [Code::EventGwParallel]);
+    let joined = "process p\nstart s\nand f\nand j\nservice x\nservice y\neventgw w\ncatch t timer \"PT1H\"\nend e\n\
+                  s -> f\nf -> x -> j\nf -> y -> j\nj -> w\nw -> t -> e\n";
+    assert_eq!(codes(joined), []);
+    // a sub-process that holds an event-based gateway counts like the gateway
+    let nested = "process p\nstart s\nand f\nsubprocess b\n  start bs\n  eventgw w\n  catch t timer \"PT1H\"\n\
+                  \x20 end be\n  bs -> w -> t -> be\nend e\ns -> f\nf -> b -> e\nf -> b\n";
+    assert_eq!(codes(nested), [Code::EventGwParallel]);
+}
+
+// LANG-012
+#[test]
+fn flow_dangling() {
+    assert_eq!(
+        codes(&BASE.replace("s -> a -> e", "s -> a")),
+        [Code::FlowDangling]
+    );
+}
+
+// LANG-012
+#[test]
+fn loop_out() {
+    let text = "process p\ndata ok: bool control\nstart s\nservice a [loop while=(ok)]\nend e\nend f\n\
+                s -> a\na -> e\na -> f\n";
+    assert_eq!(codes(text), [Code::LoopOut]);
+}
