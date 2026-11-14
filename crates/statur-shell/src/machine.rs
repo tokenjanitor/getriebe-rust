@@ -16,8 +16,7 @@
 //! store closes its outbox entry in the same transaction), by the scan at start and by the periodic scan (ADR 0004),
 //! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed
 //! after the clearing sets the hint again, so a worker that finds nothing to fire cannot lose it: the instance is read
-//! once more. A hint set while a worker
-//! holds the instance waits until the worker lets go.
+//! once more. A hint set while a worker holds the instance waits until the worker lets go.
 //!
 //! **Scheduling.** Instances with a hint wait in a queue, first come first served. A worker keeps an instance for a
 //! turn of at most `turn` firings, then the instance goes to the back of the queue if it may have more to fire
