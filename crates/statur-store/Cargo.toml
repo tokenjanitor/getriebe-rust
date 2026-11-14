@@ -13,3 +13,8 @@ statur-core = { path = "../statur-core" }
 
 [lints]
 workspace = true
+
+# The reference benchmark (docs/benchmark.md), outside the gates: `scripts/bench.sh`.
+[[bench]]
+name = "reference"
+harness = false

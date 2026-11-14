@@ -32,6 +32,7 @@ Commands, run from any directory:
 | `scripts/s1.sh` | merge gate: the S0 checks plus verification of `statur-core` if the branch touches it (`--verify` forces it) | 5 min |
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
+| `scripts/bench.sh` | reference benchmark, outside the gates ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
 
 Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run outside the gates with
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.
