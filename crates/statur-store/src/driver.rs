@@ -1,19 +1,15 @@
-//! The synchronous driver: it runs a process instance by firing one enabled transition after another until none is
-//! enabled, and checks the consistency of a stored instance.
+//! The shell's description of a net, a single firing step for tests, and the consistency check of a stored instance.
+//! (The driver of the shell's state machine, in the glossary's sense, is the engine of `statur-shell`.)
 //!
-//! The driver fires through the store, one firing per call of `Store::fire`, so firings of one instance are a
-//! sequence (CONC-001). Its choice is deterministic: the lowest enabled transition with the lowest binding
-//! (CONC-004, deterministic part). Fairness among transitions that stay enabled is not provided yet. The driver
-//! creates outbox entries but carries out no effects and no timers; that is the work of the shell.
-//!
-//! The driver computes the writes of a firing with the data function of the transition from the instance data it
-//! loaded, so the store's version check covers them (DATA-003). Its data functions cannot fail; what the shell does
-//! when a data function fails is not part of the driver.
+//! The step fires through the store, one firing per call of `Store::fire`. Its choice is the lowest enabled transition
+//! with the lowest binding; the shell (`statur-shell`) runs instances with a fair choice instead. The step computes
+//! the writes of a firing with the data function of the transition from the instance data it loaded, so the store's
+//! version check covers them (DATA-003). Data functions cannot fail.
 
 use crate::data::{Data, DataSchema, Value};
 use crate::store::{
     Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxId, Outcome,
-    Record, Store, StoreError, Version,
+    Record, Store, StoreError,
 };
 use statur_core::net::{Binding, Id, Marking, Net, Output};
 use std::collections::BTreeMap;
@@ -80,23 +76,6 @@ pub fn fire_next<S: Store + ?Sized>(
                 writes: description.writes(transition, &instance.data),
             };
             store.fire(net, &description.schema, id, &fire).map(Some)
-        }
-    }
-}
-
-/// Runs instance `id` until no transition is enabled; calls `on_commit` after every committed firing. Returns the
-/// final version.
-pub fn run<S: Store + ?Sized>(
-    store: &mut S,
-    net: &Net,
-    description: &Description,
-    id: InstanceId,
-    mut on_commit: impl FnMut(&Commit),
-) -> Result<Version, StoreError> {
-    loop {
-        match fire_next(store, net, description, id)? {
-            Some(commit) => on_commit(&commit),
-            None => return Ok(store.load(net, id)?.version),
         }
     }
 }
@@ -321,22 +300,4 @@ fn apply(schema: &DataSchema, data: &mut Data, writes: &Data) -> Result<(), Stri
         return Err("the instance data exceed the limit".to_string());
     }
     Ok(())
-}
-
-/// Recovery at start: checks every instance, then runs every instance until nothing is enabled. All instances must
-/// belong to `net` and `description`. Returns the instance ids.
-pub fn recover<S: Store + ?Sized>(
-    store: &mut S,
-    net: &Net,
-    description: &Description,
-    mut on_commit: impl FnMut(InstanceId, &Commit),
-) -> Result<Vec<InstanceId>, StoreError> {
-    let ids = store.instances()?;
-    for &id in &ids {
-        check(store, net, description, id)?;
-    }
-    for &id in &ids {
-        run(store, net, description, id, |c| on_commit(id, c))?;
-    }
-    Ok(ids)
 }

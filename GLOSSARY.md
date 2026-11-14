@@ -146,7 +146,7 @@ _Avoid_: Persistence layer
 ### Verification
 
 **Driver**:
-The synchronous loop of the first milestone that runs a process instance through the store: it loads the instance, chooses the lowest enabled transition with the lowest token ids, fires it, and repeats until nothing is enabled. It also checks stored instances and finishes unfinished ones at start.
+The part of the shell that connects its state machine to the world: it carries out the commands of the machine (reads, writes for the store thread, notices) and reports their outcomes to it as events. The first driver uses threads and channels of the standard library.
 _Avoid_: Runner, engine (the whole system)
 
 **Net core**:
@@ -176,6 +176,14 @@ _Avoid_: Replica
 A volatile mark that an instance may have an enabled transition. It is set by every change that can enable one and
 cleared before the instance is read again; the marking stays the truth.
 _Avoid_: Wake-up flag, dirty bit
+
+**Firing worker**:
+A thread of the shell that reads an instance through a reader, chooses its next firing and computes the writes of its data function; the store thread commits the firing. A firing worker also runs the scans.
+_Avoid_: Worker (alone, ambiguous with a handler)
+
+**Turn**:
+The consecutive firings of one instance that a firing worker runs before the instance goes to the back of the queue: at most a configured number, so that instances take turns.
+_Avoid_: Quantum, time slice
 
 **Handler**:
 The code that carries out an effect, called by the shell in the same process through a trait. It may run long, hang,

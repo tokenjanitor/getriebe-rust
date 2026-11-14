@@ -25,9 +25,11 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   writes waiting in its bounded queue together (group commit) and replies only after the commit
   ([ADR 0006](adr/0006-embedded-store-sqlite.md)); readers serve scans and tools. An in-memory model store serves as
   test oracle.
-- **Shell:** input and output around the net core (scheduler, firing workers, effect handlers with leases, timer
-  service, later delivery of messages between instances). Its logic is a state machine without input and output of
-  its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)). Not proven, tested; a
+- **Shell** (crate `statur-shell`): input and output around the net core (scheduler, firing workers, effect handlers
+  with leases, timer service, later delivery of messages between instances). Its logic is a state machine without
+  input and output of its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)): instances
+  with a ready hint wait in a queue and take turns; a firing worker reads an instance and prepares its firing, the
+  store thread commits it; open outbox entries go to the effect worker and the timer service. Not proven, tested; a
   [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
 - **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
 

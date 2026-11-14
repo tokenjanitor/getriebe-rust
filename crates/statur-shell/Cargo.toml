@@ -1,0 +1,15 @@
+[package]
+name = "statur-shell"
+description = "Shell of Statur: the scheduler, ready hints and firing workers around the net core and the store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+statur-core = { path = "../statur-core" }
+statur-store = { path = "../statur-store" }
+
+[lints]
+workspace = true
