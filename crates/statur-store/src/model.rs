@@ -1,20 +1,21 @@
 //! The model store: process instances in memory, the oracle of the differential and crash tests.
 //!
 //! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
-//! transactions, and its own reading of the rules for outbox entries, leases and answers. A write checks everything
-//! first and then replaces entries of its maps, or changes nothing, which makes atomicity and the version check
-//! evident.
+//! transactions, and its own reading of the rules for outbox entries, leases, answers and instance data. A write
+//! checks everything first and then replaces entries of its maps, or changes nothing, which makes atomicity and the
+//! version check evident.
 //!
 //! Both stores fire through the proven net core (`Marking::fire`, `Marking::write_inbox`), so the differential tests
 //! check what the stores add: persistence, encoding, the version check, the conditions of leases and answers, and
 //! atomicity, not the firing rule itself.
 
+use crate::data::{Data, DataError, DataSchema, Value};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
     Instance, InstanceId, MAX_STORED, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
 };
 use statur_core::net::{Id, Marking, Net, Output, Timestamp, Token};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
 pub struct ModelStore {
@@ -44,6 +45,7 @@ struct InstanceState {
     journal: Vec<Record>,
     /// The entry each live inbox token answers.
     answers: BTreeMap<Id, OutboxId>,
+    data: Data,
 }
 
 impl ModelStore {
@@ -68,6 +70,37 @@ impl InstanceState {
         Marking::from_parts(net, self.tokens.clone(), self.start, self.next)
             .map_err(|_| StoreError::Corrupt("malformed marking".to_string()))
     }
+}
+
+/// The instance data after `writes` (DATA-002): each written value in name order must be declared by `schema` (and,
+/// for an effect result, be one of `results`), have its declared type and fit the limit of a value; then, if anything
+/// is written, the values of the instance must fit the limit of an instance.
+fn after_writes(
+    schema: &DataSchema,
+    data: &Data,
+    writes: &Data,
+    results: Option<&BTreeSet<String>>,
+) -> Result<Data, DataError> {
+    let mut after = data.clone();
+    for (name, value) in writes {
+        if results.is_some_and(|r| !r.contains(name)) {
+            return Err(DataError::NotResult(name.clone()));
+        }
+        match schema.variables.get(name) {
+            None => return Err(DataError::Undeclared(name.clone())),
+            Some(&ty) if ty != value.ty() => return Err(DataError::WrongType(name.clone())),
+            Some(_) if value.size() > schema.limits.value => {
+                return Err(DataError::TooLarge(name.clone()));
+            }
+            Some(_) => {}
+        }
+        after.insert(name.clone(), value.clone());
+    }
+    if !writes.is_empty() && after.values().map(Value::size).sum::<usize>() > schema.limits.instance
+    {
+        return Err(DataError::InstanceTooLarge);
+    }
+    Ok(after)
 }
 
 /// Checks that `v` (an id bound, a version, a duration or a timestamp) fits the range of the embedded store, so that
@@ -102,6 +135,7 @@ impl Store for ModelStore {
                 next: marking.next_id(),
                 journal: Vec::new(),
                 answers: BTreeMap::new(),
+                data: Data::new(),
             },
         );
         Ok(id)
@@ -119,6 +153,7 @@ impl Store for ModelStore {
             counts: e.counts.clone(),
             marking: e.marking(net)?,
             answers: e.answers.iter().map(|(&k, &a)| (k, a)).collect(),
+            data: e.data.clone(),
         })
     }
 
@@ -126,7 +161,13 @@ impl Store for ModelStore {
         Ok(self.instance(id)?.journal.clone())
     }
 
-    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError> {
         let e = self.instance(id)?;
         if e.version != fire.version {
             return Err(StoreError::Stale {
@@ -138,16 +179,24 @@ impl Store for ModelStore {
         let firing = marking.fire(net, fire.transition, fire.binding.clone())?;
         storable(marking.next_id())?;
         let position = fire.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        // One spec per effect output, in order, each with at least one attempt.
+        // One spec per effect output, in order, each with at least one attempt and with declared variables only.
         let effect_outputs = firing
             .outputs
             .iter()
             .filter(|o| matches!(o, Output::Effect { .. }));
+        let declared =
+            |names: &BTreeSet<String>| names.iter().all(|n| schema.variables.contains_key(n));
         if effect_outputs.count() != fire.effects.len()
-            || fire.effects.iter().any(|s| s.attempt_limit < 1)
+            || fire
+                .effects
+                .iter()
+                .any(|s| s.attempt_limit < 1 || !declared(&s.inputs) || !declared(&s.results))
         {
             return Err(StoreError::WrongEffects);
         }
+        // The inputs are copied after the writes (FIRE-010); the writes are checked last.
+        let mut written = e.data.clone();
+        written.extend(fire.writes.clone());
         let mut specs: std::slice::Iter<'_, EffectSpec> = fire.effects.iter();
         let mut created = Vec::new();
         for output in &firing.outputs {
@@ -179,6 +228,12 @@ impl Store for ModelStore {
                             lease_duration: storable(spec.lease_duration)?,
                             attempt: 0,
                             expiry: None,
+                            inputs: spec
+                                .inputs
+                                .iter()
+                                .map(|n| (n.clone(), written.get(n).cloned()))
+                                .collect(),
+                            results: spec.results.clone(),
                         }),
                     )
                 }
@@ -194,11 +249,13 @@ impl Store for ModelStore {
             });
         }
         storable(position)?;
+        let data = after_writes(schema, &e.data, &fire.writes, None).map_err(StoreError::Data)?;
         let e = self
             .instances
             .get_mut(&id)
             .ok_or(StoreError::NoInstance(id))?;
         e.version = position;
+        e.data = data;
         e.tokens = marking.token_slice().to_vec();
         e.next = marking.next_id();
         for k in fire.binding.consumed.iter().flatten() {
@@ -207,6 +264,7 @@ impl Store for ModelStore {
         e.journal.push(Record::Fire {
             transition: fire.transition,
             binding: fire.binding.clone(),
+            writes: fire.writes.clone(),
         });
         for entry in &created {
             self.outbox.insert(entry.id, entry.clone());
@@ -256,13 +314,19 @@ impl Store for ModelStore {
     fn answer(
         &mut self,
         net: &Net,
+        schema: &DataSchema,
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
-        let given = match answer {
-            Answer::Result { attempt, time } => Some((attempt, time, Outcome::Result)),
-            Answer::Failure { attempt, time } => Some((attempt, time, Outcome::Failed)),
-            Answer::Timer => None,
+        let empty = Data::new();
+        let (given, values) = match &answer {
+            Answer::Result {
+                attempt,
+                time,
+                values,
+            } => (Some((*attempt, *time, Outcome::Result)), values),
+            Answer::Failure { attempt, time } => (Some((*attempt, *time, Outcome::Failed)), &empty),
+            Answer::Timer => (None, &empty),
         };
         if let Some((_, time, _)) = given {
             storable(time)?;
@@ -302,6 +366,14 @@ impl Store for ModelStore {
         let write = marking.write_inbox(net, place, time)?;
         storable(marking.next_id())?;
         let version = storable(e.version.checked_add(1).ok_or(StoreError::OutOfRange)?)?;
+        // FIRE-011: only a result has values, and they go into result variables of the request.
+        let data = match &current.kind {
+            EntryKind::Effect(effect) => {
+                after_writes(schema, &e.data, values, Some(&effect.results))
+            }
+            EntryKind::Timer { .. } => after_writes(schema, &e.data, values, None),
+        }
+        .map_err(StoreError::Data)?;
         let mut closed = current.clone();
         closed.state = EntryState::Closed(outcome);
         let e = self
@@ -309,6 +381,7 @@ impl Store for ModelStore {
             .get_mut(&entry.instance)
             .ok_or(StoreError::NoInstance(entry.instance))?;
         e.version = version;
+        e.data = data;
         e.tokens = marking.token_slice().to_vec();
         e.next = marking.next_id();
         e.answers.insert(write.token.id, entry);
@@ -316,6 +389,7 @@ impl Store for ModelStore {
             place,
             time,
             answers: entry,
+            values: values.clone(),
         });
         self.outbox.insert(entry, closed);
         Ok(Accepted {
@@ -368,9 +442,10 @@ mod tests {
             transition: 0,
             binding: m.lowest_binding(&net, 0).unwrap(),
             effects: vec![],
+            writes: Data::new(),
         };
         assert!(matches!(
-            store.fire(&net, id, &fire),
+            store.fire(&net, &DataSchema::default(), id, &fire),
             Err(StoreError::OutOfRange)
         ));
         assert_eq!(store.load(&net, id).unwrap().version, 0);

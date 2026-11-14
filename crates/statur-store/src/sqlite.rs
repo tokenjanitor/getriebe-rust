@@ -1,20 +1,23 @@
 //! The SQLite store: one database file in WAL mode, one writing connection, one transaction per write (ADR 0006).
 
+use crate::data::{Data, DataError, DataSchema, Type, Value};
 use crate::profile::{self, Profile};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
     Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
     canonical, check_stored, to_stored,
 };
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{
     Connection, OptionalExtension, Row as SqlRow, Transaction, TransactionBehavior, params,
 };
 use statur_core::net::{Binding, Id, Marking, Net, Output, Timestamp, Token};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The schema.
 ///
@@ -29,6 +32,14 @@ const SCHEMA_VERSION: i64 = 3;
 ///   and the index of the request (FIRE-009). A timer has its place and deadline; an effect its handler, result and
 ///   failure place, attempt limit, lease duration, current attempt (0 before the first lease) and the expiry of the
 ///   current lease. The partial index `outbox_open` serves the outbox scan.
+/// - `variable`: the instance data, one row per set variable with its type and value (DATA-001).
+/// - `journal_value`: the values a journal record wrote: the writes of a firing or the values of an effect result
+///   (DATA-004).
+/// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) with the copy of their values, type
+///   and value both NULL for an unset variable (FIRE-010), and its result variables (`role = 'result'`, FIRE-011).
+///
+/// A value is stored in an `ANY` column as an integer (`bool` as 0 or 1, `int`), as text or as a blob (`bytes`); its
+/// `type` column names its type, and a CHECK keeps both in agreement.
 const SCHEMA: &str = "
 CREATE TABLE instance (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1),
@@ -96,6 +107,58 @@ CREATE TABLE outbox (
     END)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX outbox_open ON outbox (instance, position, idx) WHERE state = 'open';
+CREATE TABLE variable (
+    instance INTEGER NOT NULL REFERENCES instance (id),
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    value ANY NOT NULL,
+    PRIMARY KEY (instance, name),
+    CHECK (CASE type
+        WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
+        WHEN 'int' THEN typeof(value) = 'integer'
+        WHEN 'text' THEN typeof(value) = 'text'
+        WHEN 'bytes' THEN typeof(value) = 'blob'
+        ELSE 0
+    END)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE journal_value (
+    instance INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    value ANY NOT NULL,
+    PRIMARY KEY (instance, seq, name),
+    FOREIGN KEY (instance, seq) REFERENCES journal (instance, seq),
+    CHECK (CASE type
+        WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
+        WHEN 'int' THEN typeof(value) = 'integer'
+        WHEN 'text' THEN typeof(value) = 'text'
+        WHEN 'bytes' THEN typeof(value) = 'blob'
+        ELSE 0
+    END)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE outbox_variable (
+    instance INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('input', 'result')),
+    name TEXT NOT NULL,
+    type TEXT,
+    value ANY,
+    PRIMARY KEY (instance, position, idx, role, name),
+    FOREIGN KEY (instance, position, idx) REFERENCES outbox (instance, position, idx),
+    CHECK (CASE role
+        WHEN 'result' THEN type IS NULL AND value IS NULL
+        ELSE (type IS NULL) = (value IS NULL)
+    END),
+    CHECK (type IS NULL OR CASE type
+        WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
+        WHEN 'int' THEN typeof(value) = 'integer'
+        WHEN 'text' THEN typeof(value) = 'text'
+        WHEN 'bytes' THEN typeof(value) = 'blob'
+        ELSE 0
+    END)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// The columns of an outbox row, in the order `read_entry_row` expects them.
@@ -274,6 +337,7 @@ impl Store for SqliteStore {
         let tx = self.read()?;
         let row = read_instance(&tx, id)?;
         let (marking, answers) = read_marking(&tx, net, &row)?;
+        let data = read_data(&tx, row.stored_id)?;
         tx.finish()?;
         Ok(Instance {
             id,
@@ -281,6 +345,7 @@ impl Store for SqliteStore {
             counts: row.counts,
             marking,
             answers,
+            data,
         })
     }
 
@@ -306,6 +371,7 @@ impl Store for SqliteStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
+        let mut values = read_journal_values(&tx, row.stored_id)?;
         tx.finish()?;
         let mut journal = Vec::with_capacity(rows.len());
         for (i, (seq, kind, transition, binding, place, time, position, index)) in
@@ -317,10 +383,12 @@ impl Store for SqliteStore {
                     i + 1
                 )));
             }
+            let written = values.remove(&seq).unwrap_or_default();
             let record = match (kind.as_str(), transition, binding, place, time) {
                 ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
                     transition: index_of(transition, "transition")?,
                     binding: decode_binding(&binding)?,
+                    writes: written,
                 },
                 ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
                     place: index_of(place, "place")?,
@@ -330,6 +398,7 @@ impl Store for SqliteStore {
                             "journal record {seq} of instance {id} answers no entry"
                         ))
                     })?,
+                    values: written,
                 },
                 _ => {
                     return Err(StoreError::Corrupt(format!(
@@ -339,10 +408,21 @@ impl Store for SqliteStore {
             };
             journal.push(record);
         }
+        if let Some(seq) = values.keys().next() {
+            return Err(StoreError::Corrupt(format!(
+                "values of instance {id} belong to no journal record {seq}"
+            )));
+        }
         Ok(journal)
     }
 
-    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+    fn fire(
+        &mut self,
+        net: &Net,
+        schema: &DataSchema,
+        id: InstanceId,
+        fire: &FireArgs,
+    ) -> Result<Commit, StoreError> {
         let (version, t) = (fire.version, fire.transition);
         self.running()?;
         // FIRE-001: everything below runs in one write transaction; an early return drops `tx` and rolls it back.
@@ -360,10 +440,22 @@ impl Store for SqliteStore {
         let firing = marking.fire(net, t, consumed.clone())?;
         check_stored(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let entries = new_entries(id, new_version, &firing.outputs, &fire.effects)?;
-        let stored_version = to_stored(new_version)?;
         let instance = row.stored_id;
-        // FIRE-002 without the instance data: consume, produce, journal, outbox, version.
+        let data = read_data(&tx, instance)?;
+        let entries = new_entries(
+            id,
+            new_version,
+            &firing.outputs,
+            &fire.effects,
+            schema,
+            &Overlay {
+                below: &data,
+                above: &fire.writes,
+            },
+        )?;
+        let stored_version = to_stored(new_version)?;
+        check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
+        // FIRE-002: consume, produce, instance data, journal, outbox, version.
         {
             let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
             for token_id in consumed.consumed.iter().flatten() {
@@ -384,6 +476,7 @@ impl Store for SqliteStore {
                 encode_binding(consumed)
             ],
         )?;
+        write_values(&tx, instance, stored_version, &fire.writes)?;
         for entry in &entries {
             insert_entry(&tx, entry)?;
         }
@@ -435,6 +528,7 @@ impl Store for SqliteStore {
     fn answer(
         &mut self,
         net: &Net,
+        schema: &DataSchema,
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
@@ -444,7 +538,7 @@ impl Store for SqliteStore {
         }
         let tx = begin(&mut self.conn)?;
         let current = read_entry(&tx, entry)?;
-        let (place, time, outcome) = answered_by(&current, answer)?;
+        let (place, time, outcome) = answered_by(&current, &answer)?;
         let row = read_instance(&tx, entry.instance)?;
         let (mut marking, _) = read_marking(&tx, net, &row)?;
         let write = marking.write_inbox(net, place, time)?;
@@ -452,7 +546,16 @@ impl Store for SqliteStore {
         let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
         let stored_version = to_stored(new_version)?;
         let key = entry_key(entry)?;
-        // STORE-010: token, journal record, version and the closing of the entry in one transaction.
+        let no_values = Data::new();
+        let (values, results) = match (&answer, &current.kind) {
+            (Answer::Result { values, .. }, EntryKind::Effect(effect)) => {
+                (values, Some(&effect.results))
+            }
+            _ => (&no_values, None),
+        };
+        let data = read_data(&tx, row.stored_id)?;
+        check_writes(schema, &data, values, results).map_err(StoreError::Data)?;
+        // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
         tx.execute(
             "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -477,13 +580,14 @@ impl Store for SqliteStore {
                 key.2
             ],
         )?;
+        write_values(&tx, row.stored_id, stored_version, values)?;
         set_version(&tx, &row, stored_version, marking.next_id())?;
         // The conditional close: `answered_by` has checked the same conditions on the row read above.
-        let attempt = match (&current.kind, answer) {
+        let attempt = match (&current.kind, &answer) {
             (
                 EntryKind::Effect(_),
                 Answer::Result { attempt, .. } | Answer::Failure { attempt, .. },
-            ) => Some(i64::from(attempt)),
+            ) => Some(i64::from(*attempt)),
             _ => None,
         };
         let closed = tx.execute(
@@ -685,7 +789,58 @@ fn read_entries(
     let rows = stmt
         .query_map(params, |r| Ok(EntryRow::read(r)))?
         .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(|r| r?.decode()).collect()
+    let mut entries = rows
+        .into_iter()
+        .map(|r| r?.decode())
+        .collect::<Result<Vec<_>, _>>()?;
+    for entry in &mut entries {
+        if let EntryKind::Effect(effect) = &mut entry.kind {
+            read_entry_variables(conn, entry.id, effect)?;
+        }
+    }
+    Ok(entries)
+}
+
+/// Reads the input and result variables of the effect entry `id` into `effect`.
+fn read_entry_variables(
+    conn: &Connection,
+    id: OutboxId,
+    effect: &mut Effect,
+) -> Result<(), StoreError> {
+    let key = entry_key(id)?;
+    let mut stmt = conn.prepare(
+        "SELECT role, name, type, value FROM outbox_variable
+         WHERE instance = ?1 AND position = ?2 AND idx = ?3 ORDER BY role, name",
+    )?;
+    let rows = stmt
+        .query_map(params![key.0, key.1, key.2], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, SqlValue>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (role, name, ty, value) in rows {
+        match (role.as_str(), ty, value) {
+            ("input", None, SqlValue::Null) => {
+                effect.inputs.insert(name, None);
+            }
+            ("input", Some(ty), value) => {
+                effect.inputs.insert(name, Some(decode_value(&ty, value)?));
+            }
+            ("result", None, SqlValue::Null) => {
+                effect.results.insert(name);
+            }
+            _ => {
+                return Err(StoreError::Corrupt(format!(
+                    "variable {name:?} of outbox entry {id} is malformed"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An outbox row as stored.
@@ -777,6 +932,9 @@ impl EntryRow {
                     lease_duration: unsigned(duration, "lease duration")?,
                     attempt,
                     expiry,
+                    // Read separately, from `outbox_variable`.
+                    inputs: BTreeMap::new(),
+                    results: BTreeSet::new(),
                 })
             }
             _ => return Err(corrupt()),
@@ -804,26 +962,148 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                 to_stored(*deadline)?
             ],
         )?,
-        EntryKind::Effect(e) => conn.execute(
-            "INSERT INTO outbox (instance, position, idx, kind, state, handler, result_place, failure_place,
-                                 attempt_limit, lease_duration, attempt, expiry)
-             VALUES (?1, ?2, ?3, 'effect', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                key.0,
-                key.1,
-                key.2,
-                state,
-                e.handler,
-                to_stored(e.result_place as u64)?,
-                to_stored(e.failure_place as u64)?,
-                i64::from(e.attempt_limit),
-                to_stored(e.lease_duration)?,
-                i64::from(e.attempt),
-                e.expiry.map(to_stored).transpose()?
-            ],
-        )?,
+        EntryKind::Effect(e) => {
+            conn.execute(
+                "INSERT INTO outbox (instance, position, idx, kind, state, handler, result_place, failure_place,
+                                     attempt_limit, lease_duration, attempt, expiry)
+                 VALUES (?1, ?2, ?3, 'effect', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    key.0,
+                    key.1,
+                    key.2,
+                    state,
+                    e.handler,
+                    to_stored(e.result_place as u64)?,
+                    to_stored(e.failure_place as u64)?,
+                    i64::from(e.attempt_limit),
+                    to_stored(e.lease_duration)?,
+                    i64::from(e.attempt),
+                    e.expiry.map(to_stored).transpose()?
+                ],
+            )?;
+            let mut insert = conn.prepare(
+                "INSERT INTO outbox_variable (instance, position, idx, role, name, type, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (name, value) in &e.inputs {
+                let (ty, value) = match value {
+                    Some(v) => {
+                        let (ty, value) = encode_value(v);
+                        (Some(ty), value)
+                    }
+                    None => (None, SqlValue::Null),
+                };
+                insert.execute(params![key.0, key.1, key.2, "input", name, ty, value])?;
+            }
+            for name in &e.results {
+                insert.execute(params![
+                    key.0,
+                    key.1,
+                    key.2,
+                    "result",
+                    name,
+                    None::<&str>,
+                    SqlValue::Null
+                ])?;
+            }
+            1
+        }
     };
     Ok(())
+}
+
+// ---- Instance data ----
+
+/// The instance data of the instance stored as `instance`.
+fn read_data(conn: &Connection, instance: i64) -> Result<Data, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT name, type, value FROM variable WHERE instance = ?1 ORDER BY name")?;
+    let rows = stmt
+        .query_map([instance], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, SqlValue>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(name, ty, value)| Ok((name, decode_value(&ty, value)?)))
+        .collect()
+}
+
+/// The values of the journal records of the instance stored as `instance`, by stored `seq`.
+fn read_journal_values(
+    conn: &Connection,
+    instance: i64,
+) -> Result<BTreeMap<i64, Data>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, name, type, value FROM journal_value WHERE instance = ?1 ORDER BY seq, name",
+    )?;
+    let rows = stmt
+        .query_map([instance], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, SqlValue>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values: BTreeMap<i64, Data> = BTreeMap::new();
+    for (seq, name, ty, value) in rows {
+        values
+            .entry(seq)
+            .or_default()
+            .insert(name, decode_value(&ty, value)?);
+    }
+    Ok(values)
+}
+
+/// Writes `values` into the instance data of the instance stored as `instance` and records them with its journal
+/// record `seq`, which must exist already.
+fn write_values(
+    conn: &Connection,
+    instance: i64,
+    seq: i64,
+    values: &Data,
+) -> Result<(), StoreError> {
+    let mut upsert = conn.prepare(
+        "INSERT INTO variable (instance, name, type, value) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (instance, name) DO UPDATE SET type = excluded.type, value = excluded.value",
+    )?;
+    let mut record = conn.prepare(
+        "INSERT INTO journal_value (instance, seq, name, type, value) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (name, value) in values {
+        let (ty, value) = encode_value(value);
+        upsert.execute(params![instance, name, ty, value])?;
+        record.execute(params![instance, seq, name, ty, value])?;
+    }
+    Ok(())
+}
+
+/// The stored form of a value: its type name and the SQLite value.
+fn encode_value(v: &Value) -> (&'static str, SqlValue) {
+    match v {
+        Value::Bool(b) => ("bool", SqlValue::Integer(i64::from(*b))),
+        Value::Int(i) => ("int", SqlValue::Integer(*i)),
+        Value::Text(t) => ("text", SqlValue::Text(t.clone())),
+        Value::Bytes(b) => ("bytes", SqlValue::Blob(b.clone())),
+    }
+}
+
+fn decode_value(ty: &str, value: SqlValue) -> Result<Value, StoreError> {
+    match (ty, value) {
+        ("bool", SqlValue::Integer(0)) => Ok(Value::Bool(false)),
+        ("bool", SqlValue::Integer(1)) => Ok(Value::Bool(true)),
+        ("int", SqlValue::Integer(i)) => Ok(Value::Int(i)),
+        ("text", SqlValue::Text(t)) => Ok(Value::Text(t)),
+        ("bytes", SqlValue::Blob(b)) => Ok(Value::Bytes(b)),
+        (ty, value) => Err(StoreError::Corrupt(format!(
+            "value {value:?} of type {ty:?}"
+        ))),
+    }
 }
 
 fn encode_outcome(outcome: Outcome) -> &'static str {
@@ -871,19 +1151,45 @@ fn attempt_of(v: i64) -> Result<Attempt, StoreError> {
 // conditional updates above enforce the same conditions once more. The model store has its own version of these
 // rules, so that the differential tests compare two independent implementations.
 
+/// The instance data as a firing's effects see them: `above` (the writes of the firing) over `below` (the data the
+/// firing read).
+struct Overlay<'a> {
+    below: &'a Data,
+    above: &'a Data,
+}
+
+impl Overlay<'_> {
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.above.get(name).or_else(|| self.below.get(name))
+    }
+}
+
 /// The outbox entries that a firing of instance `id`, producing version `position`, creates from its outputs: one per
-/// output, open, effects at attempt 0. `effects` holds one spec per effect output, in order.
+/// output, open, effects at attempt 0 with the copy of their inputs from `data` (FIRE-010). `effects` holds one spec
+/// per effect output, in order, and names only variables that `schema` declares.
 fn new_entries(
     id: InstanceId,
     position: Version,
     outputs: &[Output],
     effects: &[EffectSpec],
+    schema: &DataSchema,
+    data: &Overlay<'_>,
 ) -> Result<Vec<OutboxEntry>, StoreError> {
     let wanted = outputs
         .iter()
         .filter(|o| matches!(o, Output::Effect { .. }))
         .count();
-    if wanted != effects.len() || effects.iter().any(|s| s.attempt_limit == 0) {
+    let undeclared = |s: &EffectSpec| {
+        s.inputs
+            .iter()
+            .chain(&s.results)
+            .any(|n| !schema.variables.contains_key(n))
+    };
+    if wanted != effects.len()
+        || effects
+            .iter()
+            .any(|s| s.attempt_limit == 0 || undeclared(s))
+    {
         return Err(StoreError::WrongEffects);
     }
     let mut specs = effects.iter();
@@ -905,6 +1211,12 @@ fn new_entries(
                     lease_duration: spec.lease_duration,
                     attempt: 0,
                     expiry: None,
+                    inputs: spec
+                        .inputs
+                        .iter()
+                        .map(|n| (n.clone(), data.get(n).cloned()))
+                        .collect(),
+                    results: spec.results.clone(),
                 };
                 (index, EntryKind::Effect(effect))
             }
@@ -971,7 +1283,7 @@ fn leased(
 /// it is refused.
 fn answered_by(
     entry: &OutboxEntry,
-    answer: Answer,
+    answer: &Answer,
 ) -> Result<(usize, Timestamp, Outcome), StoreError> {
     let open = || match entry.state {
         EntryState::Open => Ok(()),
@@ -982,8 +1294,9 @@ fn answered_by(
             open()?;
             Ok((*place, *deadline, Outcome::Fired))
         }
-        (EntryKind::Effect(effect), Answer::Result { attempt, time })
+        (EntryKind::Effect(effect), Answer::Result { attempt, time, .. })
         | (EntryKind::Effect(effect), Answer::Failure { attempt, time }) => {
+            let (attempt, time) = (*attempt, *time);
             open()?;
             if effect.attempt == 0 {
                 return Err(StoreError::NoAttempt(entry.id));
@@ -1004,6 +1317,39 @@ fn answered_by(
         }
         _ => Err(StoreError::WrongKind(entry.id)),
     }
+}
+
+/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for an effect result, `results` are
+/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes.
+fn check_writes(
+    schema: &DataSchema,
+    data: &Data,
+    writes: &Data,
+    results: Option<&BTreeSet<String>>,
+) -> Result<(), DataError> {
+    let mut total: usize = data.values().map(Value::size).sum();
+    for (name, value) in writes {
+        if let Some(results) = results
+            && !results.contains(name)
+        {
+            return Err(DataError::NotResult(name.clone()));
+        }
+        let declared: Type = *schema
+            .variables
+            .get(name)
+            .ok_or_else(|| DataError::Undeclared(name.clone()))?;
+        if declared != value.ty() {
+            return Err(DataError::WrongType(name.clone()));
+        }
+        if value.size() > schema.limits.value {
+            return Err(DataError::TooLarge(name.clone()));
+        }
+        total = total - data.get(name).map_or(0, Value::size) + value.size();
+    }
+    if !writes.is_empty() && total > schema.limits.instance {
+        return Err(DataError::InstanceTooLarge);
+    }
+    Ok(())
 }
 
 // ---- Encoding of counts and bindings ----

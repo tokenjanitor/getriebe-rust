@@ -77,6 +77,18 @@ The named, typed variables of a process instance, declared by its net version. F
 write them; the journal records the written values.
 _Avoid_: Process variables, payload, context
 
+**Data schema**:
+The variables that a net version declares for its instance data, each with its type, together with the limits that
+every write is checked against.
+
+**Input variable**:
+A variable of the instance data that an effect request names; the outbox entry keeps a copy of its value, taken after
+the writes of the firing, and every attempt of the effect receives that copy.
+
+**Result variable**:
+A variable of the instance data that an effect request names for its result; accepting the result writes its values
+into these variables and no others.
+
 **Data function**:
 The deterministic function of a transition, outside the net core, that computes the writes of a firing from the
 instance data, without a clock or input and output.

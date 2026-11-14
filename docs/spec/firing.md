@@ -41,7 +41,8 @@ the token and the instance data completely.
 - **FIRE-010** The inputs of an effect are a copy of the instance data variables that its request names, taken after
   the writes of the firing and stored in the outbox entry. Every attempt of the effect receives the same inputs.
 - **FIRE-011** The transaction that accepts the result of an effect writes the result values into the instance data,
-  under the variable names that the request declares, and the token into the result place; the journal record of the
+  under result variables that the request declares (a result may leave some of them unset), and the token into the
+  result place; the journal record of the
   token holds the values. A result whose values fail the check of DATA-002 is dropped like the result of a stale
   attempt. When the last attempt expires, a failure token without data enters the failure place instead.
 
