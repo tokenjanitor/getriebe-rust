@@ -38,6 +38,10 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox places
   ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
   also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
+- **Server** (crate `statur-server`, planned): runs the engine as its own process with an HTTP API, remote handlers
+  and operation tools; it adds no engine logic of its own ([ADR 0009](adr/0009-standalone-server.md),
+  [server.md](server.md)).
+
 
 ## Deployment and execution
 

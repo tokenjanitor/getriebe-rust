@@ -60,6 +60,11 @@ _Avoid_: Due date, expiry (used for leases)
 A description in BPMN 2.0 terms, translated into a net when it is deployed. Names in the net stay traceable to the model.
 _Avoid_: Workflow definition, template
 
+**Bundle**:
+The process models that are compiled and deployed together, as one unit. Calls between processes are resolved inside a
+bundle.
+_Avoid_: Package
+
 **Process instance**:
 One execution of a process model.
 _Avoid_: Case, job
@@ -167,8 +172,13 @@ The rows written in a firing's transaction that describe external effects to run
 _Avoid_: Queue, event table
 
 **Outbox entry**:
-One row of the outbox: an effect or a timer (later a message) with its id, state, inbox places and, for an effect, its
-inputs, attempt and lease.
+One row of the outbox: an effect, a timer or a user task (later a message) with its id, state, inbox places and, for an
+effect, its inputs, attempt and lease.
+
+**User task entry**:
+The outbox entry of a task that a person carries out. It has no attempts and no lease and is open until its result
+token closes it. Who claimed it is not part of the entry; the worklist of the server keeps that.
+_Avoid_: Work item, human effect
 
 **Effect**:
 Work outside the engine that a firing requests through the outbox. An effect has a stable id, and its result returns as a token in an inbox place.
@@ -263,9 +273,13 @@ failure token.
 _Avoid_: Dispatcher, worker (alone)
 
 **Handler**:
-The code that carries out an effect, called by the shell in the same process through a trait. It may run long, hang,
-or report late or twice.
+The code that carries out an effect: called by the shell in the same process through a trait, or a remote handler in
+another process. It may run long, hang, or report late or twice.
 _Avoid_: Callback, external worker
+
+**Handler slot**:
+The room for one attempt with a handler in the effect worker: a lease is written only while a slot is free, and a slot
+is held from the lease until the handler call has returned. In the pull mode an open ask takes its place.
 
 **Timer service**:
 The part of the shell that waits for deadlines, given the time of the injected clock, and writes timer tokens.
@@ -280,3 +294,33 @@ _Avoid_: Wall clock, system time (the system clock is one injected clock among o
 **Protocol model**:
 An abstract model of how shell, store, workers and crashes interact over time, checked by a model checker against the durability and ordering guarantees.
 _Avoid_: Specification (alone), TLA model
+
+### Server
+
+**Remote handler**:
+A handler in another process, in any language, that asks the server for attempts by handler name and reports their
+outcome over the API of the server (ADR 0009).
+_Avoid_: External worker, job worker
+
+**Client key**:
+A key chosen by the client of the server for the start of an instance, so that a repeated request returns the same
+instance. A message uses its message id.
+
+**Event stream**:
+The hints about changes of instances that the server sends as server-sent events. It is fed by the notices of the shell
+and is not a log; the journal is.
+_Avoid_: Log
+
+**User identifier**:
+An opaque string that the caller of the server supplies for the worklist of user tasks. The engine has no user management.
+_Avoid_: User, account
+
+**Pull mode**:
+The mode of the effect worker in which the lease of an attempt is written when a remote handler asks for it, not as
+soon as a handler thread is free.
+_Avoid_: Job queue
+
+**Worklist**:
+The open user task entries as a person sees them, with the performer of the task and the user identifier of whoever has
+claimed it. The server keeps the claims in a table of its own; they are not part of the net, the journal or the protocol model.
+_Avoid_: Task list, inbox
