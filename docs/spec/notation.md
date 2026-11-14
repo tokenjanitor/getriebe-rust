@@ -30,15 +30,18 @@ decide ==> reject                          // default edge
   `lease=duration`. A `receive` task waits for a message like `catch … message` and takes `out=` only.
 - **Gateways.** One node per gateway. Split or join follows from the edges, as in BPMN. A gateway with several
   incoming and several outgoing edges is rejected.
-- **Edges.** `a -> b`, `a -[expr]-> b`, `a ==> b` (default). Edges are evaluated in file order. A split with
-  conditional edges needs a default edge unless the conditions are exhaustive over control data.
+- **Edges.** `a -> b`, `a -[expr]-> b`, `a ==> b` (default). Edges are evaluated in file order. Conditions and
+  defaults belong to the outgoing edges of an `xor` (or `or`) gateway; at a split, every edge has a condition except
+  at most one default. A split with conditional edges needs a default edge unless the conditions are exhaustive over
+  control data.
 - **Sub-processes.** `subprocess id "label"` followed by an indented block with its own `start` and `end`. Edges must
   not cross the block boundary. The block is the scope for scope cancel, event sub-processes and error catching. An
   event sub-process is written `subprocess id event` inside the scope it handles.
-- **Events.** `catch id timer "PT7D"`, `catch id message "payment" [out=amount]`, `throw id message "invoice"`;
-  `start s [message "order"]`; `end e [terminate | error "code" | message "name"]`;
-  `boundary id timer "PT30M" on task_id [nonint]` (interrupting by default), whose outgoing edge is a normal edge. The
-  outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
+- **Events.** `catch id timer "PT7D"`, `catch id message "payment" [out=amount]`,
+  `receive id "label" message "payment" [out=amount]`, `throw id message "invoice"`;
+  `start s message "order"`; `end e terminate`, `end e error "code"`, `end e message "name"`;
+  `boundary id timer "PT30M" on task_id [nonint]` (interrupting unless `nonint`), whose outgoing edge is a normal
+  edge. The outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
 - **Durations.** A subset of ISO 8601: `PnW`, or `PnDTnHnMnS` with any of the parts left out, in whole numbers (for
   example `P7D`, `PT30M`, `P1DT12H`). Years and months are not allowed, since their length depends on the calendar.
 - **Loops and multi-instance.** `[loop while=(expr)]` (compiled to a cycle, TRANS-012; explicit cycles through an
@@ -51,30 +54,64 @@ decide ==> reject                          // default edge
   is copied into the variable of the same name of the called process, each `out` variable back; both must be declared
   on both sides with the same type. The called process is in the same deployment. A cycle of calls is an error. An
   embedded sub-process sees the data of its parent directly.
+- **Data.** `data name: type` at the top level of the process; sub-process blocks see the data of their process.
 - **Expressions.** Small, pure and total (DATA-006): comparisons, `and`, `or`, `not`, literals (bool, number, text,
-  enum values); no arithmetic, calls or loops. Types: `bool`, `int` (optionally `int[lo..hi]`), `text`,
-  `enum(a, b, c)`, `list(type)`. Variables marked `control` have a finite domain and are known exactly to the verifier;
-  conditions over other data are treated as a free choice.
+  enum values); no arithmetic, calls or loops. Types: `bool`, `int` (optionally `int[lo..hi]`), `text`, `bytes`,
+  `enum(a, b, c)`, `list(type)`. Enum values are written as names, not as texts: a name that is not a declared
+  variable is a value of the enum it is compared with. `true`, `false`, `and`, `or` and `not` cannot name a variable.
+  Variables marked `control` have a finite domain and are known exactly to the verifier; conditions over other data
+  are treated as a free choice.
 - **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole (TRANS-002).
 
-## Grammar (draft, PEG-style)
+## Grammar
+
+The notation is read line by line. A `//` outside a text starts a comment that runs to the end of the line; empty
+lines and comments are ignored. Lines are indented with spaces. The lines after a `subprocess` line that are indented
+deeper, all by the same amount, form its block; the block ends at the first line indented less. Only expressions are
+nested within a line. A line whose first word is followed by an edge operator is an edge line; any other line starts
+with a keyword.
 
 ```
-file       <- process_decl (data_decl / effects_decl / node / edges / comment)*
-process_decl <- "process" id
-data_decl  <- "data" id ":" type "control"?
-effects_decl <- "effects" (key "=" value)+
-type       <- "bool" / "int" ("[" int ".." int "]")? / "text" / "enum" "(" id ("," id)* ")" / "list" "(" type ")"
-node       <- kind id label? trigger? attrs?
-attrs      <- "[" (key "=" value)+ "]"
-value      <- id ("," id)* / int / duration / "(" expr ")"
-trigger    <- ("timer" / "message" / "terminate" / "error") text?  ("on" id)? "nonint"?
-edges      <- id (edge_op id)+
-edge_op    <- "->" / "-[" expr "]->" / "==>"
-block      <- "subprocess" id label? "event"? INDENT (data_decl / node / edges / comment)* DEDENT
+file         <- process_line (data_line / effects_line / node_line / edge_line)*
+process_line <- "process" id
+data_line    <- "data" id ":" type "control"?                 // top level only
+effects_line <- "effects" attr*                               // top level only
+node_line    <- kind id text? event? ("on" id)? "event"? ("[" attr* "]")?
+edge_line    <- id (edge_op id)+
+edge_op      <- "->" / "-[" expr "]->" / "==>"
+kind         <- "user" / "service" / "script" / "send" / "receive" / "manual" / "rule" / "xor" / "and" / "or"
+              / "eventgw" / "start" / "end" / "subprocess" / "call" / "catch" / "throw" / "boundary"
+event        <- "timer" text / "message" text / "error" text? / "terminate"
+type         <- "bool" / "int" ("[" integer ".." integer "]")? / "text" / "bytes"
+              / "enum" "(" id ("," id)* ")" / "list" "(" type ")"
+attr         <- id ("=" value)?                               // no space around "="
+value        <- "(" expr ")" / word ("," word)*                // spaces may follow a ","
+expr         <- conj ("or" conj)*
+conj         <- neg ("and" neg)*
+neg          <- "not" neg / cmp
+cmp          <- atom (("=" / "!=" / "<=" / "<" / ">=" / ">") atom)?
+atom         <- "true" / "false" / integer / text / id / "(" expr ")"
+id           <- [a-z_] [a-z0-9_]*
+integer      <- "-"? [0-9]+
+text         <- '"' [^"]* '"'                                 // no escapes
+word         <- [^ ,\[\]()="]+
 ```
 
-The grammar is a draft; the parser and the final grammar come with the implementation.
+`event` after the label or id is the trigger of the node; the word `event` at the end marks an event sub-process and
+follows only `subprocess`. The grammar says what is read; which kinds take which event and which attributes is checked
+on the process graph (`E-ATTR`, `E-NOT-YET`):
+
+| Attribute | Value | Allowed on |
+|---|---|---|
+| `handler` | a name of letters, digits, `_`, `.` and `-` | tasks except `receive` |
+| `in` | variables | tasks except `receive`, `call`, `throw`, `end … message` |
+| `out` | variables | tasks, `call`, `catch … message`, `start … message`, `boundary` |
+| `attempts`, `lease` | a whole number of at least 1, a duration | tasks except `receive`, `effects` |
+| `loop`, `while` | no value, a condition; only together | tasks, `call`, `subprocess` |
+| `process` | a process id (required) | `call` |
+| `multi`, `over`, `count` | `parallel` or `sequential`, a variable, a whole number | tasks, `call`, `subprocess` |
+| `wait` | a whole number | `and` |
+| `nonint` | no value | `boundary`, `start` of an event sub-process |
 
 ## Requirements
 
@@ -101,16 +138,20 @@ The grammar is a draft; the parser and the final grammar come with the implement
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Until the model check, the compiler approximates on the graph that tokens do not multiply where the
-  translation needs one token (TRANS-014, TRANS-015). A node that produces several tokens (an `and` split, or a start
-  node or task with several outgoing edges) opens parallel branches. Every path from such a node to an end node of a
-  sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway without passing an `and` join first. Further: a process and every block have exactly one start node, every
-  node except an end node has an outgoing edge, and a node with `loop` has exactly one outgoing edge.
+  translation needs one token (TRANS-014, TRANS-015). A node with several outgoing edges that is not an `xor`, `or` or
+  event-based gateway (an `and` split, a start node, a task, any other node) produces a token on each of them and opens
+  parallel branches. Every path from such a node to an end node of a sub-process block or a called process passes
+  through an `and` join, and no path from it reaches an event-based gateway, or a sub-process or call activity that
+  contains one, without passing an `and` join first. Further: a process and every block have exactly one start node,
+  every node except an end node has an outgoing edge, and a node with `loop` has exactly one outgoing edge.
 
 ## Diagnostic codes
 
 | Code | Rule | Requirement |
 |---|---|---|
+| `E-SYNTAX` | line that does not follow the grammar | LANG-010 |
+| `E-NODE-UNKNOWN` | edge or boundary event names a node that does not exist | LANG-010 |
+| `E-EDGE-COND` | condition or default on an edge that does not leave an `xor` or `or` gateway; an edge of a split with neither; a second default; a default without conditional edges | LANG-005, TRANS-003 |
 | `E-GW-MIXED` | gateway with several incoming and outgoing edges | LANG-004 |
 | `E-XOR-NODEFAULT` | conditional split without default and not exhaustive | LANG-005, TRANS-003 |
 | `E-OR-CYCLE` | inclusive join inside a cycle | TRANS-004 |
@@ -124,8 +165,9 @@ The grammar is a draft; the parser and the final grammar come with the implement
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
+| `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
 | `E-MSG-OUT` | catch nodes of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
-| `E-ATTR` | unknown attribute, or a value of the wrong form | LANG-001 |
+| `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
 | `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task or sub-process | LANG-001 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
@@ -135,5 +177,9 @@ The grammar is a draft; the parser and the final grammar come with the implement
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
+
+`E-OR-CYCLE`, `E-ERROR-NOCATCH`, `E-JOIN-WAIT` and `E-BOUNDARY-HOST` belong to constructs of later milestones and are
+reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A model may produce
+several diagnostics in one run.
 
 A verifier counterexample is a trace of node ids in this notation.

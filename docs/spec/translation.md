@@ -69,9 +69,9 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
 
 ## Later constructs
 
-Constructs of later milestones (inclusive gateway, multi-instance, partial join, boundary events, event
-sub-processes, terminate and error ends, throw events, message start) are rejected by the compiler for now
-(LANG-011). The following apply when they arrive.
+Constructs of later milestones (inclusive gateway, multi-instance with the `list` type, partial join, boundary
+events, event sub-processes, terminate, error and message ends, throw events, message start) are rejected by the
+compiler for now (LANG-011). The following apply when they arrive.
 
 - **TRANS-004** An inclusive join is translated only in acyclic blocks, by dead-path elimination. Otherwise translation
   fails with a compile error.
