@@ -117,8 +117,8 @@ pub enum Notice {
         id: Option<InstanceId>,
         error: StoreError,
     },
-    /// The store refused the token that answers outbox entry `entry` with `error`; the entry is not tried again until
-    /// the engine restarts.
+    /// The store refused a token that the shell wrote to answer outbox entry `entry`, with `error`; the entry is not
+    /// tried again until the engine restarts.
     AnswerRefused { entry: OutboxId, error: StoreError },
     /// The instance is complete (FIRE-008).
     Completed(InstanceId),
@@ -136,6 +136,13 @@ pub enum Event {
     /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
     /// or the timer service. CONC-009
     Closed(OutboxId),
+    /// The store refused a token that the shell wrote to answer outbox entry `entry` (a timer token, say), with
+    /// `error`. The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
+    /// gets no hint, since nothing changed.
+    AnswerRefused {
+        entry: OutboxId,
+        error: StoreError,
+    },
     /// The answer to `Command::Read`.
     Prepared {
         id: InstanceId,
@@ -250,6 +257,10 @@ impl Machine {
                 self.wake(entry.instance);
                 self.outbox.close(entry);
             }
+            Event::AnswerRefused { entry, error } => {
+                self.outbox.close(entry);
+                out.push(Command::Notify(Notice::AnswerRefused { entry, error }));
+            }
             Event::Prepared { id, result } => self.prepared(id, result, &mut out),
             Event::Fired { id, result } => self.fired(id, result, &mut out),
             Event::Scanned(result) => {
@@ -284,10 +295,6 @@ impl Machine {
             ),
             // No new token while draining: a shutdown finishes what is under way and starts nothing.
             Event::Timers(timers::Event::Now(_)) if self.state != State::Running => {}
-            Event::Timers(timers::Event::Refused { entry, error }) => {
-                self.outbox.timers.close(entry);
-                out.push(Command::Notify(Notice::AnswerRefused { entry, error }));
-            }
             Event::Timers(e) => out.extend(
                 self.outbox
                     .timers

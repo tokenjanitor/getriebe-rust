@@ -369,17 +369,17 @@ impl Harness {
                     .fire(&self.net, &self.description.schema, *id, fire),
             },
             Command::Scan => Event::Scanned(read::scan(&mut self.store, &self.net, false)),
-            // As the engine does: an accepted token or an entry closed already closes it in the machine.
+            // As the engine does: an accepted token closes the entry in the machine, a refused one drops it.
             Command::Outbox(outbox::Command::Timers(timers::Command::Answer(entry))) => {
                 match self
                     .store
                     .answer(&self.net, &self.description.schema, *entry, Answer::Timer)
                 {
-                    Ok(_) | Err(StoreError::EntryClosed(_)) => Event::Closed(*entry),
-                    Err(error) => Event::Timers(timers::Event::Refused {
+                    Ok(_) => Event::Closed(*entry),
+                    Err(error) => Event::AnswerRefused {
                         entry: *entry,
                         error,
-                    }),
+                    },
                 }
             }
             Command::Outbox(_) | Command::Notify(_) => unreachable!("not carried out here"),

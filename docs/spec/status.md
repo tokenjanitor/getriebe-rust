@@ -22,7 +22,7 @@ names is checked in review.
 | CONC-008 | concurrency.md | open | crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-009 | concurrency.md | open | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::quiescent |
 | CONC-010 | concurrency.md | open | models/quint/protocol.qnt::EffectHandedOutBeforeFailure |
-| TIME-001 | concurrency.md | tested | crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::TimerNotEarly |
+| TIME-001 | concurrency.md | open | crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::TimerNotEarly |
 | TIME-002 | concurrency.md | tested | crates/statur-shell/tests/timers.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::TimerNotEarly |
 | TIME-003 | concurrency.md | open | crates/statur-shell/tests/timers.rs, crates/statur-store/tests/driver.rs |
 | FIRE-001 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs, models/quint/protocol.qnt::FiringsFormChain |

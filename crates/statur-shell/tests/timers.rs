@@ -100,10 +100,11 @@ fn a_timer_token_is_written_once() {
     assert_eq!(h.completed(), vec![id]);
 }
 
-// TIME-002, STORE-010: a timer token that the store finds answered already (here by a write outside the shell)
-// closes the entry in the machine and wakes the instance, without a second token.
+// TIME-002, STORE-010: a timer token that the store finds answered already (here by a write outside the shell) is
+// refused and reported; the entry leaves the timer service, no second token is written, and the instance gets no
+// hint, since nothing changed.
 #[test]
-fn an_entry_closed_already_is_closed_once() {
+fn an_entry_closed_already_is_not_answered_again() {
     let mut h = harness(timed(100));
     let id = h.create(&[1, 0]);
     h.run(100);
@@ -120,8 +121,14 @@ fn an_entry_closed_already_is_closed_once() {
     assert!(h.clock(100));
     h.run(100);
     assert_eq!(inbox_records(&mut h.store, id), vec![(T_FIRED, 100, entry)]);
-    assert_eq!(h.completed(), vec![id]);
+    assert!(matches!(
+        h.notices.last(),
+        Some(Notice::AnswerRefused { entry: e, error: StoreError::EntryClosed(_) }) if *e == entry
+    ));
+    assert!(!h.machine.has_hint(id));
+    assert!(h.completed().is_empty());
     assert!(h.machine.is_idle());
+    assert_eq!(h.machine.outbox().timers.answering().count(), 0);
 }
 
 // TIME-002, FIRE-006, CONC-009: after a crash every open timer is taken up again by the scan at start, and its token
@@ -221,10 +228,10 @@ fn a_refused_timer_token_is_reported() {
     let entry = entry_at(id, 1);
     assert!(h.clock(100));
     h.pending.clear();
-    h.event(Event::Timers(timers::Event::Refused {
+    h.event(Event::AnswerRefused {
         entry,
         error: StoreError::IdsExhausted,
-    }));
+    });
     assert!(matches!(
         h.notices.last(),
         Some(Notice::AnswerRefused { entry: e, error: StoreError::IdsExhausted }) if *e == entry
@@ -235,9 +242,6 @@ fn a_refused_timer_token_is_reported() {
     assert!(h.pending_answers().is_empty());
 }
 
-// TIME-001: the firing path cannot receive the clock. Its functions and the state machine take no clock: these
-// signatures are their whole interface, and a clock added to any of them fails to compile here. The net core cannot
-// name the trait at all, because it does not depend on the shell.
 /// The type of [`read::prepare`] on a reading connection.
 type Prepare = fn(
     &mut Reader,
@@ -248,6 +252,9 @@ type Prepare = fn(
     Option<&Refused>,
 ) -> Result<Prepared, StoreError>;
 
+// TIME-001: the state machine and the functions of the firing workers take no clock parameter: a clock added to any
+// of these signatures fails to compile here. (It does not stop code from reading the system time on its own; that is
+// left to review.) The net core cannot name the trait at all, because it does not depend on the shell.
 #[test]
 fn the_firing_path_takes_no_clock() {
     let _start: fn(machine::Config, Scan) -> (Machine, Vec<Command>) = Machine::start;
@@ -363,6 +370,13 @@ fn the_engine_writes_a_timer_token_at_its_deadline() {
     clock.set(1_249);
     engine.wait_idle().unwrap();
     assert_eq!(notices.try_iter().count(), 0, "nothing before the deadline");
+    // Only the timer service writes timer tokens: the store knows no clock and would take one now.
+    assert!(matches!(
+        engine.answer(entry_at(id, 1), statur_store::Answer::Timer),
+        Err(StoreError::WrongKind(_))
+    ));
+    engine.wait_idle().unwrap();
+    assert_eq!(notices.try_iter().count(), 0);
     clock.set(1_250);
     engine.wait_idle().unwrap();
     assert_eq!(completed(&notices), vec![id]);

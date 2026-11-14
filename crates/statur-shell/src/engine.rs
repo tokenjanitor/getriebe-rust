@@ -188,10 +188,13 @@ impl<S> Engine<S> {
     }
 
     /// Writes the token `answer` for outbox entry `entry` (STORE-010) and wakes its instance: the token may enable a
-    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). The timer service
-    /// writes its tokens the same way from the machine thread, without waiting. Returns the accepted token after the
-    /// commit.
+    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). Returns the accepted
+    /// token after the commit. A timer token is refused with `WrongKind`: only the timer service writes those, from the
+    /// machine thread, because the store knows no clock and would accept one before its deadline (TIME-002).
     pub fn answer(&self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        if matches!(answer, Answer::Timer) {
+            return Err(StoreError::WrongKind(entry));
+        }
         let write = Write::Answer {
             net: Arc::clone(&self.net),
             schema: Arc::clone(&self.schema),
@@ -411,9 +414,10 @@ impl Driver {
     }
 }
 
-/// Carries the reply of the store thread to a timer token back to the machine thread (TIME-002). An accepted token,
-/// or an entry found closed already, closes the entry in the machine and wakes its instance (CONC-009). Dropped
-/// without a reply, it reports that the store thread has stopped (STORE-005).
+/// Carries the reply of the store thread to a timer token back to the machine thread (TIME-002). An accepted token
+/// closes the entry in the machine and wakes its instance (CONC-009); a refusal drops the entry without a hint (an
+/// entry found closed already would mean another writer, and a hint could report a completed instance twice).
+/// Dropped without a reply, it reports that the store thread has stopped (STORE-005).
 struct TimerRespond {
     events: Sender<Input>,
     entry: OutboxId,
@@ -424,13 +428,13 @@ impl TimerRespond {
     fn send(mut self, result: Result<Reply, StoreError>) {
         self.sent = true;
         let event = match result {
-            Ok(Reply::Accepted(_)) | Err(StoreError::EntryClosed(_)) => Event::Closed(self.entry),
+            Ok(Reply::Accepted(_)) => Event::Closed(self.entry),
             Ok(other) => unreachable!("a timer token replied {other:?}"),
             Err(StoreError::Stopped | StoreError::CommitFailed(_)) => Event::StoreStopped,
-            Err(error) => Event::Timers(timers::Event::Refused {
+            Err(error) => Event::AnswerRefused {
                 entry: self.entry,
                 error,
-            }),
+            },
         };
         let _ = self.events.send(Input::Event(event));
     }

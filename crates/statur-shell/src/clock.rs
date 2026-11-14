@@ -1,10 +1,10 @@
 //! The injected clock (TIME-001): the only source of time in the shell.
 //!
-//! The engine takes a clock when it starts and reads it in three places only: for the timer service, for the
-//! transactions that need a time (the start of an instance, TIME-003), and for leases. The state machine, the firing
-//! workers and the net core never see it: none of them holds a [`Clock`] or takes one as an argument, and the net core
-//! cannot name the trait at all, because it does not depend on the shell. A firing therefore cannot read the time; the
-//! time a firing works with comes from the timestamps of the tokens it consumes (NET-008).
+//! The engine takes a clock when it starts. So far it reads it in two places: for the timer service, and for the
+//! start of an instance (TIME-003); leases and the time of result and failure tokens will be read from it too, by the
+//! effect worker. The state machine, the firing workers and the net core never see it: none of them holds a [`Clock`]
+//! or takes one as an argument, and the net core cannot name the trait at all, because it does not depend on the
+//! shell. The time a firing works with comes from the timestamps of the tokens it consumes (NET-008).
 //!
 //! Times are milliseconds. [`SystemClock`] counts them from the Unix epoch; [`TestClock`] is set by hand, so that a
 //! test decides when a deadline is reached.

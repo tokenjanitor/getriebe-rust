@@ -12,19 +12,19 @@
 //! time the engine was down (TIME-002). The store writes the token and closes the entry in one transaction, only if
 //! the entry is still open (STORE-010). The service asks for the token of an entry once; after the commit the machine
 //! gets `Event::Closed` for the entry, which wakes the instance and drops the entry here, and after a refusal
-//! [`Event::Refused`]. A token whose commit is lost in a crash is asked for again after the restart, because the scan
-//! finds the entry still open.
+//! `Event::AnswerRefused`, which drops it too. A token whose commit is lost in a crash is asked for again after the
+//! restart, because the scan finds the entry still open. Only the timer service writes timer tokens: `Engine::answer`
+//! refuses them, since the store knows no clock and would accept one before its deadline.
 
 use statur_core::net::Timestamp;
-use statur_store::{OutboxId, StoreError};
+use statur_store::OutboxId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the timer service asks the driver to do.
 #[derive(Debug)]
 pub enum Command {
     /// Write the timer token of entry `id` (`Answer::Timer`), which closes the entry. After the commit the machine
-    /// must get `Event::Closed(id)`, also if the store finds the entry closed already; after another refusal
-    /// [`Event::Refused`].
+    /// must get `Event::Closed(id)`; after a refusal, `Event::AnswerRefused`.
     Answer(OutboxId),
     /// Tell the timer service the time ([`Event::Now`]) once the clock reaches `at`. Of several requests not yet
     /// served, the earliest counts. The driver may also tell it earlier or later; it never asks for a token early.
@@ -36,9 +36,6 @@ pub enum Command {
 pub enum Event {
     /// The time of the clock of the engine (TIME-001).
     Now(Timestamp),
-    /// The store refused the token of entry `entry` with `error` (other than a closed entry or a stop of the store).
-    /// The entry is dropped here and not tried again until the engine restarts; the machine reports the refusal.
-    Refused { entry: OutboxId, error: StoreError },
 }
 
 /// An open timer entry: its inbox place and its deadline (NET-008).
@@ -68,38 +65,31 @@ impl Timers {
         vec![Command::WakeAt(timer.deadline)]
     }
 
-    /// Drops entry `id`, which a token has closed.
+    /// Drops entry `id`, which a token has closed or whose token the store refused.
     pub fn close(&mut self, id: OutboxId) {
         self.waiting.remove(&id);
         self.answering.remove(&id);
     }
 
     pub fn handle(&mut self, event: Event) -> Vec<Command> {
-        match event {
-            Event::Now(now) => {
-                // TIME-002: not before the deadline, and once.
-                let due: Vec<OutboxId> = self
-                    .waiting
-                    .iter()
-                    .filter(|(_, t)| t.deadline <= now)
-                    .map(|(&id, _)| id)
-                    .collect();
-                let mut out = Vec::new();
-                for id in due {
-                    self.waiting.remove(&id);
-                    self.answering.insert(id);
-                    out.push(Command::Answer(id));
-                }
-                if let Some(next) = self.next_deadline() {
-                    out.push(Command::WakeAt(next));
-                }
-                out
-            }
-            Event::Refused { entry, .. } => {
-                self.close(entry);
-                Vec::new()
-            }
+        let Event::Now(now) = event;
+        // TIME-002: not before the deadline, and once.
+        let due: Vec<OutboxId> = self
+            .waiting
+            .iter()
+            .filter(|(_, t)| t.deadline <= now)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut out = Vec::new();
+        for id in due {
+            self.waiting.remove(&id);
+            self.answering.insert(id);
+            out.push(Command::Answer(id));
         }
+        if let Some(next) = self.next_deadline() {
+            out.push(Command::WakeAt(next));
+        }
+        out
     }
 
     /// The earliest deadline it waits for.
