@@ -45,3 +45,8 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **`Engine::wait_idle` has no timeout.** A defect in the shell that leaves an instance under way makes an engine test
   hang instead of fail. Reproduce it with the harness in `crates/statur-shell/tests/common`, which drives the state
   machine step by step over the model store.
+- **The harness keeps the effect worker apart.** In `crates/statur-shell/tests/common`, the writes of the effect worker
+  wait in `Harness::effects` and the attempts it hands out land in `Harness::calls`; `step` carries out only the other
+  commands, `step_effect` one write, and `run` both. `set_time` moves `Harness::now` (the time of the effect worker's
+  writes) and tells both the effect worker and the timer service; `clock` tells only the timer service and leaves
+  `now` alone.

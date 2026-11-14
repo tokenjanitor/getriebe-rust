@@ -32,7 +32,7 @@
 //! continues.
 
 use crate::choice::Refused;
-use crate::effects;
+use crate::effects::{self, Effects};
 use crate::outbox::{self, Outbox};
 use crate::timers;
 use statur_store::{Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, StoreError, Version};
@@ -45,6 +45,8 @@ pub struct Config {
     pub workers: usize,
     /// The most consecutive firings of one instance in a turn (CONC-005); 0 counts as 1.
     pub turn: usize,
+    /// The configuration of the effect worker.
+    pub effects: effects::Config,
 }
 
 impl Default for Config {
@@ -52,6 +54,7 @@ impl Default for Config {
         Config {
             workers: 4,
             turn: 16,
+            effects: effects::Config::default(),
         }
     }
 }
@@ -117,13 +120,15 @@ pub enum Notice {
         id: Option<InstanceId>,
         error: StoreError,
     },
-    /// The store refused a token that the shell wrote to answer outbox entry `entry`, with `error`; the entry is not
-    /// tried again until the engine restarts.
+    /// The store refused a timer token for outbox entry `entry`, with `error`; the entry is not tried again until the
+    /// engine restarts. The effect worker tells its refusals as `Notice::Effect`.
     AnswerRefused { entry: OutboxId, error: StoreError },
     /// The instance is complete (FIRE-008).
     Completed(InstanceId),
     /// The store thread has stopped, and so has the machine (STORE-005).
     Stopped,
+    /// What the effect worker tells.
+    Effect(effects::Notice),
 }
 
 /// An event for the machine.
@@ -136,8 +141,8 @@ pub enum Event {
     /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
     /// or the timer service. CONC-009
     Closed(OutboxId),
-    /// The store refused a token that the shell wrote to answer outbox entry `entry` (a timer token, say), with
-    /// `error`. The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
+    /// The store refused a timer token for outbox entry `entry`, with `error` (the effect worker takes the replies to
+    /// its own tokens through `effects::Event::Answered`). The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
     /// gets no hint, since nothing changed.
     AnswerRefused {
         entry: OutboxId,
@@ -229,6 +234,7 @@ impl Machine {
             config: Config {
                 workers: config.workers.max(1),
                 turn: config.turn.max(1),
+                effects: config.effects,
             },
             state: State::Running,
             queue: VecDeque::new(),
@@ -237,7 +243,10 @@ impl Machine {
             last: BTreeMap::new(),
             refused: BTreeMap::new(),
             scanning: false,
-            outbox: Outbox::default(),
+            outbox: Outbox {
+                effects: Effects::new(config.effects),
+                timers: Default::default(),
+            },
         };
         let mut out = Vec::new();
         machine.scanned(scan, &mut out);
@@ -285,6 +294,7 @@ impl Machine {
             Event::Shutdown => {
                 self.state = State::Draining;
                 self.queue.clear();
+                self.outbox.effects.drain();
             }
             Event::Effects(e) => out.extend(
                 self.outbox

@@ -185,6 +185,12 @@ _Avoid_: Worker (alone, ambiguous with a handler)
 The consecutive firings of one instance that a firing worker runs before the instance goes to the back of the queue: at most a configured number, so that instances take turns.
 _Avoid_: Quantum, time slice
 
+**Effect worker**:
+The part of the shell that carries out the open effect entries: it writes the lease of each attempt, hands the attempt
+to its handler once the lease has committed, watches the lease, and writes the result or, after the last attempt, the
+failure token.
+_Avoid_: Dispatcher, worker (alone)
+
 **Handler**:
 The code that carries out an effect, called by the shell in the same process through a trait. It may run long, hang,
 or report late or twice.

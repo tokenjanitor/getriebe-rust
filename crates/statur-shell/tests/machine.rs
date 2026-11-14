@@ -11,7 +11,11 @@ use statur_store::{DataError, ModelStore, Store, StoreError, Value};
 use std::collections::BTreeMap;
 
 fn config(workers: usize, turn: usize) -> Config {
-    Config { workers, turn }
+    Config {
+        workers,
+        turn,
+        ..Config::default()
+    }
 }
 
 fn plain() -> Description {

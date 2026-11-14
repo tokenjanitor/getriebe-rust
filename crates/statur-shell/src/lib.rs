@@ -10,7 +10,8 @@
 //! - `choice`: the deterministic, weakly fair choice of the next firing of an instance;
 //! - `read`: what a firing worker reads: an instance, to prepare its firing, and the scans;
 //! - `outbox`: the open outbox entries, handed by kind to the effect worker and the timer service;
-//! - `effects`: the effect worker;
+//! - `effects`: the effect worker: leases, attempts, reports, results and failure tokens;
+//! - `handler`: the handlers of effects in the same process, the pool of threads that calls them, and a fake for tests;
 //! - `timers`: the timer service;
 //! - `engine`: the driver on threads and channels: the engine.
 
@@ -18,11 +19,12 @@ pub mod choice;
 pub mod clock;
 pub mod effects;
 pub mod engine;
+pub mod handler;
 pub mod machine;
 pub mod outbox;
 pub mod read;
 pub mod timers;
 
 pub use clock::{Clock, SystemClock, TestClock};
-pub use engine::{Config, Engine};
+pub use engine::{Config, Embedding, Engine};
 pub use machine::{Command, Event, Machine, Notice};
