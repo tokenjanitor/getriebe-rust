@@ -1,6 +1,9 @@
-//! Crash tests: a child process runs instances of the example net in the durable store and logs every acknowledged
-//! commit to a synced file; the parent kills it with SIGKILL at random points and checks the recovered store against
-//! the model store.
+//! Crash tests: a child process carries instances of the effects net (an effect and a timer) to their end in the
+//! durable store, with the deterministic policy of `common::step`, and logs every acknowledged write to a synced
+//! file; the parent kills it with SIGKILL at random points and checks the recovered store against the model store.
+//!
+//! Every write of the policy is one step: the creation of an instance, a firing, a lease or an answer. The steps of an
+//! instance are determined by its id, so the model store repeats them and yields the state after any number of steps.
 //!
 //! The child is this test binary, started again with the ignored test `crash_child` as filter and the scratch
 //! directory in `STATUR_CRASH_DIR`. Run without that variable, `crash_child` does nothing.
@@ -9,10 +12,12 @@
 
 mod common;
 
-use common::{Rng, Scratch};
-use statur_core::example;
+use common::{Rng, Scratch, effects_net, step};
+use statur_core::net::Net;
 use statur_store::driver;
-use statur_store::{InstanceId, ModelStore, Profile, SqliteStore, Store, Version};
+use statur_store::{
+    EntryState, Instance, InstanceId, ModelStore, OutboxEntry, Profile, Record, SqliteStore, Store,
+};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -26,14 +31,29 @@ const LOG: &str = "STATUR_CRASH_LOG";
 /// A child stops after this many instances; the parent kills it long before.
 const INSTANCES: usize = 100_000;
 
+/// The initial counts of every instance: one token in `START`.
+const COUNTS: [usize; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// The start time of instance `id`, so that instances differ in their timestamps.
+fn start_of(id: InstanceId) -> u64 {
+    10 * id
+}
+
 /// Appends one line to the log and syncs it, so that the line survives the kill that may follow.
 fn ack(log: &mut File, line: &str) {
     log.write_all(format!("{line}\n").as_bytes()).unwrap();
     log.sync_data().unwrap();
 }
 
-/// The child: recovery (check every instance, finish the unfinished ones), then new instances one after another.
-/// Every commit is logged after `Store` acknowledged it.
+/// Carries instance `id` to its end, logging every step.
+fn drive(store: &mut SqliteStore, net: &Net, id: InstanceId, log: &mut File) {
+    while step(store, net, id).unwrap() {
+        ack(log, &format!("step {id}"));
+    }
+}
+
+/// The child: recovery (check every instance, then carry every instance to its end), then new instances one after
+/// another. Every step is logged after `Store` acknowledged it.
 #[test]
 #[ignore = "child process of the crash tests"]
 fn crash_child() {
@@ -45,29 +65,45 @@ fn crash_child() {
         .append(true)
         .open(log)
         .unwrap();
-    let net = example::net();
+    let net = effects_net();
     let mut store =
         SqliteStore::open(&Path::new(&dir).join("statur.db"), Profile::Durable).unwrap();
     ack(&mut log, "recovering");
-    driver::recover(&mut store, &net, |id, c| {
-        ack(&mut log, &format!("fired {id} {}", c.version))
-    })
-    .unwrap();
+    let ids = store.instances().unwrap();
+    for &id in &ids {
+        driver::check(&mut store, &net, id).unwrap();
+    }
+    // FIRE-006: the outbox scan names the instances with open entries; the others may still have enabled
+    // transitions, so every instance is driven, those of the scan first.
+    let mut order: Vec<InstanceId> = store
+        .open_entries()
+        .unwrap()
+        .iter()
+        .map(|e| e.id.instance)
+        .collect();
+    order.dedup();
+    order.extend(
+        ids.iter()
+            .filter(|id| !order.contains(id))
+            .collect::<Vec<_>>(),
+    );
+    for id in order {
+        drive(&mut store, &net, id, &mut log);
+    }
     ack(&mut log, "recovered");
     for _ in 0..INSTANCES {
-        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
-        ack(&mut log, &format!("fired {id} 0"));
-        driver::run(&mut store, &net, id, |c| {
-            ack(&mut log, &format!("fired {id} {}", c.version))
-        })
-        .unwrap();
+        let next = store.instances().unwrap().last().map_or(1, |l| l + 1);
+        let id = store.create(&net, &COUNTS, start_of(next)).unwrap();
+        assert_eq!(id, next);
+        ack(&mut log, &format!("step {id}"));
+        drive(&mut store, &net, id, &mut log);
     }
 }
 
-/// What the logs of the children acknowledged: per instance the highest acknowledged version.
+/// What the logs of the children acknowledged: per instance the number of acknowledged steps.
 #[derive(Default)]
 struct Acked {
-    versions: BTreeMap<InstanceId, Version>,
+    steps: BTreeMap<InstanceId, usize>,
 }
 
 /// What one child logged.
@@ -76,8 +112,8 @@ struct Log {
     recovering: bool,
     /// The child finished recovery.
     recovered: bool,
-    /// Commits the child acknowledged during recovery.
-    recovery_commits: usize,
+    /// Steps the child acknowledged during recovery.
+    recovery_steps: usize,
 }
 
 impl Log {
@@ -98,25 +134,17 @@ impl Acked {
             Some(end) => &text[..end],
             None => "",
         };
-        let (mut recovering, mut recovered, mut recovery_commits) = (false, false, 0);
+        let (mut recovering, mut recovered, mut recovery_steps) = (false, false, 0);
         for line in complete.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words.as_slice() {
                 ["recovering"] => recovering = true,
                 ["recovered"] => recovered = true,
-                ["fired", id, version] => {
+                ["step", id] => {
                     if recovering && !recovered {
-                        recovery_commits += 1;
+                        recovery_steps += 1;
                     }
-                    let id: InstanceId = id.parse().unwrap();
-                    let version: Version = version.parse().unwrap();
-                    let v = self.versions.entry(id).or_insert(version);
-                    assert!(
-                        version >= *v,
-                        "log {}: version {version} of {id} after {v}",
-                        path.display()
-                    );
-                    *v = version;
+                    *self.steps.entry(id.parse().unwrap()).or_insert(0) += 1;
                 }
                 _ => panic!("log {}: unexpected line {line:?}", path.display()),
             }
@@ -124,7 +152,7 @@ impl Acked {
         Log {
             recovering,
             recovered,
-            recovery_commits,
+            recovery_steps,
         }
     }
 }
@@ -136,13 +164,41 @@ fn logged(path: &Path, line: &str) -> bool {
     text.split_inclusive('\n').any(|raw| raw == complete)
 }
 
+/// What the store holds of one instance: the instance, its journal and its outbox entries.
+type State = (Instance, Vec<Record>, Vec<OutboxEntry>);
+
+fn state<S: Store + ?Sized>(store: &mut S, net: &Net, id: InstanceId) -> State {
+    (
+        store.load(net, id).unwrap(),
+        store.journal(id).unwrap(),
+        store.outbox(id).unwrap(),
+    )
+}
+
+/// The states of instance `id` in the model store: after 1 step (the creation), 2 steps, and so on to its end.
+fn model_states(id: InstanceId) -> Vec<State> {
+    let net = effects_net();
+    let mut model = ModelStore::new();
+    for _ in 1..id {
+        model.create(&net, &COUNTS, 0).unwrap();
+    }
+    assert_eq!(model.create(&net, &COUNTS, start_of(id)).unwrap(), id);
+    let mut states = vec![state(&mut model, &net, id)];
+    while step(&mut model, &net, id).unwrap() {
+        states.push(state(&mut model, &net, id));
+    }
+    states
+}
+
 struct Run {
     scratch: Scratch,
     acked: Acked,
     children: usize,
-    /// Checks that found a commit the killed child had not acknowledged: the kill landed inside a commit or between
-    /// a commit and its acknowledgement.
+    /// Checks that found a step the killed child had not acknowledged: the kill landed inside a commit or between a
+    /// commit and its acknowledgement.
     in_flight: usize,
+    /// The model states per instance, computed once.
+    models: BTreeMap<InstanceId, Vec<State>>,
     rng: Rng,
 }
 
@@ -153,6 +209,7 @@ impl Run {
             acked: Acked::default(),
             children: 0,
             in_flight: 0,
+            models: BTreeMap::new(),
             rng: Rng::from_env(test),
         }
     }
@@ -211,42 +268,50 @@ impl Run {
 
     /// Opens the store after `crashes` kills since the last check and compares it with the model.
     ///
-    /// - No acknowledged commit is lost: every logged instance exists with at least its logged version (FIRE-005).
-    /// - At most one commit per killed child is not acknowledged: the one that was in flight.
-    /// - Every instance equals the model store's instance after the same number of firings, its journal is the
-    ///   model's journal, and its replay yields its marking (FIRE-004). So no partial firing is visible (FIRE-005).
+    /// - No acknowledged step is lost: every logged instance exists and has at least its logged steps (FIRE-005).
+    /// - At most one step per killed child is not acknowledged: the one that was in flight.
+    /// - Every instance equals the model store's instance after the same number of steps: marking, journal and
+    ///   outbox entries; its journal replays to its marking and fits its outbox (FIRE-004, FIRE-007). So no partial
+    ///   write is visible (FIRE-005, STORE-001), and no committed outbox entry, lease or answer is lost (FIRE-006).
+    /// - The outbox scan finds exactly the open entries of all instances (FIRE-006).
     ///
-    /// Then the stored versions count as acknowledged: the next child continues from them.
-    fn check(&mut self, crashes: u64) {
-        let net = example::net();
+    /// Then the stored steps count as acknowledged: the next child continues from them.
+    fn check(&mut self, crashes: usize) {
+        let net = effects_net();
         let mut store = SqliteStore::open(&self.scratch.db(), Profile::Durable).unwrap();
         let ids = store.instances().unwrap();
-        for id in self.acked.versions.keys() {
+        for id in self.acked.steps.keys() {
             assert!(ids.contains(id), "acknowledged instance {id} is lost");
         }
         let mut unacked = 0;
+        let mut open = Vec::new();
         for &id in &ids {
-            let instance = driver::check(&mut store, &net, id).unwrap();
-            match self.acked.versions.get(&id) {
-                Some(&acked) => {
-                    assert!(
-                        instance.version >= acked,
-                        "instance {id}: version {} but {acked} was acknowledged",
-                        instance.version
-                    );
-                    unacked += instance.version - acked;
-                }
-                None => unacked += instance.version + 1,
-            }
-            let (expected, journal) = model_after(instance.version);
-            assert_eq!(instance.counts, expected.counts, "instance {id}");
-            assert_eq!(instance.marking, expected.marking, "instance {id}");
-            assert_eq!(store.journal(id).unwrap(), journal, "instance {id}");
-            self.acked.versions.insert(id, instance.version);
+            driver::check(&mut store, &net, id).unwrap();
+            let stored = state(&mut store, &net, id);
+            open.extend(
+                stored
+                    .2
+                    .iter()
+                    .filter(|e| e.state == EntryState::Open)
+                    .cloned(),
+            );
+            let acked = self.acked.steps.get(&id).copied().unwrap_or(0);
+            let models = self.models.entry(id).or_insert_with(|| model_states(id));
+            let steps = (acked.max(1)..=acked + crashes)
+                .find(|&k| models.get(k - 1) == Some(&stored))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "instance {id} with {acked} acknowledged steps matches no model state within {crashes} \
+                         more steps: {stored:?}"
+                    )
+                });
+            unacked += steps - acked;
+            self.acked.steps.insert(id, steps);
         }
+        assert_eq!(store.open_entries().unwrap(), open, "the outbox scan");
         assert!(
             unacked <= crashes,
-            "{unacked} unacknowledged commits after {crashes} kills"
+            "{unacked} unacknowledged steps after {crashes} kills"
         );
         if unacked > 0 {
             self.in_flight += 1;
@@ -254,25 +319,12 @@ impl Run {
     }
 }
 
-/// The model store's instance of the example net after `version` firings of the driver, and its journal.
-fn model_after(version: Version) -> (statur_store::Instance, Vec<statur_core::net::JournalEntry>) {
-    let net = example::net();
-    let mut model = ModelStore::new();
-    let id = model.create(&net, &example::initial_counts(), 0).unwrap();
-    for _ in 0..version {
-        driver::fire_next(&mut model, &net, id)
-            .unwrap()
-            .expect("the model run ends earlier");
-    }
-    (model.load(&net, id).unwrap(), model.journal(id).unwrap())
-}
-
 /// What the second kills of the double crashes hit.
 struct Recoveries {
     /// Second kills after recovery started and before it finished.
     during: usize,
-    /// Of those, kills after recovery had committed at least one firing.
-    after_a_recovery_commit: usize,
+    /// Of those, kills after recovery had committed at least one step.
+    after_a_recovery_step: usize,
 }
 
 /// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill of a running
@@ -287,7 +339,7 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
     }
     let mut recoveries = Recoveries {
         during: 0,
-        after_a_recovery_commit: 0,
+        after_a_recovery_step: 0,
     };
     for _ in 0..double {
         let child = run.spawn();
@@ -298,8 +350,8 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
         let log = run.kill_after_line(child, "recovering", ms);
         if log.killed_during_recovery() {
             recoveries.during += 1;
-            if log.recovery_commits > 0 {
-                recoveries.after_a_recovery_commit += 1;
+            if log.recovery_steps > 0 {
+                recoveries.after_a_recovery_step += 1;
             }
         }
         run.check(2);
@@ -308,33 +360,39 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
     let child = run.spawn();
     assert!(run.kill_after_line(child, "recovered", 5).recovered);
     run.check(1);
-    let instances = run.acked.versions.len();
+    let instances = run.acked.steps.len();
+    let finished = run
+        .models
+        .iter()
+        .filter(|(id, states)| run.acked.steps[id] == states.len())
+        .count();
     eprintln!(
-        "{test}: {instances} instances, {} of {} checks found an unacknowledged commit, {} of {double} second kills \
-         during recovery, {} of them after a recovery commit",
+        "{test}: {instances} instances, {finished} of them finished, {} of {} checks found an unacknowledged \
+         step, {} of {double} second kills during recovery, {} of them after a recovery step",
         run.in_flight,
         single + double + 1,
         recoveries.during,
-        recoveries.after_a_recovery_commit,
+        recoveries.after_a_recovery_step,
     );
     recoveries
 }
 
-// FIRE-005, FIRE-004, STORE-001, STORE-002: after a SIGKILL at a random point, and after a second SIGKILL during the
-// recovery that follows, the recovered store equals the model up to the last commit. A short run inside the gates.
+// FIRE-005, FIRE-004, FIRE-006, STORE-001, STORE-002, STORE-009, STORE-010: after a SIGKILL at a random point, and
+// after a second SIGKILL during the recovery that follows, the recovered store equals the model up to the last
+// committed step: firings with their outbox entries, leases, results, failures and timer tokens. A short run inside
+// the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
     crash("recovered_state_equals_the_model_after_kills", 3, 2);
 }
 
-// FIRE-005, FIRE-004, STORE-001, STORE-002: the same with many kills, outside the gates. Some second kills land
-// while recovery is firing.
+// The same with many kills, outside the gates. Some second kills land while recovery is writing.
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills() {
     let recoveries = crash("recovered_state_equals_the_model_after_many_kills", 100, 50);
     assert!(
-        recoveries.after_a_recovery_commit > 0,
-        "no second kill landed while recovery was firing"
+        recoveries.after_a_recovery_step > 0,
+        "no second kill landed while recovery was writing"
     );
 }
