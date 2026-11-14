@@ -942,15 +942,16 @@ impl statur_shell::Clock for Racing {
     }
 }
 
-// CONC-010, TIME-001: the margin is checked with the time read on the machine thread when the reply to the lease
-// arrives, not the time of the lease. A clock that moves on by more than half a lease between two reads holds every
-// attempt back; the handler is never called, and after the last attempt the failure token enters.
+// CONC-010, TIME-001, FIRE-006: the margin is checked with the time read on the machine thread when the reply to the
+// lease arrives, not the time of the lease. A clock that moves on by more than half a lease between two reads holds
+// every attempt back but the last, which goes to its handler regardless; the handler keeps its reply, and after the
+// last attempt the failure token enters.
 #[test]
-fn a_late_lease_reply_holds_the_attempt_back() {
+fn a_late_lease_reply_holds_back_every_attempt_but_the_last() {
     let scratch = Scratch::new("late_lease_reply");
     let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let reader = store.reader().unwrap();
-    let fake = Fake::new(|_| Behaviour::Result(receipt("never")));
+    let fake = Fake::new(|_| Behaviour::Hang);
     let (tx, notices) = mpsc::channel();
     let engine = Engine::start(
         store,
@@ -981,7 +982,13 @@ fn a_late_lease_reply_holds_the_attempt_back() {
         .iter()
         .filter(|n| matches!(n, Notice::Effect(EffectNotice::HeldBack { .. })))
         .count();
-    assert_eq!(held, 2, "{seen:?}");
-    assert!(fake.calls().is_empty());
+    assert_eq!(held, 1, "{seen:?}");
+    let calls: Vec<u32> = fake.calls().iter().map(|(c, _)| c.attempt).collect();
+    assert_eq!(calls, vec![2], "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|n| matches!(n, Notice::Effect(EffectNotice::Failed { attempt: 2, .. }))),
+        "{seen:?}"
+    );
     engine.stop();
 }

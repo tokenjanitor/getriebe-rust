@@ -404,7 +404,7 @@ module effects_discard_on_conflict {
   ).* from "./protocol"
 }
 
-module effects_slow_dispatch {
+module effects_hold_back_last {
   import protocol(
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
@@ -419,7 +419,7 @@ module effects_slow_dispatch {
     MAX_REPORTS = 2,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
-    BUGS = Set("slow_dispatch")
+    BUGS = Set("hold_back_last")
   ).* from "./protocol"
 }
 

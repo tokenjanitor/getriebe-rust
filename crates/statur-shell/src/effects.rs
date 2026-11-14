@@ -12,13 +12,14 @@
 //!
 //! **An entry's way.** An open entry reaches the worker from the outbox scan at start or from the commit of the firing
 //! that created it, so never before that commit (FIRE-003); it may arrive twice and is kept once. An entry without an
-//! attempt waits for the lease of its first attempt. When the lease has committed, the attempt goes to its handler
-//! with the effect id, the attempt number and the copy of the inputs stored in the entry (FIRE-010), unless less than
-//! the margin of the lease is left (CONC-010); then the lease expires unused. An entry that already has an attempt,
-//! found by the scan at start, is watched until its lease expires (FIRE-006): the attempt may have reached a handler
-//! before the restart, so it is not handed out again. When the lease expires, or the handler of the current attempt
-//! reports an error, the attempt ends: below the attempt limit the next attempt waits for its lease, with the same
-//! effect id and the same inputs; at the limit the failure token is written (CONC-008, FIRE-011).
+//! attempt waits for the lease of its first attempt. When the lease has committed, the attempt goes to its handler with
+//! the effect id, the attempt number and the copy of the inputs stored in the entry (FIRE-010), unless less than the
+//! margin of the lease is left (CONC-010); then the lease expires unused. The last attempt is always handed out,
+//! however little of its lease is left, so that the effect is executed at least once (FIRE-006). An entry that already
+//! has an attempt, found by the scan at start, is watched until its lease expires (FIRE-006): the attempt may have
+//! reached a handler before the restart, so it is not handed out again. When the lease expires, or the handler of the
+//! current attempt reports an error, the attempt ends: below the attempt limit the next attempt waits for its lease,
+//! with the same effect id and the same inputs; at the limit the failure token is written (CONC-008, FIRE-011).
 //!
 //! **Handler slots** (CONC-010). A lease is written only while a handler thread is free for the attempt: at most
 //! `Config::handlers` attempts are leased and not yet handed out, or handed out and with a handler call that has not
@@ -47,8 +48,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// The share of its lease, in percent, that must be left when an attempt would be handed out; with less, the
-    /// attempt is not handed out and its lease expires (CONC-010). Values above 100 count as 100, and 100 hands an
-    /// attempt out only if the clock has not moved since its lease was written.
+    /// attempt is not handed out and its lease expires (CONC-010). The last attempt is handed out regardless. Values
+    /// above 100 count as 100, and 100 hands an attempt out only if the clock has not moved since its lease was
+    /// written.
     pub margin: u64,
     /// How many attempts may be with handlers at a time; the engine runs as many handler threads. 0 counts as 1.
     pub handlers: usize,
@@ -147,7 +149,7 @@ pub enum Notice {
     /// The attempt went to its handler, on a free handler thread.
     HandedOut { entry: OutboxId, attempt: Attempt },
     /// Less than the margin of the lease was left when the attempt would have been handed out; its lease expires
-    /// unused (CONC-010).
+    /// unused (CONC-010). Never told for the last attempt, which is handed out regardless.
     HeldBack { entry: OutboxId, attempt: Attempt },
     /// The lease of the attempt expired.
     Expired { entry: OutboxId, attempt: Attempt },
@@ -316,7 +318,9 @@ impl Effects {
                 if draining {
                     return;
                 }
-                if within_margin(&entry.effect, now, margin) {
+                // FIRE-006: the last attempt goes out however late, so that the effect runs at least once.
+                let last = attempt >= entry.effect.attempt_limit;
+                if last || within_margin(&entry.effect, now, margin) {
                     self.calls.insert((id, attempt));
                     let entry = &self.open[&id];
                     let effect = &entry.effect;

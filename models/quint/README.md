@@ -40,9 +40,10 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   may have kept it from completing. The periodic scan that ADR 0004 adds as a safety net is deliberately
   not modelled: the hint protocol and the scan at restart must suffice on their own.
 - **Leases** live at the outbox entry (attempt number, expiry). Writing a lease is a store transaction that updates the
-  entry without changing the instance version; handing the attempt to an external worker is a separate, later step
-  that takes less than a lease (the clock waits for it). External workers run outside the engine, survive its crashes,
-  may hang, and may report late or twice.
+  entry without changing the instance version; handing the attempt to an external worker is a separate, later step,
+  and the clock may move on in between. The shell may hold an attempt back instead of handing it out once time has
+  passed since its lease was written, except the last attempt (CONC-010). External workers run outside the engine,
+  survive its crashes, may hang, and may report late or twice.
 - **Results** are written by one transaction of the owning instance that adds the token and closes the entry, only for
   an open entry and the current attempt. After the last expired attempt a failure token is written instead, into
   the same inbox place (the specification gives it a failure place of its own, FIRE-011; for these guarantees the
@@ -72,11 +73,12 @@ Requirements on the shell that the model assumes and that its tests must cover:
 - An attempt is handed to a worker well within its lease.
 
 The shell meets the last one as CONC-010 says: if less than a margin of the lease is left when it would hand an attempt
-out, it lets the lease expire instead. The model lets no time pass between a durable lease and its hand-out (the guard
-on `tick`), so it never holds an attempt back. In the shell, a machine thread that lags by more than the margin at
-every attempt lets an effect fail without a hand-out and without a crash, which `EffectHandedOutBeforeFailure`
-excludes. The two statements meet here: FIRE-006 asks that every entry is executed at least once, CONC-010 that a late
-attempt is not handed out. FIRE-006 stays open until this is decided.
+out, it lets the lease expire instead, except for the last attempt, which it always hands out. The model lets time pass
+between a durable lease and its hand-out and lets the shell hold back any attempt but the last once the clock has
+moved since its lease was written (`holdBack`); a shell with any margin holds back less often. The shell decides when
+it takes the reply to the lease, before it watches the expiry, so in the model a lease expires only after its attempt
+was handed out or held back. A machine thread that lags by more than the margin at every attempt thus still hands out
+the last attempt, and `EffectHandedOutBeforeFailure` (FIRE-006) holds.
 
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances, message start,
@@ -158,7 +160,7 @@ named property to fail.
 | `close_before_deliver` | the sender entry is closed before the message is written | `OutboxEntryRecoverable` |
 | `no_dedup` | duplicate messages are accepted again | `MessagesOnceInSenderOrder` |
 | `no_order_check` | messages accepted ahead of their sequence number | `MessagesOnceInSenderOrder` |
-| `slow_dispatch` | time passes before a written lease is handed out, so every attempt can expire unused | `EffectHandedOutBeforeFailure` |
+| `hold_back_last` | the last attempt is held back like the others, so every attempt can expire unused | `EffectHandedOutBeforeFailure` |
 | `close_without_hint` | closing a delivered message does not wake the sender, which then never completes | terminal state |
 | `no_restart_scan` | the restart relies on ready hints and does not scan the instances (wake-up race) | terminal state |
 | `check_then_clear` | a worker reads the instance and clears its hint afterwards (lost wake-up) | terminal state |
@@ -171,7 +173,8 @@ named property to fail.
 [scenarios.qnt](scenarios.qnt) holds fixed runs for known failure patterns, several after the races that the
 [Belay](https://github.com/b-erdem/belay/tree/main/verify) workflow engine models in TLA+: the happy path; a
 crash between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is
-handed out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a version conflict between two shell workers; a message delivered
+handed out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a machine thread that lags behind at every attempt, so only the last attempt is handed out, and
+that attempt cannot be held back; a version conflict between two shell workers; a message delivered
 twice after a crash; two messages of one sender delivered in reverse order; a message sent after a timer, numbered per receiver; a wake-up race in which the ready hint is
 lost; a store error with either outcome; a timer that fires once and not early.
 

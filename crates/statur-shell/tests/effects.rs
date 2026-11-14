@@ -351,8 +351,8 @@ fn a_handler_error_ends_its_attempt_early() {
     assert_eq!(failed, 2);
 }
 
-// CONC-010 (slow_dispatch): an attempt is handed out only while at least the margin of its lease is left; a reply to
-// a lease that comes too late lets the lease expire unused, and the next attempt goes out.
+// CONC-010: an attempt that is not the last is handed out only while at least the margin of its lease is left; a reply
+// to a lease that comes too late lets the lease expire unused, and the next attempt goes out.
 #[test]
 fn an_attempt_is_not_handed_out_late_in_its_lease() {
     for (at, handed) in [(50, true), (51, false)] {
@@ -380,6 +380,55 @@ fn an_attempt_is_not_handed_out_late_in_its_lease() {
         h.run(100);
         assert_eq!(attempts(&h, entry), vec![2]);
         assert_eq!(h.calls[0].expiry, 201);
+    }
+}
+
+/// Writes the lease that waits at the front of `h.effects` at `written`, and lets its reply reach the machine at `at`.
+fn lease_replied_at(h: &mut Harness, entry: OutboxId, written: u64, at: u64) {
+    let Some(effects::Command::Lease { entry: e, attempt }) = h.effects.pop_front() else {
+        panic!("{:?}", h.effects)
+    };
+    assert_eq!(e, entry);
+    let result = h.store.lease(entry, attempt, written);
+    h.now = at;
+    h.event(Event::Effects(effects::Event::Leased {
+        entry,
+        result,
+        now: at,
+    }));
+}
+
+// FIRE-006, CONC-010 (hold_back_last): a machine thread that lags behind by more than the margin at every attempt
+// holds back every attempt but the last. The last attempt is handed out however little of its lease is left, even
+// none, so the effect is executed at least once before the failure token enters.
+#[test]
+fn the_last_attempt_is_handed_out_however_late() {
+    for late in [152, 250] {
+        let (mut h, entry) = requested(2, 100);
+        lease_replied_at(&mut h, entry, 0, 51);
+        assert!(h.calls.is_empty(), "the first attempt is held back");
+        h.set_time(101);
+        // The second lease commits at 101 and expires at 201; its reply reaches the machine at `late`.
+        lease_replied_at(&mut h, entry, 101, late);
+        assert_eq!(attempts(&h, entry), vec![2], "reply at {late}");
+        assert_eq!(h.calls[0].expiry, 201);
+        let held: Vec<u32> = h
+            .effect_notices()
+            .iter()
+            .filter_map(|n| match n {
+                Notice::HeldBack { attempt, .. } => Some(*attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held, vec![1], "reply at {late}");
+        h.set_time(late.max(202));
+        h.run(100);
+        assert_eq!(
+            stored(&mut h, entry).state,
+            EntryState::Closed(Outcome::Failed)
+        );
+        assert_eq!(attempts(&h, entry), vec![2], "no third attempt");
+        assert_eq!(h.completed(), vec![entry.instance]);
     }
 }
 
@@ -460,7 +509,7 @@ fn a_shutdown_starts_no_effect_work() {
     assert_eq!(stored(&mut h, entry).state, EntryState::Open);
 }
 
-// CONC-010 (slow_dispatch): a lease is written only while a handler slot is free, so an attempt never waits for a
+// CONC-010: a lease is written only while a handler slot is free, so an attempt never waits for a
 // thread with its lease running. While the one slot is held by a handler call that has not returned, the other entry
 // waits without a lease, and an expired attempt waits for its next lease; both take their turn in order once the
 // call returns.

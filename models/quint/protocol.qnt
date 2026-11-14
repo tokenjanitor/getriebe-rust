@@ -462,7 +462,9 @@ module protocol {
     }
   }
 
-  /// The shell hands attempt `a` of an effect to an external worker.
+  /// The shell hands attempt `a` of an effect to an external worker. It may
+  /// do so at any time before it watches the expiry, also after the lease has
+  /// run out: the last attempt is always handed out (CONC-010).
   action dispatch(id: Id, a: int): bool = all {
     not(shell.halted),
     shell.toDispatch.contains((id, a)),
@@ -470,6 +472,21 @@ module protocol {
     shell' = { ...shell, toDispatch: shell.toDispatch.exclude(Set((id, a))) },
     env' = { ...env, issued: env.issued.union(Set((id, a))) },
     ghost' = markVisible(ghost),
+  }
+
+  /// CONC-010: the shell holds attempt `a` back and lets its lease expire
+  /// unused. It does so only after time has passed since the lease was written
+  /// (less than the margin is left), and never for the last attempt. Any
+  /// margin holds back less often than this.
+  action holdBack(id: Id, a: int): bool = all {
+    not(shell.halted),
+    shell.toDispatch.contains((id, a)),
+    a < MAX_ATTEMPTS or bug("hold_back_last"),
+    env.now > entryOf(id).leaseUntil - LEASE,
+    db' = db,
+    shell' = { ...shell, toDispatch: shell.toDispatch.exclude(Set((id, a))) },
+    env' = env,
+    ghost' = ghost,
   }
 
   /// A lease has expired: hand the effect out again with the same id, or, after
@@ -486,6 +503,9 @@ module protocol {
       e.kind == "effect", e.open, e.attempt >= 1,
       env.now > e.leaseUntil,
       shell.watched.contains(id),
+      // The shell decides on the hand-out when it takes the reply to the
+      // lease, before it watches the expiry.
+      not(shell.toDispatch.contains((id, e.attempt))),
       if (retry) all {
         db' = { ...db, outbox: db.outbox.set(id, { ...e, attempt: e.attempt + 1, leaseUntil: env.now + LEASE }) },
         shell' = { ...shell, toDispatch: shell.toDispatch.union(Set((issuedId, e.attempt + 1))) },
@@ -549,11 +569,9 @@ module protocol {
   }
 
   /// The clock advances only while a lease or a timer is still pending, so the
-  /// state space stays finite. Handing out an attempt takes less than a lease:
-  /// the clock waits while a written lease is not handed out yet (a crash can
-  /// still lose the hand-out).
+  /// state space stays finite. It may also advance between a durable lease and
+  /// its hand-out, as a machine thread that lags behind (CONC-010).
   action tick: bool = all {
-    shell.toDispatch == Set() or bug("slow_dispatch"),
     db.outbox.keys().exists(id => {
       val e = db.outbox.get(id)
       e.open and ((e.kind == "timer" and e.deadline > env.now)
@@ -721,6 +739,8 @@ module protocol {
     issue(id),
     nondet k = shell.toDispatch.oneOf()
     dispatch(k._1, k._2),
+    nondet k = shell.toDispatch.oneOf()
+    holdBack(k._1, k._2),
     nondet id = db.outbox.keys().oneOf()
     expire(id),
     nondet k = env.issued.oneOf()

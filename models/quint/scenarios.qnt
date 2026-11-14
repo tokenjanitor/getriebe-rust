@@ -146,6 +146,40 @@ module scenarios {
       })
       .then(expire(a0).fail())
 
+  /// 5b. A machine thread that lags behind at every attempt (CONC-010): the
+  ///     first attempt is held back and its lease expires unused; the last
+  ///     attempt is handed out although its lease has already run out, so the
+  ///     effect is executed before it fails (FIRE-006).
+  run lateLastAttemptTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick)
+      .then(holdBack(a0, 1))
+      .then(tick)
+      .then(expire(a0))
+      .then(tick).then(tick)
+      .expect(env.now > db.outbox.get(a0).leaseUntil)
+      .then(dispatch(a0, 2))
+      .then(expire(a0))
+      .expect(and {
+        Safety,
+        db.outbox.get(a0).outcome == "failed",
+        env.issued == Set((a0, 2)),
+      })
+
+  /// 5c. The last attempt cannot be held back (CONC-010).
+  run lastAttemptNotHeldBackTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick)
+      .then(holdBack(a0, 1))
+      .then(tick)
+      .then(expire(a0))
+      .then(tick).then(tick)
+      .then(holdBack(a0, 2).fail())
+
   /// 6. Two shell workers fire on the same instance: the first commit wins, the
   ///    second fails the version check, and its retry commits on the new
   ///    version.
