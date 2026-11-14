@@ -194,6 +194,12 @@ _Avoid_: Callback, external worker
 The part of the shell that waits for deadlines, given the time of the injected clock, and writes timer tokens.
 _Avoid_: Scheduler (the part that chooses which instance fires next)
 
+**Injected clock**:
+The only source of time of the engine, handed to it by the embedding: the system clock, or in tests a clock that moves
+only when it is told to. The engine reads it for the timer service, for leases and for the transactions that need a
+time; the firing path never receives it.
+_Avoid_: Wall clock, system time (the system clock is one injected clock among others)
+
 **Protocol model**:
 An abstract model of how shell, store, workers and crashes interact over time, checked by a model checker against the durability and ordering guarantees.
 _Avoid_: Specification (alone), TLA model

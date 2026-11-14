@@ -117,6 +117,9 @@ pub enum Notice {
         id: Option<InstanceId>,
         error: StoreError,
     },
+    /// The store refused the token that answers outbox entry `entry` with `error`; the entry is not tried again until
+    /// the engine restarts.
+    AnswerRefused { entry: OutboxId, error: StoreError },
     /// The instance is complete (FIRE-008).
     Completed(InstanceId),
     /// The store thread has stopped, and so has the machine (STORE-005).
@@ -279,6 +282,12 @@ impl Machine {
                     .into_iter()
                     .map(|c| Command::Outbox(outbox::Command::Effects(c))),
             ),
+            // No new token while draining: a shutdown finishes what is under way and starts nothing.
+            Event::Timers(timers::Event::Now(_)) if self.state != State::Running => {}
+            Event::Timers(timers::Event::Refused { entry, error }) => {
+                self.outbox.timers.close(entry);
+                out.push(Command::Notify(Notice::AnswerRefused { entry, error }));
+            }
             Event::Timers(e) => out.extend(
                 self.outbox
                     .timers

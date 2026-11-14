@@ -6,8 +6,8 @@ thread, a report of a handler, the current time of the injected clock, a start o
 write for the store thread, a read of an instance, an attempt to hand out, a wake-up at a time). It reads no
 clock, opens no file and starts no thread. A driver connects it to the world: in the first version plain threads and
 bounded channels of the Rust standard library (`std::thread`, `std::sync::mpsc::sync_channel`), with one thread for
-the store (ADR 0006), a configured number of firing workers, a pool for handlers and one thread for the clock. The
-shell adds no dependency. A driver on an asynchronous runtime such as tokio follows when an embedding needs one; it
+the store (ADR 0006), a configured number of firing workers and a pool for handlers. The thread that runs the state
+machine also reads the clock and waits for the next wake-up. The shell adds no dependency. A driver on an asynchronous runtime such as tokio follows when an embedding needs one; it
 drives the same state machine.
 
 External work runs in the same process for now. An effect names a handler; the embedding registers handlers behind a
