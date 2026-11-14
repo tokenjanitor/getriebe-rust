@@ -1,7 +1,8 @@
 # Notation
 
 Process models are written in a small text notation. It is line based: one node per line, edges as arrows,
-sub-processes as indented blocks. Files end in `.statur`, are UTF-8, and describe one process each.
+sub-processes as indented blocks. Files end in `.statur`, are UTF-8, and describe one process each. The parser turns a
+file into a process graph (LANG-010); every check and the translation work on the graph.
 
 ## Syntax
 
@@ -10,8 +11,9 @@ process order_approval                     // first line: the process id
 
 data total: int                            // data declarations
 data approved: bool control                // 'control': finite domain, known exactly to the verifier
+effects attempts=3 lease=PT1M              // defaults for the effects of this process
 
-user    check  "Check order"               // kind id "label" [attributes]
+user    check  "Check order" [in=total out=approved]   // kind id "label" [attributes]
 xor     decide "Approved?"
 
 s -> check -> decide                       // edges: chains allowed
@@ -23,6 +25,9 @@ decide ==> reject                          // default edge
   have their own scope for start and end nodes, but ids stay unique per file). Kinds: tasks `user`, `service`,
   `script`, `send`, `receive`, `manual`, `rule`; gateways `xor`, `and`, `or`, `eventgw`; `start`, `end`,
   `subprocess`, `call`; events `catch`, `throw`, `boundary`.
+- **Tasks.** Every task except `receive` is carried out by a handler outside the engine (TRANS-009). Attributes:
+  `handler=name` (default: the node id), `in=a,b` (input variables), `out=c,d` (result variables), `attempts=n` and
+  `lease=duration`. A `receive` task waits for a message like `catch … message` and takes `out=` only.
 - **Gateways.** One node per gateway. Split or join follows from the edges, as in BPMN. A gateway with several
   incoming and several outgoing edges is rejected.
 - **Edges.** `a -> b`, `a -[expr]-> b`, `a ==> b` (default). Edges are evaluated in file order. A split with
@@ -30,32 +35,39 @@ decide ==> reject                          // default edge
 - **Sub-processes.** `subprocess id "label"` followed by an indented block with its own `start` and `end`. Edges must
   not cross the block boundary. The block is the scope for scope cancel, event sub-processes and error catching. An
   event sub-process is written `subprocess id event` inside the scope it handles.
-- **Events.** `catch id timer "PT7D"`, `catch id message "payment"`, `throw id message "invoice"`;
+- **Events.** `catch id timer "PT7D"`, `catch id message "payment" [out=amount]`, `throw id message "invoice"`;
   `start s [message "order"]`; `end e [terminate | error "code" | message "name"]`;
   `boundary id timer "PT30M" on task_id [nonint]` (interrupting by default), whose outgoing edge is a normal edge. The
   outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
-- **Loops and multi-instance.** `[loop while=expr]` (compiled to a cycle; explicit cycles through an `xor` remain
-  allowed); `[multi=parallel over=collection]`, `[multi=sequential over=collection]`, `[multi=parallel count=3]`.
-  Inside the node the current element is `item`.
+- **Durations.** A subset of ISO 8601: `PnW`, or `PnDTnHnMnS` with any of the parts left out, in whole numbers (for
+  example `P7D`, `PT30M`, `P1DT12H`). Years and months are not allowed, since their length depends on the calendar.
+- **Loops and multi-instance.** `[loop while=(expr)]` (compiled to a cycle, TRANS-012; explicit cycles through an
+  `xor` remain allowed); `[multi=parallel over=collection]`, `[multi=sequential over=collection]`,
+  `[multi=parallel count=3]`. Inside the node the current element is `item`. An expression as an attribute value is
+  written in parentheses.
 - **Partial join.** `and approvals "2 of 3" [wait=2]` fires when `wait` tokens have arrived. Later tokens are consumed
   and dropped so that the instance can complete. After a multi-instance the join counts the instances of one origin.
-- **Call activity.** `call id "label" [process=other_id in=var out=var]`. Data is mapped explicitly. A cycle of calls is
-  an error. An embedded sub-process sees the data of its parent directly.
-- **Expressions.** Small, pure and total: comparisons, `and`, `or`, `not`, literals (bool, number, text); no loops,
-  calls or division. Types: `bool`, `int` (optionally `int[lo..hi]`), `text`, `enum(a, b, c)`, `list(type)`. Variables
-  marked `control` have a finite domain and are known exactly to the verifier; conditions over other data are treated as
-  a free choice.
-- **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole.
+- **Call activity.** `call id "label" [process=other_id in=a,b out=c]`. Data is mapped explicitly: each `in` variable
+  is copied into the variable of the same name of the called process, each `out` variable back; both must be declared
+  on both sides with the same type. The called process is in the same deployment. A cycle of calls is an error. An
+  embedded sub-process sees the data of its parent directly.
+- **Expressions.** Small, pure and total (DATA-006): comparisons, `and`, `or`, `not`, literals (bool, number, text,
+  enum values); no arithmetic, calls or loops. Types: `bool`, `int` (optionally `int[lo..hi]`), `text`,
+  `enum(a, b, c)`, `list(type)`. Variables marked `control` have a finite domain and are known exactly to the verifier;
+  conditions over other data are treated as a free choice.
+- **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole (TRANS-002).
 
 ## Grammar (draft, PEG-style)
 
 ```
-file       <- process_decl (data_decl / node / edges / comment)*
+file       <- process_decl (data_decl / effects_decl / node / edges / comment)*
 process_decl <- "process" id
 data_decl  <- "data" id ":" type "control"?
+effects_decl <- "effects" (key "=" value)+
 type       <- "bool" / "int" ("[" int ".." int "]")? / "text" / "enum" "(" id ("," id)* ")" / "list" "(" type ")"
-node       <- kind id label? attrs? trigger?
+node       <- kind id label? trigger? attrs?
 attrs      <- "[" (key "=" value)+ "]"
+value      <- id ("," id)* / int / duration / "(" expr ")"
 trigger    <- ("timer" / "message" / "terminate" / "error") text?  ("on" id)? "nonint"?
 edges      <- id (edge_op id)+
 edge_op    <- "->" / "-[" expr "]->" / "==>"
@@ -68,14 +80,26 @@ The grammar is a draft; the parser and the final grammar come with the implement
 
 - **LANG-001** The notation compiles to the same internal process graph as the BPMN 2.0 XML reader, so the two formats
   can be cross-checked on reference examples.
-- **LANG-002** Conditions are expressions in a small, pure and total language over declared data. Variables marked
-  `control` have a finite domain and are known exactly to the verifier.
+- **LANG-002** Conditions are expressions in a small, pure and total language over declared data (DATA-006), type
+  checked at compile time. Variables marked `control` have a finite domain and are known exactly to the verifier.
 - **LANG-003** Diagrams in the documentation are generated from the example files (Mermaid first).
 - **LANG-004** A gateway with several incoming and several outgoing edges is rejected.
-- **LANG-005** A split with conditional edges has a default edge, unless its conditions are exhaustive over control data.
+- **LANG-005** A split with conditional edges has a default edge, unless its conditions are exhaustive over control
+  data. The compiler decides exhaustiveness by trying every combination of values of the control variables the
+  conditions read; above 4096 combinations it requires a default edge.
 - **LANG-006** Edges do not cross a sub-process boundary.
 - **LANG-007** Every compiler diagnostic has a stable code, the file and line, a plain sentence and a hint.
 - **LANG-008** A cycle of call activities is rejected.
+- **LANG-009** Every effect request gets its attempt limit and lease duration from the attributes of its task, else from
+  the `effects` declaration of its process, else from the defaults of the compiler: 3 attempts and a lease of one
+  minute. The compiler writes the values into every request; a change of the defaults affects only later deployments.
+  The engine rejects a deployment with a lease that is not longer than its margin of CONC-010.
+- **LANG-010** The parser produces a process graph that does not depend on the syntax: nodes with their kind, id,
+  label, attributes and source position, edges with their condition, the blocks of sub-processes, and the declared
+  data. Checks, translation and diagrams use only the graph, so another input format needs only a reader that
+  produces it.
+- **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
+  with the code `E-NOT-YET`, which names the construct.
 
 ## Diagnostic codes
 
@@ -88,10 +112,17 @@ The grammar is a draft; the parser and the final grammar come with the implement
 | `E-EVENTGW-TARGET` | event-based gateway leads to a node other than `catch` or `receive` | LANG-001 |
 | `E-ERROR-NOCATCH` | error without a catcher in an enclosing scope | TRANS-006 |
 | `E-CALL-CYCLE` | cycle of call activities | LANG-008 |
+| `E-CALL-MISSING` | called process not in the deployment | TRANS-016 |
+| `E-CALL-DATA` | `in` or `out` variable not declared on both sides with the same type | TRANS-016 |
 | `E-JOIN-WAIT` | `wait` larger than the number of incoming edges | LANG-001 |
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
+| `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
+| `E-MSG-OUT` | catch nodes of one message name declare different `out` variables | DATA-007 |
+| `E-ATTR` | unknown attribute, or a value of the wrong form | LANG-001 |
+| `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task or sub-process | LANG-001 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
+| `E-NOT-YET` | construct not translated yet | LANG-011 |
 
 A verifier counterexample is a trace of node ids in this notation.

@@ -1,22 +1,25 @@
 # Supported constructs
 
 The workflow layer follows BPMN 2.0 semantics and terminology where BPMN has a clear, verifiable interpretation. This
-page names each construct as core, deferred or dropped. The translation scheme per construct (with a net picture) is
-added as the construct is implemented.
+page names each construct as core, deferred or dropped. The translation scheme of each construct is a requirement in
+[translation.md](spec/translation.md); a net picture is added here as the construct is implemented.
 
 ## Core
 
 | Construct | Notes | Translation scheme |
 |---|---|---|
-| Sequence, parallel split and merge, exclusive choice and merge, multi-choice, multi-merge, deferred choice (event-based gateway), cycles, standard loop | exclusive choice: conditions in order, default flow, error if none | open |
-| Task kinds: service, script, business rule, send, receive, user, manual | external work as start and completion firings | open |
-| Embedded sub-process and call activity | translated as nested or inlined net; no recursion | open |
+| Sequence, parallel split and merge, exclusive choice and merge, cycles, standard loop | exclusive choice: conditions as guards, in order, default flow; without a match the token stays | TRANS-008, TRANS-003, TRANS-011, TRANS-012 |
+| Deferred choice (event-based gateway) with timer and message catches | the first event wins; timers of the other branches are withdrawn | TRANS-014 |
+| Multi-choice, multi-merge | inclusive gateway | open |
+| Task kinds: service, script, business rule, send, receive, user, manual | external work as start and completion firings; a script runs in a handler, not in the engine; a failure without a catcher leaves the instance stuck | TRANS-009, TRANS-010, TRANS-013 (receive) |
+| Embedded sub-process and call activity | embedded: in place; call: inlined from the same deployment, with its own namespace for data; no recursion | TRANS-015, TRANS-016 |
 | Scope cancel (interrupting boundary events, terminate end event, aborting a sub-process) | resets the tokens of one properly nested scope | open |
 | Event sub-process, interrupting and non-interrupting | handler net on top of scope cancel | open |
 | Multi-instance: sequential, fixed count, count known at run time | token identity; no completion condition | open |
 | Inclusive split; inclusive join in acyclic blocks | dead-path elimination; compile error in a cycle | open |
 | Partial join (n out of m) | counter place; later arrivals are ignored | open |
-| Message, timer and error events | time and messages as tokens in inbox places; error catcher resolved statically | open |
+| Intermediate timer and message catch | time and messages as tokens in inbox places | TRANS-013 |
+| Message start, throw, error and message end, boundary events | error catcher resolved statically | open |
 | Message flow between processes, correlation | outbox and inbox; correlation by key fields | open |
 
 ## Deferred

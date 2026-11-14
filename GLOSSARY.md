@@ -33,6 +33,11 @@ A place into which only the environment puts tokens, for external events (effect
 expirations, messages). No transition has an arc into it.
 _Avoid_: Queue, mailbox
 
+**Withdraw**:
+The removal, by a firing, of every token of some inbox places that its transition names, together with the closing of
+the open outbox entries that answer into them. It takes back a timer or an effect that is no longer awaited.
+_Avoid_: Cancel (reserved for scope cancel), reset (alone)
+
 **Request**:
 An entry in a transition's ordered list of effects and timers. A firing hands one output per request to the shell,
 which turns it into an outbox entry.
@@ -60,9 +65,43 @@ One execution of a process model.
 _Avoid_: Case, job
 
 **Completion**:
-The end of a process instance: it has no token, no open outbox entry and no enabled transition. The transaction that
-brings it there records it in the journal, and the instance accepts no write afterwards.
+The end of a process instance: it has no token outside its message places, no open outbox entry and no enabled
+transition. The transaction that brings it there records it in the journal, and the instance accepts no write
+afterwards.
 _Avoid_: Termination, finish
+
+**Process graph**:
+The form of a process model that the compiler works on: nodes, edges with their conditions, sub-process blocks and
+declared data, each with its source position. It does not depend on the syntax the model was written in.
+_Avoid_: AST, syntax tree
+
+**Deployed process**:
+One version of a process model as the engine runs it: a net together with its description, that is the data schema,
+the guards and data functions of its transitions, the effect specs of its requests and the kind of each inbox place.
+_Avoid_: Compiled model, definition
+
+**Deployment**:
+A bundle of process models compiled together and stored as a whole. Every process in it gets a new process version.
+_Avoid_: Release, upload
+
+**Process version**:
+The number of one deployed process among the deployments of its process, counted from 1. A version never changes, and
+an instance stays on the version it was started from.
+_Avoid_: Revision
+
+**Guard**:
+A condition of a transition over the instance data, evaluated outside the net core. A transition of a deployed process
+is enabled only if its guard holds. Conditions on the edges of exclusive gateways become guards.
+_Avoid_: Precondition, filter
+
+**Message place**:
+An inbox place into which messages of one name are written. Its tokens do not keep an instance from completing.
+_Avoid_: Mailbox, queue
+
+**Message**:
+An input from outside to one process instance, addressed by the instance id and a message name, with an id by which
+duplicates are dropped and optional values. (Messages between instances and correlation by key come later.)
+_Avoid_: Event (alone), signal
 
 **Scope**:
 A properly nested part of a process model (a sub-process or the process itself) that can be cancelled as a whole.
@@ -78,12 +117,12 @@ _Avoid_: Discriminator (the special case n = 1), complex gateway
 ### Data
 
 **Instance data**:
-The named, typed variables of a process instance, declared by its net version. Firings and accepted effect results
-write them; the journal records the written values.
+The named, typed variables of a process instance, declared by its process version. The start of the instance,
+firings, accepted effect results and accepted messages write them; the journal records the written values.
 _Avoid_: Process variables, payload, context
 
 **Data schema**:
-The variables that a net version declares for its instance data, each with its type, together with the limits that
+The variables that a process version declares for its instance data, each with its type and domain, together with the limits that
 every write is checked against.
 
 **Input variable**:
@@ -95,8 +134,9 @@ A variable of the instance data that an effect request names for its result; acc
 into these variables and no others.
 
 **Data function**:
-The deterministic function of a transition, outside the net core, that computes the writes of a firing from the
-instance data, without a clock or input and output.
+The writes of a transition, outside the net core: a list of assignments, each setting a variable to the value of an
+expression over the instance data or unsetting it. It is evaluated deterministically, without a clock or input and
+output.
 _Avoid_: Script, handler (reserved for external work)
 
 ### Durability

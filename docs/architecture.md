@@ -34,7 +34,18 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   once the lease has committed; the result returns as a token. Only the engine reads the injected clock, for the timer
   service, leases, result and failure tokens and the start of an instance; no firing gets it. Not proven, tested; a
   [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
-- **Compiler:** translates process models into nets and checks the rules of [constructs.md](constructs.md).
+- **Compiler** (crate `statur-compiler`): parses a process model into a process graph, checks it and translates it
+  into a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox
+  places ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)).
+  It also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
+
+## Deployment and execution
+
+A deployment is a bundle of process models, compiled and stored as a whole; every process gets a new, immutable
+version, and the store keeps the compiled result, not only the source. The engine serves every stored version and
+starts an instance from a process name or a version, with start data. A message from outside reaches an instance by its
+id and the message name. How an instance of a deployed process runs is one transition system, described in
+[execution.md](spec/execution.md); the store and the shell implement it durably and concurrently.
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).

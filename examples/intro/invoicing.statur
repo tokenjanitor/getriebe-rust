@@ -1,0 +1,11 @@
+// Draft. Called by introductory example 2 (fulfilment).
+process invoicing
+
+data order: bytes
+data invoice: bytes
+
+start    s
+service  write      "Write invoice"    [in=order out=invoice]
+end      e
+
+s -> write -> e

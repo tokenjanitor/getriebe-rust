@@ -5,7 +5,7 @@ data total: int
 data approved: bool control
 
 start    s          "Order received"
-user     check      "Check order"
+user     check      "Check order"    [in=total out=approved]
 xor      decide     "Approved?"
 service  book       "Book order"
 service  reject     "Notify rejection"
