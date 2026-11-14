@@ -2,15 +2,17 @@
 //! measurement basis, not a target; `docs/benchmark.md` describes it and records results. Run it with
 //! `scripts/bench.sh` (options after the script name; `--help` lists them).
 //!
-//! **Engine.** The reference net is the example net of the net core (split, work, join: three firings per instance).
-//! A run creates a pool of instances in a fresh database, then opens it with the profile under test and starts the
-//! store thread with the configuration under test and `workers` threads. Each worker takes the next instance from the pool and fires it to completion: it loads
-//! the instance through a reading connection of its own, chooses the transition as the driver does, sends the firing
-//! to the store thread and waits for the reply, which leaves only after the commit. The latency of a firing is the
-//! time from the load to the reply. A run measures for a fixed time after a warm-up; it ends early, and says so, if the
-//! pool runs out. The variants are the durability profile, group commit on and off, and the number of workers.
+//! **Engine.** The reference net is the example net of the net core; the driver's choice fires `split`, `work` and
+//! `join`, three firings per instance. A run creates a pool of instances in a fresh database, then opens it with the
+//! profile under test and starts the store thread with the configuration under test and `workers` threads. Each worker
+//! takes the next instance from the pool and fires it to completion: it loads the instance through a reading
+//! connection of its own, chooses the transition as the driver does, sends the firing to the store thread and waits
+//! for the reply, which leaves only after the commit. The latency of a firing is the time from the load to the reply.
+//! A run measures for a fixed time once the warm-up is over and every worker has had a reply, so that the first round,
+//! which meets an empty queue, is not measured; it ends early, and says so, if the pool runs out. The variants are the
+//! durability profile, group commit on and off, and the number of workers.
 //!
-//! **Commit.** The cost of the sync alone: single-row transactions on a plain SQLite connection in WAL mode, with the
+//! **Commit.** A minimal SQLite commit: single-row transactions on a plain SQLite connection in WAL mode, with the
 //! `synchronous` and `fullfsync` settings of the profiles. On macOS this includes `synchronous=FULL` with a plain
 //! `fsync`, which is what `durable` would be without `F_FULLFSYNC`; the store itself never runs that way.
 
@@ -25,7 +27,7 @@ use statur_store::{
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,12 +35,14 @@ const USAGE: &str = "\
 usage: scripts/bench.sh [options]
 
   --seconds S      measured time per run (default 3)
-  --warmup S       warm-up before each run, not measured (default 0.5)
+  --warmup S       warm-up before each run, not measured (default 0.5); an engine run
+                   also waits until every worker has had a reply
   --reps N         repetitions of every variant (default 3)
   --workers LIST   worker counts, comma-separated (default 1,4,16,64,256)
   --instances N    instances created per run (default 40000)
   --only PART      engine or commit (default both)
-  --quick          one repetition of one second, workers 1,16,256
+  --quick          one repetition of one second, workers 1,16,256; other options
+                   override it
   --help           this text";
 
 struct Options {
@@ -62,12 +66,17 @@ impl Options {
             engine: true,
             commit: true,
         };
-        let mut args = args.peekable();
+        // `cargo bench` passes `--bench` to every benchmark binary, after the options of the caller.
+        let args: Vec<String> = args.filter(|a| a != "--bench").collect();
+        if args.iter().any(|a| a == "--quick") {
+            o.seconds = 1.0;
+            o.reps = 1;
+            o.workers = vec![1, 16, 256];
+        }
+        let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
             match arg.as_str() {
-                // `cargo bench` passes `--bench` to every benchmark binary.
-                "--bench" => {}
                 "--seconds" => o.seconds = number(&value()?)?,
                 "--warmup" => o.warmup = number(&value()?)?,
                 "--reps" => o.reps = number(&value()?)?,
@@ -80,17 +89,16 @@ impl Options {
                     "commit" => o.engine = false,
                     other => return Err(format!("--only takes engine or commit, not {other}")),
                 },
-                "--quick" => {
-                    o.seconds = 1.0;
-                    o.reps = 1;
-                    o.workers = vec![1, 16, 256];
-                }
+                "--quick" => {}
                 "--help" => return Err(String::new()),
                 other => return Err(format!("unknown option {other}")),
             }
         }
-        if o.seconds <= 0.0 || o.warmup < 0.0 || o.reps == 0 || o.instances == 0 {
+        if !(o.seconds.is_finite() && o.seconds > 0.0) || o.reps == 0 || o.instances == 0 {
             return Err("--seconds, --reps and --instances must be positive".to_string());
+        }
+        if !(o.warmup.is_finite() && o.warmup >= 0.0) {
+            return Err("--warmup must be zero or positive".to_string());
         }
         if o.workers.contains(&0) {
             return Err("a worker count must be positive".to_string());
@@ -106,6 +114,13 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
 }
 
 fn main() -> ExitCode {
+    // Without `--bench`, the binary was started by `cargo test --all-targets` or by hand, not by `cargo bench`.
+    if !std::env::args().any(|a| a == "--bench") {
+        eprintln!(
+            "the reference benchmark runs with scripts/bench.sh (cargo bench); nothing to do"
+        );
+        return ExitCode::SUCCESS;
+    }
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(e) => {
@@ -120,7 +135,8 @@ fn main() -> ExitCode {
             };
         }
     };
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("statur-bench");
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("statur-bench-{}", std::process::id()));
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         settings(&options);
         if options.engine {
@@ -200,9 +216,9 @@ fn engine(dir: &Path, o: &Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("## Engine\n");
     println!(
-        "| profile | group commit | workers | firings/s (median, min–max) | p50 ms | p99 ms | p99.9 ms | max ms | writes per commit |"
+        "| profile | group commit | workers | firings/s (median, min–max) | firings | p50 ms | p99 ms | p99.9 ms | max ms | writes per commit |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for (&(profile, group_commit, workers), runs) in variants.iter().zip(&runs) {
         let rates: Vec<f64> = runs.iter().map(|r| r.firings as f64 / r.seconds).collect();
         let mut latencies: Vec<Duration> = runs.iter().flat_map(|r| r.latencies.clone()).collect();
@@ -215,12 +231,13 @@ fn engine(dir: &Path, o: &Options) -> Result<(), Box<dyn std::error::Error>> {
             ""
         };
         println!(
-            "| {} | {} | {} | {}{} | {} | {} | {} | {} | {:.1} |",
+            "| {} | {} | {} | {}{} | {} | {} | {} | {} | {} | {:.1} |",
             profile.name(),
             on(group_commit),
             workers,
             rate(&rates),
             short,
+            latencies.len(),
             ms(percentile(&latencies, 0.5)),
             ms(percentile(&latencies, 0.99)),
             ms(percentile(&latencies, 0.999)),
@@ -258,8 +275,8 @@ fn engine_run(
     let handle = thread.handle();
     let next = AtomicUsize::new(0);
     let exhausted = Mutex::new(None);
-    let from = Instant::now() + secs(o.warmup);
-    let deadline = from + secs(o.seconds);
+    let replied = AtomicUsize::new(0);
+    let window = OnceLock::new();
     let work = Work {
         handle: &handle,
         net: &net,
@@ -267,7 +284,11 @@ fn engine_run(
         ids: &ids,
         next: &next,
         exhausted: &exhausted,
-        deadline,
+        workers,
+        replied: &replied,
+        warm: Instant::now() + secs(o.warmup),
+        window: &window,
+        seconds: secs(o.seconds),
     };
     let samples = thread::scope(|s| {
         let workers: Vec<_> = readers
@@ -286,13 +307,17 @@ fn engine_run(
     }
     let samples = samples?;
     let exhausted = exhausted.into_inner().unwrap();
-    let to = exhausted.map_or(deadline, |t: Instant| t.min(deadline));
-    if to <= from {
-        return Err(format!(
-            "the pool of {} instances ran out during the warm-up; raise --instances",
+    let too_small = || {
+        format!(
+            "the pool of {} instances ran out before the measurement began; raise --instances",
             o.instances
         )
-        .into());
+    };
+    let &from = window.get().ok_or_else(too_small)?;
+    let deadline = from + secs(o.seconds);
+    let to = exhausted.map_or(deadline, |t: Instant| t.min(deadline));
+    if to <= from {
+        return Err(too_small().into());
     }
     let latencies: Vec<Duration> = samples
         .into_iter()
@@ -319,6 +344,7 @@ fn create_pool(
     let thread = StoreThread::spawn(SqliteStore::open(db, Profile::Dev)?, Config::default())?;
     let handle = thread.handle();
     let (replies, received) = mpsc::channel();
+    let mut closed = None;
     for _ in 0..n {
         let replies = replies.clone();
         let write = Write::Create {
@@ -326,9 +352,13 @@ fn create_pool(
             counts: example::initial_counts(),
             start: 0,
         };
-        handle.send(write, move |r| {
+        // The queue closes only when the store thread has stopped; its error comes with `join` below.
+        if let Err(e) = handle.send(write, move |r| {
             let _ = replies.send(r);
-        })?;
+        }) {
+            closed = Some(e);
+            break;
+        }
     }
     drop(replies);
     drop(handle);
@@ -344,6 +374,9 @@ fn create_pool(
     if let Some(e) = ended.error {
         return Err(e.into());
     }
+    if let Some(e) = closed {
+        return Err(e.into());
+    }
     Ok(ids?)
 }
 
@@ -356,14 +389,22 @@ struct Work<'a> {
     next: &'a AtomicUsize,
     /// When a worker first found the pool empty.
     exhausted: &'a Mutex<Option<Instant>>,
-    deadline: Instant,
+    workers: usize,
+    /// How many workers have had a reply.
+    replied: &'a AtomicUsize,
+    /// The end of the warm-up.
+    warm: Instant,
+    /// The start of the measured time: the end of the warm-up, or the first moment at which every worker has had a
+    /// reply, whichever comes later. Until then the queue has not yet filled.
+    window: &'a OnceLock<Instant>,
+    seconds: Duration,
 }
 
 impl Work<'_> {
-    /// Fires instances from the pool to completion until the deadline; returns for every firing when its reply
-    /// arrived and how long it took from the load.
+    /// Fires instances from the pool to completion until the measured time is over; returns for every firing when its
+    /// reply arrived and how long it took from the load.
     fn run(&self, mut reader: Reader) -> Result<Vec<(Instant, Duration)>, StoreError> {
-        let mut samples = Vec::new();
+        let mut samples: Vec<(Instant, Duration)> = Vec::new();
         'pool: loop {
             let Some(&id) = self.ids.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
                 let now = Instant::now();
@@ -372,7 +413,9 @@ impl Work<'_> {
             };
             loop {
                 let began = Instant::now();
-                if began >= self.deadline {
+                if let Some(&from) = self.window.get()
+                    && began >= from + self.seconds
+                {
                     break 'pool;
                 }
                 let instance = reader.load(self.net, id)?;
@@ -397,6 +440,11 @@ impl Work<'_> {
                     other => unreachable!("the store thread replied with {other:?} to a firing"),
                 }
                 let done = Instant::now();
+                if samples.is_empty()
+                    && self.replied.fetch_add(1, Ordering::SeqCst) + 1 == self.workers
+                {
+                    let _ = self.window.set(done.max(self.warm));
+                }
                 samples.push((done, done - began));
             }
         }

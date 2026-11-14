@@ -6,24 +6,31 @@ today, so that later changes can be compared with them.
 
 ## What it measures
 
-- **Reference net:** the example net of the net core (`crates/statur-core/src/example.rs`): a split, two branches and
-  a join. The lowest enabled transition fires, as in the driver, so an instance takes three firings (`split`, `work`,
-  `join`). The net has no requests and no instance data.
+- **Reference net:** the example net of the net core (`crates/statur-core/src/example.rs`): a split into two parallel
+  branches, a choice on one of them (`work`, or `divide` and `merge`) and a join. The lowest enabled transition fires,
+  as in the driver, so an instance takes three firings (`split`, `work`, `join`). The net has no requests and no
+  instance data.
 - **Workload:** each run creates a pool of 40,000 instances in a fresh database, then opens it with the profile under
   test and starts the store thread ([ADR 0006](adr/0006-embedded-store-sqlite.md)). Each worker thread takes the next
   instance from the pool and fires it to completion: it loads the instance through a reading connection of its own,
   chooses the transition, sends the firing to the store thread and waits for the reply, which leaves only after the
   commit. The shell is not part of the measurement.
 - **Measures:** firings per second, and the latency of a firing, from the load to the reply: the median (p50), the
-  99th and 99.9th percentile and the maximum. *Writes per commit* is the mean size of a group.
+  99th and 99.9th percentile and the maximum. *Firings* is the number of measured firings the percentiles rest on;
+  below about 10,000 the 99.9th percentile is one of the last few samples and says little more than the maximum.
+  *Writes per commit* is the mean size of a group, over the whole run including the warm-up.
 - **Variants:** the profiles `durable` and `dev`, group commit off and on (at most 64 writes per group, the default),
-  and 1, 4, 16, 64 and 256 workers. Each variant runs three times for 3 s after a warm-up of 0.5 s; the repetitions go
-  round the variants. Throughput shows the median and the range of the three runs, latency the percentiles of all
+  and 1, 4, 16, 64 and 256 workers. Each variant runs three times for 3 s. The measured time begins after a warm-up of
+  0.5 s, and not before every worker has had a reply, because the first firings meet an empty queue. The repetitions
+  go round the variants. Throughput shows the median and the range of the three runs, latency the percentiles of all
   firings of the three runs together.
-- **Commit:** the cost of the sync alone, without the engine: single-row transactions on a plain SQLite connection in
-  WAL mode, with the settings of the profiles. On macOS this includes `synchronous=FULL` with a plain `fsync`, which is
-  what `durable` would be without `F_FULLFSYNC`. The store never runs that way, because a plain `fsync` on macOS does
-  not flush the drive cache.
+- **Commit:** a minimal SQLite commit, without the engine: single-row transactions on a plain SQLite connection in WAL
+  mode, with the settings of the profiles. On macOS this includes `synchronous=FULL` with a plain `fsync`, which is
+  what `durable` would be without `F_FULLFSYNC`.
+- **Not measured:** the engine without `F_FULLFSYNC` on macOS. The store sets the pragmas of its profile in one place
+  and refuses a connection whose settings differ ([ADR 0006](adr/0006-embedded-store-sqlite.md)), and no profile
+  leaves out `F_FULLFSYNC`, because a plain `fsync` on macOS does not flush the drive cache. The commit table shows
+  what `F_FULLFSYNC` costs.
 
 ## Running it
 
@@ -46,36 +53,36 @@ Measured on 14 November 2026 with `scripts/bench.sh` (defaults) on `main` at `6b
 
 ### Engine
 
-| profile | group commit | workers | firings/s (median, min–max) | p50 ms | p99 ms | p99.9 ms | max ms | writes per commit |
-|---|---|---|---|---|---|---|---|---|
-| durable | off | 1 | 224 (217–230) | 4.094 | 7.212 | 9.985 | 10.1 | 1.0 |
-| durable | off | 4 | 215 (214–232) | 17.7 | 26.0 | 32.8 | 33.0 | 1.0 |
-| durable | off | 16 | 233 (211–234) | 70.0 | 88.1 | 91.2 | 92.0 | 1.0 |
-| durable | off | 64 | 225 (224–229) | 281.0 | 334.8 | 338.9 | 339.8 | 1.0 |
-| durable | off | 256 | 228 (227–228) | 1114.8 | 1214.0 | 1218.0 | 1219.0 | 1.0 |
-| durable | on | 1 | 220 (208–227) | 4.284 | 7.315 | 11.9 | 14.1 | 1.0 |
-| durable | on | 4 | 463 (438–466) | 8.303 | 12.9 | 17.6 | 24.0 | 2.0 |
-| durable | on | 16 | 1671 (1585–1709) | 9.785 | 15.4 | 22.1 | 24.0 | 8.0 |
-| durable | on | 64 | 5578 (5455–5608) | 11.8 | 19.3 | 22.7 | 23.0 | 33.4 |
-| durable | on | 256 | 8939 (8875–9169) | 27.9 | 39.1 | 44.9 | 45.5 | 63.9 |
-| dev | off | 1 | 11798 (11662–12149) | 0.071 | 0.186 | 1.161 | 7.220 | 1.0 |
-| dev | off | 4 | 16521 (14928–16955) | 0.214 | 1.278 | 1.565 | 5.728 | 1.0 |
-| dev | off | 16 | 16673 (16195–16863) | 0.881 | 2.131 | 2.466 | 6.630 | 1.0 |
-| dev | off | 64 | 16148 (13389–16610) | 3.661 | 11.0 | 25.2 | 53.1 | 1.0 |
-| dev | off | 256 | 16069 (13455–16434) | 15.8 | 31.9 | 37.2 | 42.0 | 1.0 |
-| dev | on | 1 | 11735 (10998–11860) | 0.073 | 0.221 | 1.149 | 4.697 | 1.0 |
-| dev | on | 4 | 20654 (20269–20917) | 0.173 | 0.420 | 1.401 | 2.055 | 2.0 |
-| dev | on | 16 | 25487 (24723–25538) | 0.590 | 1.775 | 2.686 | 5.677 | 8.0 |
-| dev | on | 64 | 25643 (24303–26016) | 2.394 | 4.966 | 8.715 | 13.3 | 36.6 |
-| dev | on | 256 | 25280 (25223–25323) | 9.968 | 12.7 | 14.1 | 14.8 | 63.9 |
+| profile | group commit | workers | firings/s (median, min–max) | firings | p50 ms | p99 ms | p99.9 ms | max ms | writes per commit |
+|---|---|---|---|---|---|---|---|---|---|
+| durable | off | 1 | 215 (207–218) | 1918 | 4.796 | 6.575 | 10.6 | 10.8 | 1.0 |
+| durable | off | 4 | 220 (214–233) | 2000 | 17.7 | 26.7 | 38.1 | 48.2 | 1.0 |
+| durable | off | 16 | 224 (221–235) | 2040 | 69.1 | 87.9 | 97.2 | 98.1 | 1.0 |
+| durable | off | 64 | 224 (222–228) | 2022 | 281.9 | 333.0 | 335.8 | 336.8 | 1.0 |
+| durable | off | 256 | 224 (222–239) | 2054 | 1144.7 | 1217.1 | 1221.9 | 1222.1 | 1.0 |
+| durable | on | 1 | 219 (215–224) | 1973 | 4.138 | 7.022 | 12.0 | 13.9 | 1.0 |
+| durable | on | 4 | 432 (430–440) | 3906 | 9.010 | 13.0 | 18.0 | 19.2 | 2.0 |
+| durable | on | 16 | 1508 (1456–1564) | 13583 | 10.1 | 15.9 | 21.1 | 26.0 | 8.0 |
+| durable | on | 64 | 5215 (5145–5522) | 47646 | 12.0 | 19.9 | 22.9 | 24.5 | 33.0 |
+| durable | on | 256 | 9131 (8875–9152) | 81472 | 27.9 | 37.8 | 41.0 | 41.6 | 63.9 |
+| dev | off | 1 | 12529 (12404–12631) | 112691 | 0.069 | 0.119 | 1.124 | 4.124 | 1.0 |
+| dev | off | 4 | 17081 (17042–17175) | 153893 | 0.210 | 1.225 | 1.419 | 8.105 | 1.0 |
+| dev | off | 16 | 16994 (16731–17038) | 152290 | 0.868 | 2.079 | 2.561 | 7.377 | 1.0 |
+| dev | off | 64 | 16853 (16851–16985) | 152067 | 3.553 | 4.973 | 11.4 | 19.8 | 1.0 |
+| dev | off | 256 | 16699 (16496–16792) | 149959 | 15.4 | 17.4 | 20.7 | 23.0 | 1.0 |
+| dev | on | 1 | 12087 (12019–12113) | 108658 | 0.072 | 0.120 | 1.140 | 1.433 | 1.0 |
+| dev | on | 4 | 21021 (20985–21064) | 189211 | 0.172 | 0.287 | 1.368 | 3.901 | 2.0 |
+| dev | on | 16 | 26247 (25763–26317) | 234984 | 0.578 | 1.245 | 2.276 | 4.336 | 8.0 |
+| dev | on | 64 | 26382 (26012–26635) | 237086 | 2.344 | 4.230 | 5.525 | 15.4 | 35.1 |
+| dev | on | 256 | 25579 (25506–25654) | 230216 | 9.868 | 12.5 | 15.1 | 18.2 | 63.9 |
 
 ### Commit
 
 | synchronous, sync | stands for | commits/s (median, min–max) | p50 ms | p99 ms | max ms |
 |---|---|---|---|---|---|
-| FULL, `F_FULLFSYNC` | `durable` | 236 (230–241) | 4.035 | 5.168 | 57.6 |
-| FULL, `fsync` | `durable` without `F_FULLFSYNC` (not a profile) | 12954 (11925–13636) | 0.030 | 0.059 | 497.0 |
-| NORMAL | `dev` | 95865 (94580–96672) | 0.009 | 0.022 | 3.306 |
+| FULL, `F_FULLFSYNC` | `durable` | 237 (233–238) | 4.049 | 5.159 | 9.908 |
+| FULL, `fsync` | `durable` without `F_FULLFSYNC` (not a profile) | 11570 (11561–11603) | 0.028 | 0.052 | 521.7 |
+| NORMAL | `dev` | 97488 (97203–97601) | 0.009 | 0.021 | 4.216 |
 
 ### Reading the results
 
@@ -84,14 +91,17 @@ Measured on 14 November 2026 with `scripts/bench.sh` (defaults) on `main` at `6b
   the latency grows with them.
 - **Group commit pays only when writes wait.** The store thread commits as soon as a write is waiting and does not
   wait for more, so a group holds the writes that arrived during the previous commit. With one worker nothing changes.
-  Here a group held about half the workers, up to the limit of 64; the other half was probably loading or receiving
-  its reply. At 256 workers `durable` reaches about 40 times the rate without group commit, with a median latency of
+  Here a group held about half the workers, up to the limit of 64. A likely reason: the workers released by one
+  commit send their next firing while the following commit runs, so they land in the group after it, and two halves
+  take turns. At 256 workers `durable` reaches about 40 times the rate without group commit, with a median latency of
   28 ms.
 - **`dev` does not sync per commit.** It reaches about 12,000 firings per second with one worker and levels off at
-  about 16,000 from 4 workers on without group commit, and at about 25,000 from 16 workers on with it. Without a sync
+  about 17,000 from 4 workers on without group commit, and at about 26,000 from 16 workers on with it. Without a sync
   per commit, the limit is probably the work of the single store thread.
-- **`F_FULLFSYNC` is the price of `durable` on macOS:** a plain `fsync` commits about 55 times as often, but does not
+- **`F_FULLFSYNC` is the price of `durable` on macOS:** a plain `fsync` commits about 50 times as often, but does not
   flush the drive cache, so it does not give the guarantee of the profile.
-- **Spread:** the three runs of a variant lie within about 12 % of each other, except two runs of `dev` without group
-  commit that were about 17 % slower. The commit table, which has no engine in it, shows that the disk alone has single
-  commits of tens to hundreds of milliseconds.
+- **Spread:** the three runs of a variant lie within about 7 % of their median. An earlier full run on the same
+  machine, before the warm-up waited for every worker, gave medians within about 7 % of these, except `durable` with
+  group commit at 16 workers, which was 11 % faster.
+- **Outliers:** with a plain `fsync`, single commits took about half a second in every run; the cause was not
+  investigated.

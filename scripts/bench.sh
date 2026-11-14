@@ -5,6 +5,17 @@ source "$(dirname "$0")/lib.sh"
 
 use_pinned_toolchain
 
+bench() {
+  cargo bench --quiet -p statur-store --bench reference -- "$@"
+}
+
+for arg in "$@"; do
+  if [ "$arg" = "--help" ]; then
+    bench --help
+    exit
+  fi
+done
+
 echo "## Machine"
 echo
 case "$(uname -s)" in
@@ -13,7 +24,8 @@ case "$(uname -s)" in
     echo "- macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
     ;;
   Linux)
-    echo "- $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1), $(nproc) cores"
+    cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)"
+    echo "- ${cpu:-$(uname -m) CPU}, $(nproc) cores, $(awk '/^MemTotal:/ { print int($2 / 1048576) }' /proc/meminfo) GiB"
     echo "- $(uname -sr), $(uname -m)"
     ;;
   *)
@@ -21,7 +33,7 @@ case "$(uname -s)" in
     ;;
 esac
 echo "- $(rustc --version)"
-echo "- commit $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- || echo ' (with local changes)')"
+echo "- commit $(git rev-parse --short HEAD)$([ -z "$(git status --porcelain)" ] || echo ' (with local changes)')"
 echo
 
-cargo bench --quiet -p statur-store --bench reference -- "$@"
+bench "$@"
