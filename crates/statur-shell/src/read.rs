@@ -58,9 +58,10 @@ impl View for ModelStore {
 /// The step of a firing worker for `Command::Read`: reads instance `id` and prepares its next firing. If the
 /// transition that fired last is not known (`Last::Unknown`, after a start), it is taken from the journal.
 ///
-/// The instance is complete (FIRE-008) if no transition is enabled, no token is left and no outbox entry is open. The
-/// outbox is read after the instance, in a read of its own; an answer committed in between would close an entry and
-/// write a token, so the instance is read once more and counts as complete only if its version has not moved.
+/// The store completes an instance in the transaction that leaves it complete (FIRE-008), so a complete instance has
+/// nothing to fire. Its plan is `Plan::Complete` only if its creation completed it (its journal holds only the
+/// completion record): the creation reported no completion, and nothing but the creation wakes such an instance.
+/// Otherwise the firing that completed it has reported it, and the plan is `Plan::Idle`.
 pub fn prepare<V: View + ?Sized>(
     view: &mut V,
     net: &Net,
@@ -70,22 +71,23 @@ pub fn prepare<V: View + ?Sized>(
     refused: Option<&Refused>,
 ) -> Result<Prepared, StoreError> {
     let instance = view.load(net, id)?;
+    if instance.completed {
+        return Ok(Prepared {
+            version: instance.version,
+            last: None,
+            plan: if instance.version == 1 {
+                Plan::Complete
+            } else {
+                Plan::Idle
+            },
+        });
+    }
     let last = match last {
         Last::Known(t) => t,
         Last::Unknown => choice::last_fired(&view.journal(id)?),
     };
     let plan = match choice::prepare(net, description, &instance, last, refused) {
         Some(fire) => Plan::Fire(fire),
-        None if instance.marking.token_slice().is_empty() => {
-            let outbox = view.outbox(id)?;
-            if choice::is_complete(&instance, &outbox)
-                && view.load(net, id)?.version == instance.version
-            {
-                Plan::Complete
-            } else {
-                Plan::Idle
-            }
-        }
         None => Plan::Idle,
     };
     Ok(Prepared {
@@ -95,13 +97,15 @@ pub fn prepare<V: View + ?Sized>(
     })
 }
 
-/// The scan of the instances (ADR 0004, CONC-009): the instances that have an enabled transition, in id order. With
-/// `outbox`, also the open outbox entries of all instances (the outbox scan at start, FIRE-006).
+/// The scan of the instances (ADR 0004, CONC-009): the instances that have an enabled transition, in id order; a
+/// complete instance has none (FIRE-008). With `outbox`, also the open outbox entries of all instances (the outbox scan
+/// at start, FIRE-006).
 pub fn scan<V: View + ?Sized>(view: &mut V, net: &Net, outbox: bool) -> Result<Scan, StoreError> {
     let mut ready = Vec::new();
     for id in view.instances()? {
         let instance = view.load(net, id)?;
-        if choice::choose(net, &instance.marking, None, |_| false).is_some() {
+        if !instance.completed && choice::choose(net, &instance.marking, None, |_| false).is_some()
+        {
             ready.push(id);
         }
     }

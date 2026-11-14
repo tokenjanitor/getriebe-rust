@@ -14,9 +14,9 @@ use std::str::FromStr;
 /// Identity of a process instance. The store issues ids from 1 in creation order.
 pub type InstanceId = u64;
 
-/// Version of a process instance: the number of its journal records, that is of its firings and of the tokens written
-/// into its inbox places. A new instance has version 0, and journal record `seq` moved the instance from version
-/// `seq - 1` to `seq`.
+/// Version of a process instance: the number of its journal records, that is of its firings, of the tokens written
+/// into its inbox places and of its completion. A new instance has version 0, and journal record `seq` moved the
+/// instance from version `seq - 1` to `seq`.
 pub type Version = u64;
 
 /// The number of an attempt of an effect, counted from 1; 0 stands for no attempt yet.
@@ -39,6 +39,8 @@ pub struct Instance {
     pub answers: Vec<(Id, OutboxId)>,
     /// The instance data: the value of every variable that has been written (DATA-001).
     pub data: Data,
+    /// Whether the instance is complete: its journal ends with the completion record (FIRE-008).
+    pub completed: bool,
 }
 
 /// The id of an outbox entry: the process instance, the journal position of the firing that created it (the version
@@ -182,9 +184,9 @@ pub enum Answer {
     Timer,
 }
 
-/// A journal record: a firing with the values it wrote, or a token written into an inbox place together with the
-/// outbox entry it answers and the values written with it (DATA-004). The values of a failure or a timer token are
-/// empty.
+/// A journal record: a firing with the values it wrote, a token written into an inbox place together with the outbox
+/// entry it answers and the values written with it (DATA-004), or the completion of the instance (FIRE-008), which is
+/// its last record. The values of a failure or a timer token are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Fire {
@@ -198,26 +200,38 @@ pub enum Record {
         answers: OutboxId,
         values: Data,
     },
+    Complete,
 }
 
 impl Record {
-    /// The journal entry of the net core that this record replays as (FIRE-004).
-    pub fn entry(&self) -> JournalEntry {
+    /// The journal entry of the net core that this record replays as (FIRE-004); `None` for the completion, which
+    /// changes no marking.
+    pub fn entry(&self) -> Option<JournalEntry> {
         match self {
             Record::Fire {
                 transition,
                 binding,
                 ..
-            } => JournalEntry::Fire {
+            } => Some(JournalEntry::Fire {
                 transition: *transition,
                 binding: binding.clone(),
-            },
-            Record::Inbox { place, time, .. } => JournalEntry::Inbox {
+            }),
+            Record::Inbox { place, time, .. } => Some(JournalEntry::Inbox {
                 place: *place,
                 time: *time,
-            },
+            }),
+            Record::Complete => None,
         }
     }
+}
+
+/// Whether an instance with marking `m` of `net` is complete (FIRE-008), given whether it has an open outbox entry: no
+/// token, no open entry and no enabled transition. Without a token, only a transition without input arcs can be
+/// enabled.
+pub fn is_complete(net: &Net, m: &Marking, open_entry: bool) -> bool {
+    m.token_slice().is_empty()
+        && !open_entry
+        && (0..net.transition_count()).all(|t| !m.is_enabled(net, t))
 }
 
 /// What a firing names: the version it was computed on, the transition, the binding, one effect spec per effect
@@ -232,13 +246,15 @@ pub struct FireArgs {
     pub writes: Data,
 }
 
-/// A committed firing: the version it produced, what it changed, and the outbox entries it created, one per output in
-/// request order.
+/// A committed firing: the version it produced, what it changed, the outbox entries it created, one per output in
+/// request order, and whether its transaction also completed the instance, with a completion record at `version + 1`
+/// (FIRE-008).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Commit {
     pub version: Version,
     pub firing: Firing,
     pub entries: Vec<OutboxEntry>,
+    pub completed: bool,
 }
 
 /// An accepted answer: the version it produced and the token it wrote.
@@ -252,9 +268,15 @@ pub struct Accepted {
 ///
 /// A store keeps no nets and no schemas; the caller passes the net and the data schema of an instance to every call
 /// that needs them, and it passes the same ones for every call on an instance. The store detects a net that does not
-/// fit (`WrongNet`), but not a different schema. Every write is atomic: it takes effect completely or not at all (STORE-001), and a write that fails
-/// changes nothing. The writes are `create`, `fire`, `lease` and `answer`; only `fire` and `answer` change instance
-/// data (DATA-003). Both stores check the conditions of a write in the order given here, so that they fail alike.
+/// fit (`WrongNet`), but not a different schema. Every write is atomic: it takes effect completely or not at all
+/// (STORE-001), and a write that fails changes nothing. The writes are `create`, `fire`, `lease` and `answer`; only
+/// `fire` and `answer` change instance data (DATA-003). Both stores check the conditions of a write in the order given
+/// here, so that they fail alike.
+///
+/// A creation or a firing that leaves the instance complete (FIRE-008: no token, no open outbox entry, no enabled
+/// transition) completes it in the same transaction: it appends the completion record and increments the version once
+/// more (STORE-011). A complete instance accepts no write: a firing fails with `Completed`, and a lease or an answer
+/// with `EntryClosed`, since a complete instance has no open entry.
 ///
 /// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
 /// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`) and is at most the limit of a
@@ -263,7 +285,10 @@ pub struct Accepted {
 /// a result variable of the request (`NotResult`).
 pub trait Store {
     /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0 and no
-    /// instance data (DATA-001). NET-005, NET-008
+    /// instance data (DATA-001). NET-005, NET-008. If the initial marking is complete, the instance is completed at
+    /// version 1 (FIRE-008, STORE-011).
+    ///
+    /// Fails, in this order: `WrongNet`; `IdsExhausted`; `OutOfRange` if the next id or `start` is above `MAX_STORED`.
     fn create(
         &mut self,
         net: &Net,
@@ -286,13 +311,16 @@ pub trait Store {
     /// entry per request is stored with the id `(id, version + 1, index)` (FIRE-009), open, and for an effect at
     /// attempt 0 with the handler, attempt limit, lease duration and result variables of its spec and the copy of its
     /// input variables after the writes (FIRE-010); the journal has the record with `seq = version + 1` and the writes
-    /// (DATA-004), and the instance has version `version + 1`.
+    /// (DATA-004), and the instance has version `version + 1`. If the instance is complete then, the same transaction
+    /// completes it: the completion record follows with `seq = version + 2`, and the instance has version `version + 2`
+    /// (FIRE-008, STORE-011).
     ///
-    /// Fails, in this order: `NoInstance`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
+    /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
     /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, or a spec names a
     /// variable that `schema` does not declare; `OutOfRange` if a deadline, a lease duration or the new version is
-    /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002).
+    /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002); `OutOfRange` if the version of the
+    /// completion is above `MAX_STORED`.
     fn fire(
         &mut self,
         net: &Net,
@@ -347,6 +375,8 @@ pub trait Store {
 pub enum StoreError {
     /// There is no instance with this id.
     NoInstance(InstanceId),
+    /// The instance is complete and accepts no write. STORE-011
+    Completed(InstanceId),
     /// The instance has another version than the caller expected: the caller's view is stale. STORE-003
     Stale {
         expected: Version,
@@ -406,6 +436,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::NoInstance(id) => write!(f, "no process instance {id}"),
+            StoreError::Completed(id) => write!(f, "process instance {id} is complete"),
             StoreError::Stale { expected, actual } => {
                 write!(
                     f,

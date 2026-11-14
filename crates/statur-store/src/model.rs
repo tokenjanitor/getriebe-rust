@@ -46,6 +46,7 @@ struct InstanceState {
     /// The entry each live inbox token answers.
     answers: BTreeMap<Id, OutboxId>,
     data: Data,
+    completed: bool,
 }
 
 impl ModelStore {
@@ -59,6 +60,27 @@ impl ModelStore {
 
     fn outbox_entry(&self, id: OutboxId) -> Result<&OutboxEntry, StoreError> {
         self.outbox.get(&id).ok_or(StoreError::NoEntry(id))
+    }
+
+    /// Whether instance `id`, with marking `m`, would be complete (FIRE-008): no token left, none of its outbox entries
+    /// open, and no transition of `net` that can fire, which without tokens means none without input arcs.
+    fn completable(&self, net: &Net, id: InstanceId, m: &Marking) -> bool {
+        let open = self
+            .outbox
+            .values()
+            .any(|e| e.id.instance == id && e.state == EntryState::Open);
+        m.token_slice().is_empty()
+            && !open
+            && (0..net.transition_count()).all(|t| m.lowest_binding(net, t).is_none())
+    }
+}
+
+impl InstanceState {
+    /// Appends the completion record and marks the instance complete (FIRE-008, STORE-011).
+    fn complete(&mut self) {
+        self.version += 1;
+        self.journal.push(Record::Complete);
+        self.completed = true;
     }
 }
 
@@ -136,8 +158,16 @@ impl Store for ModelStore {
                 journal: Vec::new(),
                 answers: BTreeMap::new(),
                 data: Data::new(),
+                completed: false,
             },
         );
+        // FIRE-008, STORE-011: an instance that starts complete is completed by its creation.
+        if self.completable(net, id, &marking) {
+            self.instances
+                .get_mut(&id)
+                .ok_or(StoreError::NoInstance(id))?
+                .complete();
+        }
         Ok(id)
     }
 
@@ -154,6 +184,7 @@ impl Store for ModelStore {
             marking: e.marking(net)?,
             answers: e.answers.iter().map(|(&k, &a)| (k, a)).collect(),
             data: e.data.clone(),
+            completed: e.completed,
         })
     }
 
@@ -169,6 +200,9 @@ impl Store for ModelStore {
         fire: &FireArgs,
     ) -> Result<Commit, StoreError> {
         let e = self.instance(id)?;
+        if e.completed {
+            return Err(StoreError::Completed(id));
+        }
         if e.version != fire.version {
             return Err(StoreError::Stale {
                 expected: fire.version,
@@ -250,6 +284,11 @@ impl Store for ModelStore {
         }
         storable(position)?;
         let data = after_writes(schema, &e.data, &fire.writes, None).map_err(StoreError::Data)?;
+        // The firing closes no entry; the entries it creates are open.
+        let completes = created.is_empty() && self.completable(net, id, &marking);
+        if completes {
+            storable(position.checked_add(1).ok_or(StoreError::OutOfRange)?)?;
+        }
         let e = self
             .instances
             .get_mut(&id)
@@ -266,6 +305,9 @@ impl Store for ModelStore {
             binding: fire.binding.clone(),
             writes: fire.writes.clone(),
         });
+        if completes {
+            e.complete();
+        }
         for entry in &created {
             self.outbox.insert(entry.id, entry.clone());
         }
@@ -273,6 +315,7 @@ impl Store for ModelStore {
             version: position,
             firing,
             entries: created,
+            completed: completes,
         })
     }
 

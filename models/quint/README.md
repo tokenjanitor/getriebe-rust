@@ -50,6 +50,10 @@ The model describes the design, not the Rust code. Model-based tests (below) con
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
   duplicates and accepts only the next sequence number of the sender; the sender's entry is closed in a separate
   transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable.
+- **Completion** is a step of its own, computed and committed like a firing when an instance has no token and no
+  open entry. The store completes an instance in the transaction of the firing that leaves it so (FIRE-008), so a run
+  of the engine is a run of the model in which the completion follows that firing with no step in between; the runs
+  of the model with a crash between the two do not occur in the engine.
 - **Time** is a global clock that advances only while a lease or timer is pending. Only the timer service and lease
   expiry read it, never a firing (TIME-001).
 - **Crashes** may happen between any two steps, a bounded number of times; each step is one store transaction or one

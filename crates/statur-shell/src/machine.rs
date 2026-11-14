@@ -23,9 +23,11 @@
 //! (CONC-005). The choice within an instance is that of [`crate::choice`] (CONC-003, CONC-004). Everything depends
 //! only on the order of the events, so the machine is deterministic.
 //!
-//! **Completion** (FIRE-008). A worker that finds no token and no open outbox entry reports the instance complete;
-//! the check runs in the worker's step on the instance, so no other firing of it can interleave. The store keeps no
-//! record of completion yet: the notice is lost if the engine stops before the worker's read.
+//! **Completion** (FIRE-008). The store completes an instance in the transaction of the firing that leaves it without
+//! a token, an open outbox entry and an enabled transition, or of its creation (STORE-011). The machine tells the
+//! completion when the reply of that firing comes (`Commit::completed`), or when a worker reads an instance that its
+//! creation completed, and forgets the instance: a complete instance has nothing to fire and gets no hint from a scan.
+//! The notice is volatile; the completion is not.
 //!
 //! **Stop** (STORE-005). When the store thread stops after a commit or sync error (`Event::StoreStopped`), the
 //! machine stops: it issues no command any more and ignores every later event; only a restart, with its scan,
@@ -75,7 +77,7 @@ pub enum Plan {
     Fire(FireArgs),
     /// Nothing to fire.
     Idle,
-    /// Nothing to fire, no token left and no open outbox entry (FIRE-008).
+    /// The instance is complete since its creation (FIRE-008); its completion is to be told.
     Complete,
 }
 
@@ -123,7 +125,7 @@ pub enum Notice {
     /// The store refused a timer token for outbox entry `entry`, with `error`; the entry is not tried again until the
     /// engine restarts. The effect worker tells its refusals as `Notice::Effect`.
     AnswerRefused { entry: OutboxId, error: StoreError },
-    /// The instance is complete (FIRE-008).
+    /// The instance is complete (FIRE-008): a firing or its creation has completed it in the store.
     Completed(InstanceId),
     /// The store thread has stopped, and so has the machine (STORE-005).
     Stopped,
@@ -477,6 +479,14 @@ impl Machine {
                     version: commit.version,
                     transition,
                 }));
+                if commit.completed {
+                    // FIRE-008: the firing completed the instance; nothing is left to fire.
+                    self.last.remove(&id);
+                    self.refused.remove(&id);
+                    out.push(Command::Notify(Notice::Completed(id)));
+                    self.end_turn(id, false);
+                    return;
+                }
                 self.last.insert(id, Some(transition));
                 self.refused.remove(&id);
                 out.extend(

@@ -8,16 +8,19 @@
 - **FIRE-003** Effects requested through the outbox run only after the commit, and an attempt is handed out only after
   its lease has committed.
 - **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking. The journal
-  records every change of the marking: each firing and each token written into an inbox place, and each such change
-  checks and increments the version.
+  records every change of the marking (each firing and each token written into an inbox place) and the completion of
+  the instance; each record increments the version, and a firing or a token also checks it.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
 - **FIRE-006** Every committed outbox entry is executed at least once. Recovery is a scan of the outbox; the marking is
   not rebuilt from a log.
 - **FIRE-007** Every effect has a stable id that all its attempts carry. Its result returns as a token in its result
   place, or its failure as a token in its failure place, carrying that id; duplicate results and results of stale
   attempts are dropped.
-- **FIRE-008** A process instance is complete when no token is left and no outbox entry of it is open. The check
-  happens inside the firing step.
+- **FIRE-008** A process instance is complete when it has no token, no open outbox entry and no enabled transition.
+  The transaction that leaves an instance in this state (a firing, or its creation if the initial marking is already
+  so) completes it: it appends a completion record to the journal after the record of the firing, increments the
+  version once more and marks the instance complete. A token that answers an outbox entry never completes an
+  instance, since it leaves a token. A complete instance stays complete; the shell schedules it no more.
 
 ## Outbox and inbox
 
@@ -51,8 +54,8 @@ the token and the instance data completely.
 ## Store contract
 
 The net core and the shell assume the following from the store; for them these are trusted assumptions. The embedded
-store establishes STORE-003, STORE-009 and STORE-010 with its own code, checked by tests, and the others by relying on
-SQLite and the platform (see below).
+store establishes STORE-003, STORE-009, STORE-010 and STORE-011 with its own code, checked by tests, and the others by
+relying on SQLite and the platform (see below).
 
 - **STORE-001** A commit is atomic.
 - **STORE-002** A committed transaction survives a crash of the process. In the `durable` profile it also survives a
@@ -70,6 +73,10 @@ SQLite and the platform (see below).
   entry is open and, for an effect, the token belongs to the current attempt. Accepting writes the token, the data that
   comes with it and the journal record, increments the version current in the transaction and closes the entry, all in
   one transaction; otherwise nothing changes.
+- **STORE-011** Completion is part of the transaction that makes an instance complete (FIRE-008): within it the store
+  checks that the instance has no token, no open outbox entry and no enabled transition, and only then appends the
+  completion record and marks it complete. A write to a complete instance is rejected and changes nothing: a firing,
+  a lease, a token that answers an outbox entry and, with messages, a delivery (CONC-006).
 
 The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
 [ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:

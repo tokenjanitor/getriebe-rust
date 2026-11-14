@@ -119,8 +119,11 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
         }
         inbox.sort();
     }
+    // A draining net, in which every transition consumes and produces little, runs its instances out of tokens, so that
+    // firings complete them (FIRE-008).
+    let draining = rng.chance(40);
     let mut specs = Vec::new();
-    let transitions = (0..1 + rng.index(6))
+    let mut transitions: Vec<Transition> = (0..1 + rng.index(6))
         .map(|_| {
             let mut requests = Vec::new();
             let mut effects = Vec::new();
@@ -158,17 +161,35 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
                 effects,
                 data: None,
             });
+            let mut pre: Vec<usize> = (0..places)
+                .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
+                .collect();
+            if draining && pre.iter().all(|&w| w == 0) {
+                pre[rng.index(places)] = 1;
+            }
+            let post = (0..places)
+                .map(|p| match (inbox.contains(&p), draining) {
+                    (true, _) => 0,
+                    (false, true) => usize::from(rng.chance(10)),
+                    (false, false) => rng.index(3),
+                })
+                .collect();
             Transition {
-                pre: (0..places)
-                    .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
-                    .collect(),
-                post: (0..places)
-                    .map(|p| if inbox.contains(&p) { 0 } else { rng.index(3) })
-                    .collect(),
+                pre,
+                post,
                 requests,
             }
         })
         .collect();
+    // In a draining net every place has a transition that consumes from it, so that no token stays for good.
+    if draining {
+        for p in 0..places {
+            if transitions.iter().all(|t| t.pre[p] == 0) {
+                let k = rng.index(transitions.len());
+                transitions[k].pre[p] = 1;
+            }
+        }
+    }
     (
         Net::new(places, inbox, transitions).unwrap(),
         Description {
@@ -342,10 +363,13 @@ fn outcome(r: &Result<String, StoreError>) -> String {
     }
 }
 
-/// The name of the outcome, for the coverage counts: `Ok` or the error variant, for a data error with its kind, for
-/// example `Data:WrongType`.
+/// The name of the outcome, for the coverage counts: `Ok` (`Ok:completed` for a firing that completed its instance)
+/// or the error variant, for a data error with its kind, for example `Data:WrongType`.
 fn outcome_name(r: &Result<String, StoreError>) -> String {
     match r {
+        Ok(v) if v.starts_with("Commit {") && v.contains("completed: true") => {
+            "Ok:completed".to_string()
+        }
         Ok(_) => "Ok".to_string(),
         Err(StoreError::Data(e)) => {
             let text = format!("{e:?}");
@@ -680,8 +704,10 @@ impl Coverage {
 /// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
 /// store interface promises them. Rarer outcomes (a deadline or a value out of range in a firing, a stale failure)
 /// occur too, but are not required.
-const MUST_COVER: [(&str, &str); 34] = [
+const MUST_COVER: [(&str, &str); 36] = [
     ("fire", "Ok"),
+    ("fire", "Ok:completed"),
+    ("fire", "Completed"),
     ("fire", "Stale"),
     ("fire", "WrongNet"),
     ("fire", "NotEnabled"),
@@ -776,11 +802,11 @@ fn differential(
     n
 }
 
-// FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009, STORE-010,
-// NET-003, DATA-001, DATA-002, DATA-003, DATA-004: on random nets with effects, timers and random schemas the SQLite
-// store behaves exactly like the model store: firings with their writes and outbox entries with their inputs, leases,
-// answers with their values and the outbox scan, including failed writes, which change nothing. The run must exercise
-// every outcome in `MUST_COVER`.
+// FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-008, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009,
+// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004: on random nets with effects, timers and random
+// schemas the SQLite store behaves exactly like the model store: firings with their writes and outbox entries with
+// their inputs, completions, leases, answers with their values and the outbox scan, including failed writes (also
+// those to complete instances), which change nothing. The run must exercise every outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
     let test = "sqlite_store_agrees_with_the_model_store";
@@ -802,14 +828,14 @@ fn sqlite_store_agrees_with_the_model_store_long() {
     differential(test, Rng::from_env(test), Profile::Dev, 300, 200, true);
 }
 
-// A seed whose first 40 nets give no result with a data error, so that `Data:NotResult` and `Data` of a result are
-// missing; the run goes on until it has them. A change to the generator changes what a seed does: then run
+// A seed whose first 40 nets miss an outcome of `MUST_COVER` (with this generator a result with a data error); the run
+// goes on until it has them. A change to the generator changes what a seed does: then run
 // `sqlite_store_agrees_with_the_model_store` with `--nocapture` over a range of `STATUR_SEED` values and take a seed
-// whose run prints more than 40 nets (about one in two hundred does).
+// whose run prints more than 40 nets (about one in thirty-five does).
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
-    let seed = 1794686125977759000;
+    let seed = 98;
     let nets = differential(test, Rng::new(seed), Profile::Dev, 40, 80, true);
     assert!(nets > 40, "seed {seed} was covered within 40 nets");
 }

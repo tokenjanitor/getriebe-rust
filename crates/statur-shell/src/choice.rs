@@ -12,7 +12,7 @@
 
 use statur_core::net::{Binding, Marking, Net};
 use statur_store::driver::Description;
-use statur_store::{EntryState, FireArgs, Instance, OutboxEntry, Record, Version};
+use statur_store::{FireArgs, Instance, Record, Version};
 use std::collections::BTreeSet;
 
 /// Transitions that were refused at a version of an instance and are not tried again until the instance changes
@@ -71,11 +71,6 @@ pub fn prepare(
 pub fn last_fired(journal: &[Record]) -> Option<usize> {
     journal.iter().rev().find_map(|r| match r {
         Record::Fire { transition, .. } => Some(*transition),
-        Record::Inbox { .. } => None,
+        Record::Inbox { .. } | Record::Complete => None,
     })
-}
-
-/// Whether an instance is complete: no token is left and no outbox entry of it is open (FIRE-008).
-pub fn is_complete(instance: &Instance, outbox: &[OutboxEntry]) -> bool {
-    instance.marking.token_slice().is_empty() && outbox.iter().all(|e| e.state != EntryState::Open)
 }

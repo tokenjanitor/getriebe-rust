@@ -9,7 +9,7 @@
 use crate::data::{Data, DataSchema, Value};
 use crate::store::{
     Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxId, Outcome,
-    Record, Store, StoreError,
+    Record, Store, StoreError, is_complete,
 };
 use statur_core::net::{Binding, Id, Marking, Net, Output};
 use std::collections::BTreeMap;
@@ -84,6 +84,9 @@ pub fn fire_next<S: Store + ?Sized>(
 ///
 /// - the journal has one record per version, and its replay from the initial counts, firing by firing and token by
 ///   token through the net core, yields the stored marking (FIRE-004);
+/// - the instance is marked complete exactly when its journal ends with the completion record, which is its only
+///   completion record, and exactly when it is complete: no token, no open outbox entry and no enabled transition
+///   (FIRE-008, STORE-011);
 /// - the outbox entries of the instance are exactly those that the firings of the journal requested, with the ids of
 ///   FIRE-009 and the places and deadlines of the outputs;
 /// - every inbox record answers an entry created earlier, and every entry is answered at most once: exactly the closed
@@ -209,7 +212,24 @@ pub fn check<S: Store + ?Sized>(
                     .map_err(|what| corrupt(format!("record {position}: {what}")))?;
                 live.insert(write.token.id, *answers);
             }
+            Record::Complete if position == journal.len() as u64 => {}
+            Record::Complete => {
+                return Err(corrupt(format!(
+                    "the completion is record {position}, not the last one"
+                )));
+            }
         }
+    }
+    // FIRE-008, STORE-011: marked complete exactly when the journal ends with the completion, and that exactly when the
+    // instance is complete.
+    let recorded = matches!(journal.last(), Some(Record::Complete));
+    let open = outbox.iter().any(|e| e.state == EntryState::Open);
+    let complete = is_complete(net, &m, open);
+    if instance.completed != recorded || recorded != complete {
+        return Err(corrupt(format!(
+            "marked complete: {}, completion recorded: {recorded}, complete: {complete}",
+            instance.completed
+        )));
     }
     if m != instance.marking {
         return Err(corrupt("the replay differs from the marking".to_string()));
@@ -220,7 +240,7 @@ pub fn check<S: Store + ?Sized>(
         ));
     }
     // The proven replay of the net core agrees (FIRE-004).
-    let entries: Vec<_> = journal.iter().map(Record::entry).collect();
+    let entries: Vec<_> = journal.iter().filter_map(Record::entry).collect();
     match Marking::replay(net, &instance.counts, m.start_time(), &entries) {
         Ok(replayed) if replayed == m => {}
         other => return Err(corrupt(format!("the journal does not replay: {other:?}"))),

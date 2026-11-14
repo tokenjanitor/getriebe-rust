@@ -22,7 +22,8 @@ little because firings are short and external work already runs in parallel.
 
 ## Consequences
 
-- No janitor-like process is needed for completion, because the completion check happens inside the serialized firing.
+- No janitor-like process is needed for completion: the transaction of the firing that leaves an instance complete
+  also records its completion.
 - The ready-to-run hint for an instance is only a hint; the marking is the truth, so a lost hint is found again by a
   scan of instances with enabled automatic transitions.
 - Throughput is measured with a reference benchmark but not optimized yet. The store may batch commits as long as each

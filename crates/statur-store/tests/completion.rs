@@ -1,0 +1,337 @@
+//! The completion of a process instance (FIRE-008, STORE-011): the transaction that leaves an instance without a
+//! token, an open outbox entry and an enabled transition completes it, and a complete instance accepts no write. Each
+//! test runs against both stores.
+
+mod common;
+
+use common::Scratch;
+use statur_core::net::{Binding, Net, Request, Transition};
+use statur_store::driver::{self, Description};
+use statur_store::{
+    Answer, Data, DataSchema, FireArgs, InstanceId, ModelStore, OutboxId, Profile, Record,
+    SqliteStore, Store, StoreError,
+};
+
+const START: usize = 0;
+const WAIT: usize = 1;
+const RESULT: usize = 2;
+const FAILURE: usize = 3;
+const ASK: usize = 0;
+const OK: usize = 1;
+
+/// A net that ends without a token: `ask` consumes the start token, keeps a token in `WAIT` and requests an effect;
+/// `ok` and `failed` consume the waiting token with the result or the failure and produce nothing.
+fn ending_net() -> Net {
+    let row = |pairs: &[usize]| {
+        let mut v = vec![0; 4];
+        for &p in pairs {
+            v[p] = 1;
+        }
+        v
+    };
+    Net::new(
+        4,
+        vec![RESULT, FAILURE],
+        vec![
+            Transition {
+                pre: row(&[START]),
+                post: row(&[WAIT]),
+                requests: vec![Request::Effect {
+                    result: RESULT,
+                    failure: FAILURE,
+                }],
+            },
+            Transition {
+                pre: row(&[WAIT, RESULT]),
+                post: row(&[]),
+                requests: vec![],
+            },
+            Transition {
+                pre: row(&[WAIT, FAILURE]),
+                post: row(&[]),
+                requests: vec![],
+            },
+        ],
+    )
+    .unwrap()
+}
+
+/// The description of the ending net: one attempt of a handler, no instance data.
+fn ending_description() -> Description {
+    Description {
+        schema: DataSchema::default(),
+        transitions: vec![statur_store::driver::TransitionSpec {
+            effects: vec![statur_store::EffectSpec {
+                handler: "work".to_string(),
+                attempt_limit: 1,
+                lease_duration: 1000,
+                inputs: Default::default(),
+                results: Default::default(),
+            }],
+            data: None,
+        }],
+    }
+}
+
+/// A net of one place whose transition `drain` consumes its token and produces nothing; with `source`, a second
+/// transition without input and output arcs, which is always enabled.
+fn drain_net(source: bool) -> Net {
+    let mut transitions = vec![Transition {
+        pre: vec![1],
+        post: vec![0],
+        requests: vec![],
+    }];
+    if source {
+        transitions.push(Transition {
+            pre: vec![0],
+            post: vec![0],
+            requests: vec![],
+        });
+    }
+    Net::new(1, vec![], transitions).unwrap()
+}
+
+/// The firing of `transition` at `version` with the lowest binding, without writes.
+fn fire<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    description: &Description,
+    id: InstanceId,
+    transition: usize,
+) -> Result<statur_store::Commit, StoreError> {
+    let instance = store.load(net, id)?;
+    let binding = instance
+        .marking
+        .lowest_binding(net, transition)
+        .unwrap_or(Binding {
+            consumed: vec![vec![]; net.places()],
+        });
+    let args = FireArgs {
+        version: instance.version,
+        transition,
+        binding,
+        effects: description.effects(transition).to_vec(),
+        writes: Data::new(),
+    };
+    store.fire(net, &description.schema, id, &args)
+}
+
+/// Runs `test` on the model store and on a SQLite store, which it reopens at the end to check that everything is
+/// durable.
+fn both(name: &str, test: impl Fn(&mut dyn Store)) {
+    test(&mut ModelStore::new());
+    let scratch = Scratch::new(name);
+    test(&mut SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
+}
+
+/// The instance of the ending net with its effect answered by a result, before the last firing; returns it and the id
+/// of its outbox entry.
+fn answered<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    d: &Description,
+) -> (InstanceId, OutboxId) {
+    let id = store.create(net, &[1, 0, 0, 0], 5).unwrap();
+    let commit = fire(store, net, d, id, ASK).unwrap();
+    assert!(
+        !commit.completed,
+        "the effect entry is open and a token waits"
+    );
+    let entry = commit.entries[0].id;
+    store.lease(entry, 0, 10).unwrap();
+    store
+        .answer(
+            net,
+            &d.schema,
+            entry,
+            Answer::Result {
+                attempt: 1,
+                time: 20,
+                values: Data::new(),
+            },
+        )
+        .unwrap();
+    assert!(!store.load(net, id).unwrap().completed);
+    (id, entry)
+}
+
+// FIRE-008, STORE-011, FIRE-004: the firing that consumes the last tokens of an instance without open entries completes
+// it in its own transaction: the completion record follows the firing, the version counts it, and the check of the
+// instance (replay, outbox, completion) passes.
+#[test]
+fn the_last_firing_completes_the_instance() {
+    let (net, d) = (ending_net(), ending_description());
+    both("last_firing_completes", |store| {
+        let (id, _) = answered(store, &net, &d);
+        let commit = fire(store, &net, &d, id, OK).unwrap();
+        assert_eq!((commit.version, commit.completed), (3, true));
+        let instance = driver::check(store, &net, &d, id).unwrap();
+        assert!(instance.completed);
+        assert_eq!(instance.version, 4);
+        assert!(instance.marking.token_slice().is_empty());
+        let journal = store.journal(id).unwrap();
+        assert_eq!(journal.len(), 4);
+        assert!(matches!(journal[2], Record::Fire { transition: OK, .. }));
+        assert_eq!(journal[3], Record::Complete);
+    });
+}
+
+// FIRE-008: an instance is not complete while a token is left, an outbox entry is open, or a transition is enabled:
+// a firing that consumes the last token but leaves its effect open does not complete, and neither does one that
+// leaves a transition without input arcs enabled.
+#[test]
+fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
+    let (net, d) = (ending_net(), ending_description());
+    both("open_entry_keeps", |store| {
+        // A token waits and the entry is open after `ask`; after the result two tokens wait.
+        let (id, _) = answered(store, &net, &d);
+        assert_eq!(store.load(&net, id).unwrap().version, 2);
+        driver::check(store, &net, &d, id).unwrap();
+    });
+    let source = drain_net(true);
+    both("enabled_keeps", |store| {
+        let id = store.create(&source, &[1], 0).unwrap();
+        let commit = fire(store, &source, &Description::default(), id, 0).unwrap();
+        assert!(!commit.completed);
+        let instance = driver::check(store, &source, &Description::default(), id).unwrap();
+        assert!(!instance.completed && instance.marking.token_slice().is_empty());
+        // The source transition fires on, and the instance never completes.
+        assert!(
+            !fire(store, &source, &Description::default(), id, 1)
+                .unwrap()
+                .completed
+        );
+    });
+    let drain = drain_net(false);
+    both("drain_completes", |store| {
+        let id = store.create(&drain, &[2], 0).unwrap();
+        assert!(
+            !fire(store, &drain, &Description::default(), id, 0)
+                .unwrap()
+                .completed
+        );
+        assert!(
+            fire(store, &drain, &Description::default(), id, 0)
+                .unwrap()
+                .completed
+        );
+        driver::check(store, &drain, &Description::default(), id).unwrap();
+    });
+}
+
+// FIRE-008, STORE-011: an instance whose initial marking is complete is completed by its creation, at version 1; one
+// with a transition without input arcs is not.
+#[test]
+fn an_instance_without_tokens_is_complete_from_its_creation() {
+    let (net, d) = (ending_net(), ending_description());
+    let source = drain_net(true);
+    both("complete_at_creation", |store| {
+        let id = store.create(&net, &[0, 0, 0, 0], 7).unwrap();
+        let instance = driver::check(store, &net, &d, id).unwrap();
+        assert!(instance.completed);
+        assert_eq!(instance.version, 1);
+        assert_eq!(store.journal(id).unwrap(), vec![Record::Complete]);
+        let other = store.create(&source, &[0], 7).unwrap();
+        let instance = driver::check(store, &source, &Description::default(), other).unwrap();
+        assert!(!instance.completed);
+        assert_eq!(instance.version, 0);
+    });
+}
+
+// STORE-011: a complete instance accepts no write, and a refused write changes nothing: a firing fails with
+// `Completed` (before the version check, so a firing computed on an older version gets the same answer), a lease and
+// an answer of its closed entry with `EntryClosed`.
+#[test]
+fn a_complete_instance_accepts_no_write() {
+    let (net, d) = (ending_net(), ending_description());
+    both("complete_accepts_nothing", |store| {
+        let (id, entry) = answered(store, &net, &d);
+        fire(store, &net, &d, id, OK).unwrap();
+        let (instance, journal, outbox) = (
+            store.load(&net, id).unwrap(),
+            store.journal(id).unwrap(),
+            store.outbox(id).unwrap(),
+        );
+        for version in [0, 3, 4, 5] {
+            for transition in [ASK, OK, 2, 9] {
+                let args = FireArgs {
+                    version,
+                    transition,
+                    binding: Binding {
+                        consumed: vec![vec![]; 4],
+                    },
+                    effects: vec![],
+                    writes: Data::new(),
+                };
+                match store.fire(&net, &d.schema, id, &args) {
+                    Err(StoreError::Completed(c)) => assert_eq!(c, id),
+                    other => panic!("expected a complete instance, got {other:?}"),
+                }
+            }
+        }
+        for attempt in [0, 1] {
+            assert!(
+                matches!(store.lease(entry, attempt, 30), Err(StoreError::EntryClosed(e)) if e == entry)
+            );
+        }
+        for answer in [
+            Answer::Result {
+                attempt: 1,
+                time: 40,
+                values: Data::new(),
+            },
+            Answer::Failure {
+                attempt: 1,
+                time: 40,
+            },
+        ] {
+            assert!(matches!(
+                store.answer(&net, &d.schema, entry, answer),
+                Err(StoreError::EntryClosed(e)) if e == entry
+            ));
+        }
+        assert_eq!(store.load(&net, id).unwrap(), instance);
+        assert_eq!(store.journal(id).unwrap(), journal);
+        assert_eq!(store.outbox(id).unwrap(), outbox);
+        assert!(store.open_entries().unwrap().is_empty());
+    });
+}
+
+// FIRE-008, STORE-011: the consistency check notices a completion that does not fit: an instance that is complete
+// but not completed (the defect of a completion outside the firing's transaction), one marked complete without the
+// record, and a completion record that is not the last one.
+#[test]
+fn check_reports_a_completion_that_does_not_fit() {
+    let net = drain_net(false);
+    let d = Description::default();
+    let cases = [
+        // Complete, but neither marked nor recorded.
+        "DELETE FROM journal WHERE kind = 'complete'; UPDATE instance SET version = 2, completed = 0;",
+        // Recorded, but not marked.
+        "UPDATE instance SET completed = 0;",
+        // Marked, but not recorded.
+        "DELETE FROM journal WHERE kind = 'complete'; UPDATE instance SET version = 2;",
+        // A completion record before a firing.
+        "UPDATE journal SET kind = 'fire', transition = 0, binding = (SELECT binding FROM journal WHERE seq = 2) \
+         WHERE seq = 3; UPDATE journal SET kind = 'complete', transition = NULL, binding = NULL WHERE seq = 2;",
+    ];
+    for (n, sql) in cases.iter().enumerate() {
+        let scratch = Scratch::new(&format!("check_completion_{n}"));
+        let id = {
+            let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+            let id = store.create(&net, &[2], 0).unwrap();
+            fire(&mut store, &net, &d, id, 0).unwrap();
+            assert!(fire(&mut store, &net, &d, id, 0).unwrap().completed);
+            driver::check(&mut store, &net, &d, id).unwrap();
+            id
+        };
+        let raw = rusqlite::Connection::open(scratch.db()).unwrap();
+        raw.execute_batch(sql).unwrap();
+        drop(raw);
+        let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+        match driver::check(&mut store, &net, &d, id) {
+            Err(StoreError::Corrupt(_)) => {}
+            other => panic!("case {n}: expected a corrupt instance, got {other:?}"),
+        }
+    }
+}
