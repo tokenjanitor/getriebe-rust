@@ -12,7 +12,8 @@ its status and where the proof or test lives.
 | [firing.md](firing.md) | `FIRE`, `STORE`: the transaction of a firing, durability, recovery |
 | [data.md](data.md) | `DATA`: instance data, its types, writes and replay |
 | [concurrency.md](concurrency.md) | `CONC`, `TIME`: serialization, scheduling, messaging, ordering, time |
-| [translation.md](translation.md) | `TRANS`: process models to nets, deployment, completion |
+| [execution.md](execution.md) | `EXEC`: how an instance of a deployed process runs, as one transition system |
+| [translation.md](translation.md) | `TRANS`: process models to nets, deployment, translation schemes |
 | [notation.md](notation.md) | `LANG`: the text notation for process models |
 
 Status values: **proven** (machine-checked proof), **checked** (model or state-space check), **tested**, **assumed**

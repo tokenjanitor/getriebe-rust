@@ -1,0 +1,48 @@
+# Workflow layer compiled to a net and its description, stored compiled
+
+A process model is parsed into a process graph that does not depend on the syntax, checked on that graph, and compiled
+into a deployed process: a net for the net core and a description for the shell and the store. The description holds
+what the net core does not know: the data schema, for each transition a guard and a data function, for each effect
+request its handler, data and limits, and the kind of each inbox place. Conditions on gateways become guards. A guard
+is evaluated outside the net core, like a data function, on the instance data of the version that the firing checks,
+so replay never evaluates it; the net core and its proofs stay as they are. A call activity is inlined from the same
+deployment, with the data of the called process under its own names. A deployment is a bundle of models stored as a
+whole, and the store keeps the compiled result of every process version, not only its source; the engine serves all
+stored versions at once. How an instance of a deployed process runs is one transition system, written down in
+[execution.md](../spec/execution.md) and executed by a reference stepper that serves as the oracle in tests and as the
+basis of the model check.
+
+We chose this because control data then needs no new proof in the net core: what the net core proves (enabling,
+firing, replay) holds for every guard, and the scheduler only narrows the choice, as CONC-003 already allows. Storing
+the compiled result keeps deployed versions immutable in fact, also across changes of the compiler. A process graph
+behind a small hand-written parser keeps the text notation replaceable by another input format. Inlining needs no
+messages between instances, which come later.
+
+The price is that guards are tested, not proven, and that the semantics of a deployed process spans the net core and
+the description; [execution.md](../spec/execution.md) and the reference stepper hold the two together. The store
+needs tables for compiled processes, and data functions become data (assignments) instead of code.
+
+## Considered options
+
+- **Control data in the net core:** a vector of control values in the marking and proven guards on transitions; the
+  semantics would be in one proven place, but the net core and its proofs would grow, without a need of the model
+  check, which works on the deployed process anyway.
+- **Storing only the source and compiling at start:** fewer tables, but a change of the compiler could make an old
+  version load differently or not at all, which breaks the replay of its instances.
+- **A call activity as a child instance:** closer to BPMN's process boundary, but it needs messages between instances
+  and correlation of the reply.
+- **A parser library:** a grammar in a library, at the cost of a dependency for a syntax that may change; the process
+  graph makes the parser a replaceable part either way.
+
+## Consequences
+
+- A transition of a deployed process is enabled when it is enabled in the net and its guard holds (EXEC-003).
+- The model check of a process explores the transition system of [execution.md](../spec/execution.md), with control
+  data known exactly and other data as a free choice.
+- A guard that reads an unset variable enables nothing and is reported, like a failing data function.
+- The net core gains one reset, withdraw, limited to inbox places. No transition feeds those places, and only the
+  environment writes into them, once per request or, for a message place, while it is empty. So the model check can
+  treat a withdrawn place like a pending answer that will not come, and the state space stays as bounded as without
+  withdraw.
+- Messages from outside wait in their place, at most one per name; a second one is rejected until the first is
+  consumed. BPMN instead drops a message that no catch awaits.

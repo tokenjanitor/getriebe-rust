@@ -1,5 +1,7 @@
 # Concurrency, messaging and time
 
+For a deployed process, an enabled transition is one whose guard also holds (EXEC-003).
+
 - **CONC-001** Firings of one process instance are serialized. Every run is equivalent to a sequential sequence of
   firings.
 - **CONC-002** A conflicting write (stale version) is retried, not discarded.
@@ -30,10 +32,10 @@ Timestamps and deadlines are milliseconds of the injected clock.
 
 - **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable; the shell
   reads it only for the timer service, for leases (writing them, their expiry and the margin of CONC-010) and for the
-  transactions that write a result or failure token or create an instance. The firing path never receives it. A deadline
-  is stored as data in the outbox entry (NET-008).
+  transactions that write a result or failure token, accept a message or create an instance. The firing path never
+  receives it. A deadline is stored as data in the outbox entry (NET-008).
 - **TIME-002** The timer service writes the timer token and closes the timer entry in one transaction (STORE-010), not
   before the deadline and at most once. The timer token carries the deadline as its timestamp, so a chain of timers
   does not drift by the time the engine was down.
-- **TIME-003** A result or failure token carries the time of the injected clock read for the transaction that writes
-  it, and the start time of an instance is the time read for the transaction that creates it.
+- **TIME-003** A result, failure or message token carries the time of the injected clock read for the transaction that
+  writes it, and the start time of an instance is the time read for the transaction that creates it.

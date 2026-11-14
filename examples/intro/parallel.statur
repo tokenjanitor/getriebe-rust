@@ -1,6 +1,9 @@
 // Draft. Introductory example 2: parallel work, embedded sub-process, call activity.
 process fulfilment
 
+data order: bytes
+data invoice: bytes
+
 start      s        "Order paid"
 and        split    "Start work"
 subprocess pack     "Pack"

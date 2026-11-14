@@ -1,22 +1,44 @@
 # Instance data
 
 Each process instance has instance data: named variables that the workflow layer reads and writes. The net core does
-not see them; they belong to the shell and the store, and their properties are tested, not proven. Control data that
-the net core needs for conditions on transitions comes with the gateways of the workflow layer.
+not see them; they belong to the shell and the store, and their properties are tested, not proven. Conditions of the
+workflow layer become guards on transitions, which are evaluated on the instance data outside the net core
+(DATA-005).
 
-- **DATA-001** The net version declares the variables of its instances, each with a name and a type: `bool`, `int`
-  (64-bit signed), `text` (UTF-8) or `bytes` (opaque to the engine). A variable is unset until it is first written;
-  there are no default values. Structured values are stored by the application as `bytes`.
-- **DATA-002** Every write is checked: the name is declared, the value has the declared type and is at most 64 KiB, and
-  the data of the instance stay at most 1 MiB in total (both limits are configurable per net version). A `bool` counts
-  1 byte, an `int` 8 bytes, a `text` and `bytes` their length in bytes; names do not count. The total is checked in
-  every transaction that writes values. A write that fails the check fails its transaction, and nothing changes.
-- **DATA-003** Instance data change only in two kinds of transaction: a firing (FIRE-002) and the acceptance of an
-  effect result (FIRE-011). The writes of a firing are computed by the data function of its transition, outside the
-  net core, deterministically from the instance data at the version that the firing checks (STORE-003), and without a
-  clock or input and output. If the data function fails or its writes fail the check, the firing does not take place,
-  the shell reports the error, and it does not try that firing again until the instance changes or the engine
-  restarts.
-- **DATA-004** The journal record of a firing or of an accepted result holds the values it wrote. Replaying the journal
-  of an instance yields its live instance data together with its marking (FIRE-004); replay applies the recorded writes
-  and never calls a data function.
+- **DATA-001** The process version declares the variables of its instances, each with a name, a type and optionally a
+  domain: `bool`, `int` (64-bit signed, optionally with a range `lo..hi`, both included), `text` (UTF-8, optionally with
+  a finite set of allowed values, written `enum(a, b, c)` in the notation) or `bytes` (opaque to the engine). A variable
+  is unset until it is first written and becomes unset again only by an unset write; there are no default values.
+  Structured values are stored by the application as `bytes`. A variable marked `control` has a finite domain (`bool`,
+  an `int` with a range, or an `enum`).
+- **DATA-002** Every write is checked: the name is declared, the value has the declared type, lies in the declared
+  domain and is at most 64 KiB, and the data of the instance stay at most 1 MiB in total (both limits are configurable
+  per process version). A `bool` counts 1 byte, an `int` 8 bytes, a `text` and `bytes` their length in bytes; names do
+  not count. An unset write passes the check if the name is declared. The total is checked in every transaction that
+  writes values. A write that fails the check fails its transaction, and nothing changes.
+- **DATA-003** Instance data change only in four kinds of transaction: a firing (FIRE-002), the acceptance of an effect
+  result (FIRE-011), the acceptance of a message (STORE-012) and the creation of an instance with its start data
+  (TRANS-002). The writes of a firing are computed by the data function of its transition, outside the net core,
+  deterministically from the instance data at the version that the firing checks (STORE-003), and without a clock or
+  input and output. A data function is a list of assignments, each setting a variable to the value of an expression
+  (DATA-006), copying another variable (a copy of an unset variable unsets the target) or unsetting it; all expressions
+  are evaluated on the data before the firing, and the assignments apply in order. If the data function fails (an
+  expression reads an unset variable) or its writes fail the check, the firing does not take place, the shell reports
+  the error, and it does not try that firing again until the instance changes or the engine restarts.
+- **DATA-004** The journal record of a firing, of an accepted result or of an accepted message, and the creation of an
+  instance, hold the values they wrote, unset writes included. Replaying the journal of an instance yields its live
+  instance data together with its marking (FIRE-004); replay applies the recorded writes and never calls a data
+  function or evaluates a guard.
+- **DATA-005** A transition may carry a guard, an expression of type `bool` (DATA-006) over the instance data. It is
+  evaluated on the data at the version that the firing checks, like a data function. A guard that reads an unset
+  variable cannot be evaluated: the transition is not enabled (EXEC-003), the shell reports the error, and it does
+  not evaluate that guard again until the instance changes or the engine restarts.
+- **DATA-006** Expressions are pure and total over set variables: literals (`true`, `false`, integers, text in quotes,
+  and the values of an `enum`), variables, comparisons (`=` and `!=` for every type except `bytes`; `<`, `<=`, `>`, `>=`
+  for `int`), `and`, `or`, `not` and parentheses. There is no arithmetic, no call and no loop. Expressions are type
+  checked at compile time (LANG-002), so evaluation fails only when it reads an unset variable; `and` and `or`
+  evaluate both sides, so the outcome does not depend on the order of the operands.
+- **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its
+  message name declares (the `out=` list of the catch nodes of that name, which must agree), the start only declared
+  variables; both are checked like any write (DATA-002). A message or a start whose values fail the check is rejected
+  with the reason, and nothing changes.
