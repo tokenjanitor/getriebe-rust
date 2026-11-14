@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use statur_core::example;
 use statur_core::net::{Binding, Net, Token};
+use statur_shell::TestClock;
 use statur_shell::engine::{Config, Engine};
 use statur_shell::machine::{self, Last, Notice, Plan};
 use statur_shell::read;
@@ -33,7 +34,7 @@ fn config(workers: usize, turn: usize) -> Config {
     }
 }
 
-/// Starts an engine whose notices arrive on the returned receiver.
+/// Starts an engine with a test clock at 0, whose notices arrive on the returned receiver.
 fn start<S: GroupStore + Send + 'static>(
     store: S,
     reader: Reader,
@@ -47,6 +48,7 @@ fn start<S: GroupStore + Send + 'static>(
         reader,
         Arc::new(net),
         Arc::new(description),
+        Arc::new(TestClock::new(0)),
         config,
         move |n| {
             let _ = tx.send(n);
@@ -110,7 +112,7 @@ fn example_net_runs_durably_through_the_shell() {
         let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
         let reader = store.reader().unwrap();
         let (engine, notices) = start(store, reader, example::net(), plain(), config(4, 16));
-        let id = engine.create(&example::initial_counts(), 0).unwrap();
+        let id = engine.create(&example::initial_counts()).unwrap();
         engine.wait_idle().unwrap();
         let ended = engine.stop();
         assert!(ended.error.is_none());
@@ -209,10 +211,7 @@ fn many_instances_run_side_by_side() {
     let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let reader = store.reader().unwrap();
     let (engine, notices) = start(store, reader, fork(), plain(), config(4, 3));
-    let ids: Vec<InstanceId> = counts
-        .iter()
-        .map(|c| engine.create(c, 0).unwrap())
-        .collect();
+    let ids: Vec<InstanceId> = counts.iter().map(|c| engine.create(c).unwrap()).collect();
     engine.wait_idle().unwrap();
     let ended = engine.stop();
     assert!(ended.error.is_none());
@@ -241,7 +240,7 @@ fn an_answer_wakes_and_completes_its_instance() {
         waiting_description(),
         config(2, 8),
     );
-    let id = engine.create(&waiting_counts(), 0).unwrap();
+    let id = engine.create(&waiting_counts()).unwrap();
     engine.wait_idle().unwrap();
     let entry = waiting_entry(id);
     let seen: Vec<Notice> = notices.try_iter().collect();
@@ -329,7 +328,7 @@ fn a_store_error_stops_the_engine() {
         assert!(matches!(engine.wait_idle(), Err(StoreError::Stopped)));
         assert!(engine.failed());
         assert!(matches!(
-            engine.create(&[1, 0, 0], 0),
+            engine.create(&[1, 0, 0]),
             Err(StoreError::Stopped)
         ));
         assert!(matches!(engine.wait_idle(), Err(StoreError::Stopped)));

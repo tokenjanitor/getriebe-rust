@@ -9,6 +9,12 @@
 //!
 //! The engine serves one net and its description; every instance in the store belongs to it.
 //!
+//! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], and on the
+//! machine thread for the timer service: only while the service waits for a deadline, right after every input and
+//! when the channel's wait ends. The wait is bounded by the time left until the deadline, so a deadline of the system
+//! clock is met as it comes, and a test clock that is set before [`Engine::wait_idle`] is seen before the machine
+//! counts as idle. The firing workers get no clock.
+//!
 //! A reply of the store thread comes through a function that the thread calls after the commit. If the thread stops
 //! after a commit or sync error, it drops these functions without calling them; dropping one tells the machine that
 //! the store thread has stopped (STORE-005), and the engine stops. The machine thread also watches
@@ -16,9 +22,11 @@
 //! missing. A later start, with its scan, recovers.
 
 use crate::choice::Refused;
+use crate::clock::Clock;
 use crate::machine::{self, Command, Event, Last, Machine, Notice};
 use crate::outbox;
 use crate::read;
+use crate::timers;
 use statur_core::net::{Net, Timestamp};
 use statur_store::driver::Description;
 use statur_store::thread::{self as store_thread, Ended};
@@ -81,6 +89,7 @@ pub type Observer = Box<dyn FnMut(Notice) + Send>;
 pub struct Engine<S> {
     net: Arc<Net>,
     schema: Arc<DataSchema>,
+    clock: Arc<dyn Clock>,
     events: Sender<Input>,
     handle: StoreHandle,
     store: StoreThread<S>,
@@ -91,13 +100,14 @@ pub struct Engine<S> {
 impl<S: GroupStore + Send + 'static> Engine<S> {
     /// Starts an engine on `store`, which every instance of `net` with `description` is in. `reader` is a reading
     /// connection to the same database; the firing workers get further ones from it. Before anything runs, the
-    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006). Every notice goes to `observer`
-    /// (see [`Observer`]).
+    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006), so every open timer is taken up
+    /// again. `clock` is the only source of time (TIME-001). Every notice goes to `observer` (see [`Observer`]).
     pub fn start(
         store: S,
         mut reader: Reader,
         net: Arc<Net>,
         description: Arc<Description>,
+        clock: Arc<dyn Clock>,
         config: Config,
         observer: impl FnMut(Notice) + Send + 'static,
     ) -> Result<Engine<S>, StoreError> {
@@ -140,6 +150,8 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             observer: Box::new(observer),
             waiting: Vec::new(),
             scan_interval: config.scan_interval,
+            clock: Arc::clone(&clock),
+            timer_wake: None,
         };
         let machine = thread::Builder::new()
             .name("statur-shell".to_string())
@@ -147,6 +159,7 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         Ok(Engine {
             net,
             schema,
+            clock,
             events,
             handle,
             store,
@@ -157,13 +170,13 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 }
 
 impl<S> Engine<S> {
-    /// Creates an instance with the initial marking of `counts` that starts at `start`, and wakes it. Returns its id
-    /// after the commit.
-    pub fn create(&self, counts: &[usize], start: Timestamp) -> Result<InstanceId, StoreError> {
+    /// Creates an instance with the initial marking of `counts`, and wakes it. Its start time is the time of the clock
+    /// read for the transaction (TIME-003). Returns its id after the commit.
+    pub fn create(&self, counts: &[usize]) -> Result<InstanceId, StoreError> {
         let write = Write::Create {
             net: Arc::clone(&self.net),
             counts: counts.to_vec(),
-            start,
+            start: self.clock.now(),
         };
         match self.call(write)? {
             Reply::Created(id) => {
@@ -175,10 +188,13 @@ impl<S> Engine<S> {
     }
 
     /// Writes the token `answer` for outbox entry `entry` (STORE-010) and wakes its instance: the token may enable a
-    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). This is the path of
-    /// every answering token, the effect worker's and the timer service's too. Returns the accepted token after the
-    /// commit.
+    /// transition, and the entry it closes may have kept the instance from completing (CONC-009). Returns the accepted
+    /// token after the commit. A timer token is refused with `WrongKind`: only the timer service writes those, from the
+    /// machine thread, because the store knows no clock and would accept one before its deadline (TIME-002).
     pub fn answer(&self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        if matches!(answer, Answer::Timer) {
+            return Err(StoreError::WrongKind(entry));
+        }
         let write = Write::Answer {
             net: Arc::clone(&self.net),
             schema: Arc::clone(&self.schema),
@@ -263,6 +279,9 @@ struct Driver {
     observer: Observer,
     waiting: Vec<SyncSender<Result<(), StoreError>>>,
     scan_interval: Option<Duration>,
+    clock: Arc<dyn Clock>,
+    /// When the timer service wants to be told the time (`timers::Command::WakeAt`).
+    timer_wake: Option<Timestamp>,
 }
 
 impl Driver {
@@ -277,6 +296,9 @@ impl Driver {
                 Some(Input::Event(Event::Tick))
             } else {
                 let wait = next_scan.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
+                let wait = self.timer_wake.map_or(wait, |at| {
+                    wait.min(Duration::from_millis(at.saturating_sub(self.clock.now())))
+                });
                 match inputs.recv_timeout(wait) {
                     Ok(input) => Some(input),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -291,6 +313,7 @@ impl Driver {
                 }
                 Some(Input::WhenIdle(reply)) => self.waiting.push(reply),
             }
+            self.tell_timers();
             // STORE-005: the store thread may have stopped on a write that the machine did not send (a lease, say),
             // and then no reply of the machine's own tells it.
             if self.handle.failed() && !self.machine.is_stopped() {
@@ -340,7 +363,7 @@ impl Driver {
                     let _ = self.handle.send(write, move |r| respond.send(r));
                 }
                 Command::Outbox(outbox::Command::Effects(c)) => match c {},
-                Command::Outbox(outbox::Command::Timers(c)) => match c {},
+                Command::Outbox(outbox::Command::Timers(c)) => self.timers(c),
                 Command::Notify(notice) => (self.observer)(notice),
             }
         }
@@ -349,6 +372,81 @@ impl Driver {
     fn job(&mut self, job: Job) {
         // The workers end only after the machine thread, so the queue is open.
         let _ = self.jobs.send(job);
+    }
+
+    /// Carries out a command of the timer service.
+    fn timers(&mut self, command: timers::Command) {
+        match command {
+            timers::Command::WakeAt(at) => {
+                self.timer_wake = Some(self.timer_wake.map_or(at, |w| w.min(at)));
+            }
+            timers::Command::Answer(entry) => {
+                let write = Write::Answer {
+                    net: Arc::clone(&self.net),
+                    schema: Arc::clone(&self.schema),
+                    entry,
+                    answer: Answer::Timer,
+                };
+                let respond = TimerRespond {
+                    events: self.events.clone(),
+                    entry,
+                    sent: false,
+                };
+                // If the queue is closed, the respond function is dropped unsent, which reports the stop.
+                let _ = self.handle.send(write, move |r| respond.send(r));
+            }
+        }
+    }
+
+    /// TIME-001: tells the timer service the time once the clock has reached the deadline it waits for. The clock is
+    /// read only while it waits for one.
+    fn tell_timers(&mut self) {
+        let Some(at) = self.timer_wake else {
+            return;
+        };
+        let now = self.clock.now();
+        if now < at {
+            return;
+        }
+        self.timer_wake = None;
+        let commands = self.machine.handle(Event::Timers(timers::Event::Now(now)));
+        self.execute(commands);
+    }
+}
+
+/// Carries the reply of the store thread to a timer token back to the machine thread (TIME-002). An accepted token
+/// closes the entry in the machine and wakes its instance (CONC-009); a refusal drops the entry without a hint (an
+/// entry found closed already would mean another writer, and a hint could report a completed instance twice). Such a
+/// writer can only be a raw write through [`Engine::store`], whose token wakes nothing: it is found by the next
+/// periodic scan, or never without one. Dropped without a reply, it reports that the store thread has stopped
+/// (STORE-005).
+struct TimerRespond {
+    events: Sender<Input>,
+    entry: OutboxId,
+    sent: bool,
+}
+
+impl TimerRespond {
+    fn send(mut self, result: Result<Reply, StoreError>) {
+        self.sent = true;
+        let event = match result {
+            Ok(Reply::Accepted(_)) => Event::Closed(self.entry),
+            Ok(other) => unreachable!("a timer token replied {other:?}"),
+            Err(StoreError::Stopped | StoreError::CommitFailed(_)) => Event::StoreStopped,
+            Err(error) => Event::AnswerRefused {
+                entry: self.entry,
+                error,
+            },
+        };
+        let _ = self.events.send(Input::Event(event));
+    }
+}
+
+impl Drop for TimerRespond {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.events.send(Input::Event(Event::StoreStopped));
+        }
     }
 }
 

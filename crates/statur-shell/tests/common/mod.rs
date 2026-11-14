@@ -4,11 +4,11 @@
 // Every test binary includes this module and uses a different part of it.
 #![allow(dead_code)]
 
-use statur_core::net::{Net, Request, Transition};
+use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_shell::machine::{self, Command, Event, Machine, Notice, Scan};
-use statur_shell::read;
+use statur_shell::{outbox, read, timers};
 use statur_store::driver::Description;
-use statur_store::{ModelStore, Store, StoreError};
+use statur_store::{Answer, ModelStore, OutboxId, Store, StoreError};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -166,6 +166,73 @@ pub fn answer_in<S: Store>(store: &mut S, net: &Net, entry: statur_store::Outbox
         .unwrap();
 }
 
+/// Places of [`timed`].
+pub const T_START: usize = 0;
+pub const T_FIRED: usize = 1;
+
+/// A net with one timer: transition 0 consumes the start token and requests a timer of `duration` into the inbox
+/// place `T_FIRED`; transition 1 consumes the timer token. No token is left, so the instance completes.
+pub fn timed(duration: u64) -> Net {
+    Net::new(
+        2,
+        vec![T_FIRED],
+        vec![
+            transition(
+                2,
+                &[(T_START, 1)],
+                &[],
+                vec![Request::Timer {
+                    place: T_FIRED,
+                    duration,
+                }],
+            ),
+            transition(2, &[(T_FIRED, 1)], &[], vec![]),
+        ],
+    )
+    .unwrap()
+}
+
+/// A chain of `links` timers of `duration` each: transition 0 consumes the start token in place 0 and requests a timer
+/// into place 1; transition k (1 <= k < links) consumes the token of timer k in place k and requests timer k + 1 into
+/// place k + 1; transition `links` consumes the last timer token. No token is left, so the instance completes.
+pub fn chain(links: usize, duration: u64) -> Net {
+    let places = links + 1;
+    let timer = |place| vec![Request::Timer { place, duration }];
+    let mut transitions = vec![transition(places, &[(0, 1)], &[], timer(1))];
+    for k in 1..links {
+        transitions.push(transition(places, &[(k, 1)], &[], timer(k + 1)));
+    }
+    transitions.push(transition(places, &[(links, 1)], &[], vec![]));
+    Net::new(places, (1..=links).collect(), transitions).unwrap()
+}
+
+/// The entry of the request of the firing at journal position `position` of instance `id`.
+pub fn entry_at(id: u64, position: u64) -> OutboxId {
+    OutboxId {
+        instance: id,
+        position,
+        index: 0,
+    }
+}
+
+/// The inbox records of instance `id`: (place, time, entry), in journal order.
+pub fn inbox_records<S: Store>(store: &mut S, id: u64) -> Vec<(usize, Timestamp, OutboxId)> {
+    store
+        .journal(id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r {
+            statur_store::Record::Inbox {
+                place,
+                time,
+                answers,
+                ..
+            } => Some((place, time, answers)),
+            statur_store::Record::Fire { .. } => None,
+        })
+        .collect()
+}
+
 /// Two transitions that take from the same place: with `n` tokens in place 0, transition 0 moves one to place 1 and
 /// transition 1 one to place 2. The lowest enabled transition is always 0; the fair choice alternates.
 pub fn fork() -> Net {
@@ -189,6 +256,8 @@ pub struct Harness {
     pub machine: Machine,
     pub pending: VecDeque<Command>,
     pub notices: Vec<Notice>,
+    /// When the timer service wants to be told the time, as the engine keeps it.
+    pub wake_at: Option<Timestamp>,
 }
 
 impl Harness {
@@ -219,6 +288,7 @@ impl Harness {
             machine,
             pending: VecDeque::new(),
             notices: Vec::new(),
+            wake_at: None,
         };
         h.take(commands);
         h
@@ -234,6 +304,9 @@ impl Harness {
         for c in commands {
             match c {
                 Command::Notify(n) => self.notices.push(n),
+                Command::Outbox(outbox::Command::Timers(timers::Command::WakeAt(at))) => {
+                    self.wake_at = Some(self.wake_at.map_or(at, |w| w.min(at)));
+                }
                 other => self.pending.push_back(other),
             }
         }
@@ -241,9 +314,38 @@ impl Harness {
 
     /// Creates an instance in the store and wakes it, as the engine does.
     pub fn create(&mut self, counts: &[usize]) -> u64 {
-        let id = self.store.create(&self.net, counts, 0).unwrap();
+        self.create_at(counts, 0)
+    }
+
+    /// Creates an instance that starts at `start` and wakes it.
+    pub fn create_at(&mut self, counts: &[usize], start: Timestamp) -> u64 {
+        let id = self.store.create(&self.net, counts, start).unwrap();
         self.event(Event::Changed(id));
         id
+    }
+
+    /// Tells the timer service the time `now` if it waits for a deadline that `now` has reached, as the engine does.
+    /// Returns whether it was told.
+    pub fn clock(&mut self, now: Timestamp) -> bool {
+        match self.wake_at {
+            Some(at) if at <= now => {
+                self.wake_at = None;
+                self.event(Event::Timers(timers::Event::Now(now)));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The timer tokens asked for and not carried out yet, in order.
+    pub fn pending_answers(&self) -> Vec<OutboxId> {
+        self.pending
+            .iter()
+            .filter_map(|c| match c {
+                Command::Outbox(outbox::Command::Timers(timers::Command::Answer(e))) => Some(*e),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The outcome of carrying out `command` against the store, as the event that reports it.
@@ -267,6 +369,19 @@ impl Harness {
                     .fire(&self.net, &self.description.schema, *id, fire),
             },
             Command::Scan => Event::Scanned(read::scan(&mut self.store, &self.net, false)),
+            // As the engine does: an accepted token closes the entry in the machine, a refused one drops it.
+            Command::Outbox(outbox::Command::Timers(timers::Command::Answer(entry))) => {
+                match self
+                    .store
+                    .answer(&self.net, &self.description.schema, *entry, Answer::Timer)
+                {
+                    Ok(_) => Event::Closed(*entry),
+                    Err(error) => Event::AnswerRefused {
+                        entry: *entry,
+                        error,
+                    },
+                }
+            }
             Command::Outbox(_) | Command::Notify(_) => unreachable!("not carried out here"),
         }
     }
