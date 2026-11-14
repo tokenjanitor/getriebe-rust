@@ -36,6 +36,14 @@ page names each construct as core, deferred or dropped. The translation scheme o
 | Moving running instances to a new model version | Needs a state mapping between nets |
 | Parallel firings inside one instance | Verifiable in principle; little gain, needs finer isolation |
 
+## Deviations from BPMN
+
+- **Messages wait.** A message from outside waits in its place until a catch consumes it, at most one per message
+  name: a second message of that name is rejected until the first is consumed, so a catch always reads the values of
+  the message it consumes (EXEC-006). BPMN drops a message that no catch awaits.
+- **Failed tasks.** Until boundary events exist, a task whose effect fails leaves the instance stuck and visible
+  (TRANS-010) instead of raising an error that could end it.
+
 ## Dropped
 
 The complex gateway with a free activation condition (only its n-out-of-m case is well defined, and that is the partial

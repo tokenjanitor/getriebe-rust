@@ -14,8 +14,8 @@ names is checked in review.
 |---|---|---|---|
 | CONC-001 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::FiringsFormChain |
 | CONC-002 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, models/quint/protocol.qnt::EventuallyResolved |
-| CONC-003 | concurrency.md | tested | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
-| CONC-004 | concurrency.md | tested | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
+| CONC-003 | concurrency.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety |
+| CONC-004 | concurrency.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
 | CONC-005 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
 | CONC-006 | concurrency.md | open | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-007 | concurrency.md | open | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
@@ -32,7 +32,7 @@ names is checked in review.
 | FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible, crates/statur-shell/tests/engine.rs |
 | FIRE-006 | firing.md | open | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/timers.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/protocol.qnt::EventuallyResolved |
 | FIRE-007 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
-| FIRE-008 | firing.md | tested | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/read.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/timers.rs, crates/statur-shell/tests/effects.rs, models/quint/protocol.qnt::CompleteMeansQuiet |
+| FIRE-008 | firing.md | open | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/read.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/timers.rs, crates/statur-shell/tests/effects.rs, models/quint/protocol.qnt::CompleteMeansQuiet |
 | FIRE-009 | firing.md | tested | crates/statur-store/src/store.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs |
 | FIRE-011 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs |
@@ -47,7 +47,7 @@ names is checked in review.
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |
 | STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs |
 | STORE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
-| STORE-011 | firing.md | tested | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
+| STORE-011 | firing.md | open | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
 | STORE-012 | firing.md | open | - |
 | STORE-013 | firing.md | open | - |
 | DATA-001 | data.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs |
@@ -90,6 +90,7 @@ names is checked in review.
 | EXEC-005 | execution.md | open | - |
 | EXEC-006 | execution.md | open | - |
 | EXEC-007 | execution.md | open | - |
+| EXEC-008 | execution.md | open | - |
 | LANG-001 | notation.md | open | - |
 | LANG-002 | notation.md | open | - |
 | LANG-003 | notation.md | open | - |
@@ -101,3 +102,4 @@ names is checked in review.
 | LANG-009 | notation.md | open | - |
 | LANG-010 | notation.md | open | - |
 | LANG-011 | notation.md | open | - |
+| LANG-012 | notation.md | open | - |

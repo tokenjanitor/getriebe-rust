@@ -30,6 +30,7 @@ Milestone, interleaved routing and critical section have no BPMN construct and a
 
 ## Consequences
 
-- Scope cancel is the only reset in the core. Soundness of models that use it is checked per model over the state
-  space and is not decided in general.
+- Scope cancel is the only reset of places that transitions feed. Soundness of models that use it is checked per model
+  over the state space and is not decided in general. Besides it, a firing may only withdraw inbox places (NET-010),
+  which takes back timers and effects that are no longer awaited.
 - Multi-instance with a run-time count is unbounded; it is checked with a bound or an abstraction of the count.

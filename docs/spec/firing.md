@@ -53,10 +53,10 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   result place; the journal record of the
   token holds the values. A result whose values fail the check of DATA-002 is dropped like the result of a stale
   attempt. When the last attempt expires, a failure token without data enters the failure place instead.
-- **FIRE-012** A firing that withdraws inbox places (NET-010) closes, in its transaction, every open outbox entry of the
-  instance that answers into one of them, with the outcome `withdrawn`; for an effect, that is an entry whose result
-  or failure place is withdrawn. A later answer to such an entry is rejected (STORE-010), and the shell hands out no
-  further attempt.
+- **FIRE-012** A firing that withdraws inbox places (NET-010) closes, in its transaction, every outbox entry of the
+  instance that was open before the firing and answers into one of them, with the outcome `withdrawn`; for an effect,
+  that is an entry whose result or failure place is withdrawn. A later answer to such an entry is rejected (STORE-010),
+  and the shell hands out no further attempt.
 
 ## Store contract
 
@@ -81,15 +81,16 @@ on SQLite and the platform (see below).
   comes with it and the journal record, increments the version current in the transaction and closes the entry, all in
   one transaction; otherwise nothing changes.
 - **STORE-011** Completion is part of the transaction that makes an instance complete (FIRE-008): within it the store
-  checks that the instance has no token outside its message places, no open outbox entry and no enabled transition,
-  and only then appends the completion record and marks it complete. A write to a complete instance is rejected and changes nothing: a firing,
-  a lease, a token that answers an outbox entry, a message (STORE-012) and, with messages between instances, a
-  delivery (CONC-006).
-- **STORE-012** A message for an instance is accepted only if the instance exists, is not complete and has not accepted
-  a message with the same id. Accepting writes the token into the message place of its name, the values that come
-  with it and the journal record, records the message id and increments the version current in the transaction, all
-  in one transaction; otherwise nothing changes, and the caller learns why. The ids are kept until the instance is
-  complete; after that, every message is rejected anyway.
+  checks that the instance has no token outside its message places, no open outbox entry and no enabled transition, and
+  only then appends the completion record and marks it complete. A write to a complete instance is rejected and changes
+  nothing: a firing, a lease, a token that answers an outbox entry, a message (STORE-012) and, with messages between
+  instances, a delivery (CONC-006).
+- **STORE-012** A message for an instance is accepted only if the instance exists and is not complete, its process has a
+  message place for the message name, that place holds no token, and the instance has not accepted a message with the
+  same id. Accepting writes the token into the message place of its name, the values that come with it and the journal
+  record, records the message id and increments the version current in the transaction, all in one transaction;
+  otherwise nothing changes, and the caller learns why. The ids are kept until the instance is complete; after that,
+  every message is rejected anyway.
 - **STORE-013** A deployment is stored in one transaction: all process versions of its bundle, each with its net, its
   description and its source, or none. A stored process version never changes, and every instance names the process
   version it was created from.

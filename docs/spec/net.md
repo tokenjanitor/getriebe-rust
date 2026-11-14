@@ -5,11 +5,11 @@ and the lowest id not issued yet. A binding names, for each place, the tokens a 
 transition if it names, for each place, exactly as many distinct tokens of that place as the arc weight requires; a
 transition is enabled if such a binding exists. Firing removes the bound tokens and issues the ids of the produced
 tokens as one consecutive block, starting at the lowest unused id and going place by place. Besides the new marking, a
-firing hands the requests of its transition to the shell (effects and timers, NET-007). A transition may also withdraw inbox
-places: its firing empties them (NET-010). The other change of a marking is a token written into an inbox place from
-outside (NET-009). The journal records both kinds of change; replaying it from
-the initial marking repeats them. The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), the
-statements in [proofs.rs](../../crates/statur-core/src/proofs.rs), and the executable net core in
+firing hands the requests of its transition to the shell (effects and timers, NET-007). A transition may also withdraw
+inbox places: its firing empties them (NET-010). The other change of a marking is a token written into an inbox place
+from outside (NET-009). The journal records both kinds of change; replaying it from the initial marking repeats them.
+The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), the statements in
+[proofs.rs](../../crates/statur-core/src/proofs.rs), and the executable net core in
 [net.rs](../../crates/statur-core/src/net.rs) is proven against the definitions.
 
 - **NET-001** A net consists of places, transitions and weighted arcs. A marking assigns to every place the tokens it
@@ -66,10 +66,11 @@ timestamps of tokens cannot overflow, since a firing only takes the latest of th
 ## Statements for withdraw
 
 These are the statements for NET-010, as signatures and `ensures` without proofs, to be moved into `spec.rs` and
-`proofs.rs` and replaced here by references. The statements about `fire` above keep their wording; `step`, and so
-replay, and the executable `Marking::fire` move from `fire` to `fire_withdraw`. A transition without withdrawn places
-fires exactly as before (`lemma_fire_without_withdraw`), so the statements of NET-001 to NET-009 and FIRE-004 carry
-over.
+`proofs.rs` and replaced here by references. The lemmas about the spec function `fire` keep their wording. Three things
+move from `fire` to `fire_withdraw`: `step` (and so replay), the `ensures` of the executable `Marking::fire` (evidence
+of NET-003), and the `ensures` of `lemma_replay_extends` (FIRE-004). A transition without withdrawn places fires exactly
+as before (`lemma_fire_without_withdraw`), so the proofs of NET-001 to NET-009 and FIRE-004 carry over for such
+transitions, and for the others through `lemma_fire_withdraw`.
 
 ```rust
 pub struct SpecTransition {
@@ -84,6 +85,7 @@ pub struct SpecTransition {
 //     &&& forall|i: int| 0 <= i < net.transitions[t].withdraw.len()
 //             ==> net.inbox.contains(#[trigger] net.transitions[t].withdraw[i])
 //     &&& net.transitions[t].withdraw.no_duplicates()
+//     &&& no request of t names a place in net.transitions[t].withdraw (a firing does not take back what it asks for)
 
 /// `m` without the tokens of the places in `ws`, and without their timestamps. NET-010
 pub open spec fn withdraw(m: SpecMarking, ws: Set<nat>) -> SpecMarking {

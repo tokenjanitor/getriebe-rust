@@ -34,10 +34,10 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   once the lease has committed; the result returns as a token. Only the engine reads the injected clock, for the timer
   service, leases, result and failure tokens and the start of an instance; no firing gets it. Not proven, tested; a
   [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
-- **Compiler** (crate `statur-compiler`): parses a process model into a process graph, checks it and translates it
-  into a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox
-  places ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)).
-  It also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
+- **Compiler** (crate `statur-compiler`): parses a process model into a process graph, checks it and translates it into
+  a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox places
+  ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
+  also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
 
 ## Deployment and execution
 
@@ -46,6 +46,21 @@ version, and the store keeps the compiled result, not only the source. The engin
 starts an instance from a process name or a version, with start data. A message from outside reaches an instance by its
 id and the message name. How an instance of a deployed process runs is one transition system, described in
 [execution.md](spec/execution.md); the store and the shell implement it durably and concurrently.
+
+The engine offers these calls to an embedding (a sketch; names and types follow with the implementation):
+
+- **deploy** a compiled bundle: the compiler's output, a type of `statur-store`, so that the shell does not depend on
+  the compiler. It returns the process versions it created. The whole bundle is rejected if a lease is not longer than
+  the margin of the shell (LANG-009) or the store fails (STORE-013).
+- **start** a process by name (latest version) or by version, with start data. It returns the id of the new instance,
+  or why it was rejected: unknown process or version, or data that fail the check (DATA-007). A start cannot be made
+  idempotent yet.
+- **message** an instance: instance id, message name, message id and values. It returns accepted, already accepted
+  (same id, so a retrying sender knows it got through), or rejected with the reason: unknown or complete instance, no
+  message place of that name, a message of that name still waiting, or values that fail the check (STORE-012).
+- **stuck** instances: those with a token in a failure place (TRANS-010), with the task and the effect id. Errors of
+  guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
+- **answer**, **wait idle** and **stop**, as before.
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).

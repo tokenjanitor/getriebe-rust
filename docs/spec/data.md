@@ -6,11 +6,11 @@ workflow layer become guards on transitions, which are evaluated on the instance
 (DATA-005).
 
 - **DATA-001** The process version declares the variables of its instances, each with a name, a type and optionally a
-  domain: `bool`, `int` (64-bit signed, optionally with a range `lo..hi`), `text` (UTF-8, optionally with a finite set
-  of allowed values, written `enum(a, b, c)` in the notation) or `bytes` (opaque to the engine). A variable is unset
-  until it is first written and becomes unset again only by an unset write; there are no default values. Structured
-  values are stored by the application as `bytes`. A variable marked `control` has a finite domain (`bool`, an `int`
-  with a range, or an `enum`).
+  domain: `bool`, `int` (64-bit signed, optionally with a range `lo..hi`, both included), `text` (UTF-8, optionally with
+  a finite set of allowed values, written `enum(a, b, c)` in the notation) or `bytes` (opaque to the engine). A variable
+  is unset until it is first written and becomes unset again only by an unset write; there are no default values.
+  Structured values are stored by the application as `bytes`. A variable marked `control` has a finite domain (`bool`,
+  an `int` with a range, or an `enum`).
 - **DATA-002** Every write is checked: the name is declared, the value has the declared type, lies in the declared
   domain and is at most 64 KiB, and the data of the instance stay at most 1 MiB in total (both limits are configurable
   per process version). A `bool` counts 1 byte, an `int` 8 bytes, a `text` and `bytes` their length in bytes; names do
@@ -21,10 +21,10 @@ workflow layer become guards on transitions, which are evaluated on the instance
   (TRANS-002). The writes of a firing are computed by the data function of its transition, outside the net core,
   deterministically from the instance data at the version that the firing checks (STORE-003), and without a clock or
   input and output. A data function is a list of assignments, each setting a variable to the value of an expression
-  (DATA-006) or unsetting it; all expressions are evaluated on the data before the firing, and the assignments apply
-  in order. If the data function fails (an expression reads an unset variable) or its writes fail the check, the
-  firing does not take place, the shell reports the error, and it does not try that firing again until the instance
-  changes or the engine restarts.
+  (DATA-006), copying another variable (a copy of an unset variable unsets the target) or unsetting it; all expressions
+  are evaluated on the data before the firing, and the assignments apply in order. If the data function fails (an
+  expression reads an unset variable) or its writes fail the check, the firing does not take place, the shell reports
+  the error, and it does not try that firing again until the instance changes or the engine restarts.
 - **DATA-004** The journal record of a firing, of an accepted result or of an accepted message, and the creation of an
   instance, hold the values they wrote, unset writes included. Replaying the journal of an instance yields its live
   instance data together with its marking (FIRE-004); replay applies the recorded writes and never calls a data
@@ -36,8 +36,9 @@ workflow layer become guards on transitions, which are evaluated on the instance
 - **DATA-006** Expressions are pure and total over set variables: literals (`true`, `false`, integers, text in quotes,
   and the values of an `enum`), variables, comparisons (`=` and `!=` for every type except `bytes`; `<`, `<=`, `>`, `>=`
   for `int`), `and`, `or`, `not` and parentheses. There is no arithmetic, no call and no loop. Expressions are type
-  checked at compile time (LANG-002), so evaluation fails only on an unset variable.
-- **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its message
-  name declares (the `out=` list of the catch nodes of that name, which must agree), the start only declared
-  variables; both are checked like any write (DATA-002). A message or
-  a start whose values fail the check is rejected with the reason, and nothing changes.
+  checked at compile time (LANG-002), so evaluation fails only when it reads an unset variable; `and` and `or`
+  evaluate both sides, so the outcome does not depend on the order of the operands.
+- **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its
+  message name declares (the `out=` list of the catch nodes of that name, which must agree), the start only declared
+  variables; both are checked like any write (DATA-002). A message or a start whose values fail the check is rejected
+  with the reason, and nothing changes.

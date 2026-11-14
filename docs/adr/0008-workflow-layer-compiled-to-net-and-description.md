@@ -40,3 +40,9 @@ needs tables for compiled processes, and data functions become data (assignments
 - The model check of a process explores the transition system of [execution.md](../spec/execution.md), with control
   data known exactly and other data as a free choice.
 - A guard that reads an unset variable enables nothing and is reported, like a failing data function.
+- The net core gains one reset, withdraw, limited to inbox places. No transition feeds those places, and only the
+  environment writes into them, once per request or, for a message place, while it is empty. So the model check can
+  treat a withdrawn place like a pending answer that will not come, and the state space stays as bounded as without
+  withdraw.
+- Messages from outside wait in their place, at most one per name; a second one is rejected until the first is
+  consumed. BPMN instead drops a message that no catch awaits.

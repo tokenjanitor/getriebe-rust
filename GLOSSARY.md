@@ -80,6 +80,16 @@ One version of a process model as the engine runs it: a net together with its de
 the guards and data functions of its transitions, the effect specs of its requests and the kind of each inbox place.
 _Avoid_: Compiled model, definition
 
+**Description**:
+What a deployed process adds to its net: the data schema, the guard and data function of every transition, the effect
+spec of every effect request, and the kind of every inbox place (result, failure, timer, message).
+_Avoid_: Metadata, annotations
+
+**Stuck instance**:
+A process instance that cannot go on and is not complete, for example because a failure token of a task has no catcher.
+It stays visible to the embedding.
+_Avoid_: Incident, dead instance
+
 **Deployment**:
 A bundle of process models compiled together and stored as a whole. Every process in it gets a new process version.
 _Avoid_: Release, upload
@@ -95,7 +105,8 @@ is enabled only if its guard holds. Conditions on the edges of exclusive gateway
 _Avoid_: Precondition, filter
 
 **Message place**:
-An inbox place into which messages of one name are written. Its tokens do not keep an instance from completing.
+An inbox place into which messages of one name are written, at most one waiting at a time. Its tokens do not keep an
+instance from completing.
 _Avoid_: Mailbox, queue
 
 **Message**:
@@ -107,7 +118,8 @@ _Avoid_: Event (alone), signal
 A properly nested part of a process model (a sub-process or the process itself) that can be cancelled as a whole.
 
 **Scope cancel**:
-The removal of all tokens that lie inside one scope. It is the only form of cancellation in the core.
+The removal of all tokens that lie inside one scope. It is the only form of cancelling a scope in the core; withdraw
+only takes back requests.
 _Avoid_: Reset (reserved for the net-level mechanism), abort
 
 **Partial join**:
@@ -122,8 +134,8 @@ firings, accepted effect results and accepted messages write them; the journal r
 _Avoid_: Process variables, payload, context
 
 **Data schema**:
-The variables that a process version declares for its instance data, each with its type and domain, together with the limits that
-every write is checked against.
+The variables that a process version declares for its instance data, each with its type and domain, together with the
+limits that every write is checked against.
 
 **Input variable**:
 A variable of the instance data that an effect request names; the outbox entry keeps a copy of its value, taken after
@@ -132,6 +144,15 @@ the writes of the firing, and every attempt of the effect receives that copy.
 **Result variable**:
 A variable of the instance data that an effect request names for its result; accepting the result writes its values
 into these variables and no others.
+
+**Control variable**:
+A variable of the instance data marked `control`, with a finite domain (`bool`, an `int` with a range, or an `enum`).
+The model check knows its values exactly.
+_Avoid_: Flag, state variable
+
+**Unset write**:
+A write that makes a variable unset again, recorded in the journal like any other write.
+_Avoid_: Delete, null
 
 **Data function**:
 The writes of a transition, outside the net core: a list of assignments, each setting a variable to the value of an
@@ -189,6 +210,11 @@ The guarantees the engine assumes from its storage: atomic commit, durability an
 _Avoid_: Persistence layer
 
 ### Verification
+
+**Reference stepper**:
+The executable form of the execution of a deployed process: a pure function from a state and a step to the next state.
+It is the oracle for the model store and the basis of the model check.
+_Avoid_: Interpreter, simulator
 
 **Driver**:
 The part of the shell that connects its state machine to the world: it carries out the commands of the machine (reads, writes for the store thread, notices) and reports their outcomes to it as events. The first driver uses threads and channels of the standard library.

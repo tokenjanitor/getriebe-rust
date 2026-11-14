@@ -100,6 +100,12 @@ The grammar is a draft; the parser and the final grammar come with the implement
   produces it.
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
+- **LANG-012** Until the model check, the compiler approximates on the graph that tokens do not multiply where the
+  translation needs one token (TRANS-014, TRANS-015). A node that produces several tokens (an `and` split, or a start
+  node or task with several outgoing edges) opens parallel branches. Every path from such a node to an end node of a
+  sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
+  gateway without passing an `and` join first. Further: a process and every block have exactly one start node, every
+  node except an end node has an outgoing edge, and a node with `loop` has exactly one outgoing edge.
 
 ## Diagnostic codes
 
@@ -118,11 +124,16 @@ The grammar is a draft; the parser and the final grammar come with the implement
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
-| `E-MSG-OUT` | catch nodes of one message name declare different `out` variables | DATA-007 |
+| `E-MSG-OUT` | catch nodes of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
 | `E-ATTR` | unknown attribute, or a value of the wrong form | LANG-001 |
 | `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task or sub-process | LANG-001 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
 | `E-NOT-YET` | construct not translated yet | LANG-011 |
+| `E-BLOCK-SPLIT` | parallel branches inside a block or called process reach an end node without a join | LANG-012 |
+| `E-EVENTGW-PARALLEL` | parallel branches reach an event-based gateway without a join | LANG-012 |
+| `E-START-MANY` | process or block with more than one start node | LANG-012 |
+| `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
+| `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
 
 A verifier counterexample is a trace of node ids in this notation.
