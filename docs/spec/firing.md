@@ -1,6 +1,8 @@
 # Firing, durability and recovery
 
-- **FIRE-001** A firing is atomic and runs as one transaction.
+- **FIRE-001** A firing is atomic and runs within one transaction. With group commit, that transaction may hold
+  several writes, each under its own savepoint: a write that fails on its own (for example a stale firing) changes
+  nothing, and the outcome is that of the writes committed one after another, each in a transaction of its own.
 - **FIRE-002** The transaction consumes and produces tokens, writes the instance data, appends the outbox entries of
   the firing's requests and a journal record, and checks the version of the process instance.
 - **FIRE-003** Effects requested through the outbox run only after the commit, and an attempt is handed out only after

@@ -1748,7 +1748,7 @@ mod tests {
         driver::check(&mut store, &net, &driver::Description::default(), 1).unwrap();
     }
 
-    // When SQLite rolls the transaction of a group back, the writes run again, each in a transaction of its own, with
+    // STORE-001, FIRE-001: when SQLite rolls the transaction of a group back, the writes run again, each in a transaction of its own, with
     // the results they have alone; nothing of the abandoned transaction remains.
     #[test]
     fn a_group_whose_transaction_is_rolled_back_runs_its_writes_alone() {
