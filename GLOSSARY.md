@@ -163,9 +163,9 @@ replies only after the commit.
 _Avoid_: Writer, database thread
 
 **Group commit**:
-Several writes (firings, leases, answering tokens) committed in one transaction of the store thread, each under its
-own savepoint, so that one sync covers them all. A write that fails is rolled back to its savepoint; the others
-commit as if they had run one after another.
+Several writes (creations of instances, firings, leases, answering tokens) committed in one transaction of the store
+thread, each under its own savepoint, so that one sync covers them all. A write that fails is rolled back to its
+savepoint; the others commit as if they had run one after another.
 _Avoid_: Batch (alone)
 
 **Reader**:

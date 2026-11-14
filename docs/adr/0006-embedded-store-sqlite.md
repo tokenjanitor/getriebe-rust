@@ -5,11 +5,14 @@ in WAL mode. One engine process owns a database file, holds an exclusive lock on
 canonical path, apart from the POSIX locks SQLite keeps on the database), and has exactly one writing connection,
 owned by a dedicated store thread. The shell sends its writes to that thread through a bounded
 queue. The thread runs the net core inside the transaction: it reads the instance, fires, and writes tokens, instance
-data, outbox entries, the journal record and the new version. It may group the writes waiting in its queue (firings,
-leases, answering tokens) into one transaction, each under its own savepoint, so that one sync commits them all
-(group commit): a write that fails is rolled back to its savepoint and changes nothing, the others commit as if each
-had a transaction of its own, and replies leave only after the commit has returned. Group commit can be switched off.
-Reading connections serve scans and tools, with short read transactions.
+data, outbox entries, the journal record and the new version. It may group the writes waiting in its queue
+(creations of instances, firings, leases, answering tokens), up to a limit, into one transaction, each under its own
+savepoint, so that one sync commits them all (group commit). A write that fails is rolled back to its savepoint and
+changes nothing; the others see the writes before them and commit as if they had run one after another. If the
+transaction itself does not hold, for example because SQLite abandons it after a full disk or an I/O error, nothing of
+the group takes effect, and the writes run again, each in a transaction of its own. Replies leave only after the commit
+has returned. Group commit can be switched off in the configuration. Reading connections serve scans and tools, with
+short read transactions.
 
 We chose SQLite over a key-value store because it has by far the strongest crash-safety evidence (crash simulation
 with reordered and damaged unsynced writes, and a published analysis that found no vulnerability in WAL mode), a file
