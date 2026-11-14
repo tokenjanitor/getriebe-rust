@@ -8,9 +8,11 @@ opens no file and starts no thread. A driver connects it to the world: in the fi
 channels of the Rust standard library (`std::thread`, `std::sync::mpsc::sync_channel`), with one thread for the store
 (ADR 0006), a configured number of firing workers and a pool for handlers. The thread that runs the state machine also
 reads the clock and waits for the next wake-up. The shell adds no dependency. A driver on an asynchronous runtime such
-as tokio follows when an embedding needs one; it drives the same state machine.
+as tokio may follow when an embedding needs one; it would drive the same state machine. The server does not need one: it
+connects its own runtime to these threads with channels ([ADR 0009](0009-standalone-server.md)).
 
-External work runs in the same process for now. An effect names a handler; the embedding registers handlers behind a
+External work runs in the same process here; handlers in other processes are served by pull in the server
+([ADR 0009](0009-standalone-server.md)). An effect names a handler; the embedding registers handlers behind a
 trait, and the shell calls a handler with the effect id, the attempt number and the inputs, and takes its report
 (result values or an error) through a reply value that may be used late, twice or never. A controllable fake handler
 (hang, report late, report twice, fail) serves the tests.
@@ -28,8 +30,9 @@ occupy a thread each while they run, and that embeddings built on an asynchronou
 - **Logic written directly against threads or async tasks:** less code at first, but the protocol steps would be spread
   over threads, and model-based tests and crash enumeration would have to work through timing.
 - **Handlers in other processes (HTTP or similar):** needed for workers in other languages and on other machines, but
-  it brings authentication, serialization and partial failures of its own; decided later, behind the same handler
-  interface.
+  it brings authentication, serialization and partial failures of its own; not behind the handler trait, because a
+  handler that keeps its reply frees its slot and the effect worker would lease every open entry at once. The server
+  serves them by pull instead ([ADR 0009](0009-standalone-server.md)).
 
 ## Consequences
 

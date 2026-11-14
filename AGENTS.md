@@ -39,7 +39,8 @@ asking for a merge. Call cargo through the scripts or with the pinned toolchain 
 - Artifacts: `GLOSSARY.md`, `docs/adr/`, `docs/spec/` (semantics as readable text, every requirement has an id),
   `docs/constructs.md` (supported and deferred BPMN constructs, deviations, translation scheme per construct),
   `docs/architecture.md` (short overview), `docs/roadmap.md` (milestones and their acceptance tests) and
-  `docs/benchmark.md` (the reference benchmark and its results, with the machine they were measured on).
+  `docs/benchmark.md` (the reference benchmark and its results, with the machine they were measured on) and
+  `docs/server.md` (operation of the standalone server).
 - The formal artifact decides; the prose explains. If they differ, the prose is wrong. `docs/spec/status.md` lists each
   requirement id with a status (proven, checked, tested, assumed, open) and where the proof or test lives;
   `scripts/check-status.sh` checks in every gate that every id is listed and every proof or test refers to a defined id.

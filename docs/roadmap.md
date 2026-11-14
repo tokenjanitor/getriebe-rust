@@ -20,3 +20,16 @@ Model checking comes before cancellation, because the soundness of models that u
 introductory examples already use external work and timers.
 
 Later milestones are refined when they start, with what the earlier ones taught.
+
+## Standalone server
+
+The server ([ADR 0009](adr/0009-standalone-server.md)) starts after M3 and runs alongside M4. It is not part of the MVP
+row. It has two stages, each a thin slice that ends with something that runs.
+
+| Stage | Content | Acceptance test |
+|---|---|---|
+| **Server 1: server with remote handlers** | `statur-server` with configuration, deployment of bundles with the compiler in the server, starting instances, queries, the journal, messages from outside, an event stream, the pull mode of the effect worker, remote handlers, operation (logs, metrics, backup, termination), a clock for tests, a command-line tool, the OpenAPI document | `waiting.statur` runs over HTTP with a remote handler that is not written in Rust, a message and a timer; the test setup moves the injected clock, so the timer does not take its real duration |
+| **Server 2: worklist, administration, distribution** | The entry kind `user_task` and the worklist of user tasks (claims are kept by the server, outside the engine), administration (open failures and the state of shell and store; retrying an effect, and ending an instance with the cancellation of M5), a release script for the binary, preparation for publishing the crates; example user interfaces in a repository of their own | `approval.statur` and `parallel.statur` (as a bundle with the process `invoicing` that it calls) run over the API, and a test client completes a user task; the example interface is checked in its own repository |
+
+Together they are accepted by crash and recovery over the server: an example run is killed with `SIGKILL` in the middle
+and, after the restart, ends in the state of an uninterrupted run of the same example, and no effect is lost.
