@@ -1,5 +1,5 @@
-//! The driver runs the example net durably, the effects net runs through leases and answers, and the store keeps one
-//! writer, checks versions, attempts and ranges.
+//! The effects net runs through leases and answers, and the store keeps one writer, checks versions, attempts and
+//! ranges. The example net runs through the shell (`statur-shell`).
 
 mod common;
 
@@ -8,7 +8,7 @@ use common::{
     effects_description, effects_net, effects_schema, names, result_values, step,
 };
 use statur_core::example;
-use statur_core::net::{Binding, Token};
+use statur_core::net::Binding;
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::{
     Answer, Data, DataError, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, Limits,
@@ -16,8 +16,6 @@ use statur_store::{
 };
 
 const SPLIT: usize = 0;
-const WORK: usize = 1;
-const JOIN: usize = 4;
 
 /// A firing without effect specs and without writes.
 fn fire_args(version: u64, transition: usize, binding: Binding) -> FireArgs {
@@ -27,134 +25,6 @@ fn fire_args(version: u64, transition: usize, binding: Binding) -> FireArgs {
         binding,
         effects: vec![],
         writes: Data::new(),
-    }
-}
-
-fn entry(transition: usize, consumed: Vec<Vec<u64>>) -> Record {
-    Record::Fire {
-        transition,
-        binding: Binding { consumed },
-        writes: Data::new(),
-    }
-}
-
-/// The empty description and schema, for the example net.
-fn plain() -> Description {
-    Description::default()
-}
-
-// CONC-001, FIRE-004, FIRE-005: the example net runs through the driver in the durable store. The firings
-// form one sequence with the deterministic choice (lowest transition, lowest ids), and after closing and reopening
-// the store the instance is complete, its journal replays to its marking, and it equals the model store's run.
-#[test]
-fn example_net_runs_durably_through_the_driver() {
-    let scratch = Scratch::new("example_net_runs_durably");
-    let net = example::net();
-    let mut versions = Vec::new();
-    let id = {
-        let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
-        let end =
-            driver::run(&mut store, &net, &plain(), id, |c| versions.push(c.version)).unwrap();
-        assert_eq!(end, 3);
-        id
-    };
-    assert_eq!(versions, vec![1, 2, 3]);
-
-    let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-    let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
-    assert_eq!(instance.version, 3);
-    assert_eq!(
-        instance.marking.token_slice(),
-        &[Token {
-            id: 4,
-            place: example::DONE,
-            time: 0
-        }]
-    );
-    let none = vec![];
-    assert_eq!(
-        store.journal(id).unwrap(),
-        vec![
-            entry(
-                SPLIT,
-                vec![
-                    vec![0],
-                    none.clone(),
-                    none.clone(),
-                    none.clone(),
-                    none.clone(),
-                    none.clone()
-                ]
-            ),
-            entry(
-                WORK,
-                vec![
-                    none.clone(),
-                    vec![1],
-                    none.clone(),
-                    none.clone(),
-                    none.clone(),
-                    none.clone()
-                ]
-            ),
-            entry(
-                JOIN,
-                vec![
-                    none.clone(),
-                    none.clone(),
-                    vec![2],
-                    vec![3],
-                    none.clone(),
-                    none
-                ]
-            ),
-        ]
-    );
-    assert_eq!(
-        driver::fire_next(&mut store, &net, &plain(), id).unwrap(),
-        None
-    );
-
-    let mut model = ModelStore::new();
-    let mid = model.create(&net, &example::initial_counts(), 0).unwrap();
-    driver::run(&mut model, &net, &plain(), mid, |_| {}).unwrap();
-    assert_eq!(
-        model.load(&net, mid).unwrap(),
-        store.load(&net, id).unwrap()
-    );
-    assert_eq!(model.journal(mid).unwrap(), store.journal(id).unwrap());
-}
-
-// CONC-001: recovery runs every unfinished instance to its end with the same choices as an uninterrupted
-// run.
-#[test]
-fn recovery_finishes_unfinished_instances() {
-    let scratch = Scratch::new("recovery_finishes");
-    let net = example::net();
-    {
-        let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        for steps in 0..4 {
-            let id = store.create(&net, &example::initial_counts(), 0).unwrap();
-            for _ in 0..steps {
-                driver::fire_next(&mut store, &net, &plain(), id).unwrap();
-            }
-        }
-    }
-    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let mut commits = 0;
-    let ids = driver::recover(&mut store, &net, &plain(), |_, _| commits += 1).unwrap();
-    assert_eq!(ids, vec![1, 2, 3, 4]);
-    assert_eq!(commits, 3 + 2 + 1);
-    let first = store.journal(1).unwrap();
-    for id in ids {
-        assert_eq!(
-            driver::check(&mut store, &net, &plain(), id)
-                .unwrap()
-                .version,
-            3
-        );
-        assert_eq!(store.journal(id).unwrap(), first);
     }
 }
 

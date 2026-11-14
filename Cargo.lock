@@ -132,6 +132,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "statur-shell"
+version = "0.1.0"
+dependencies = [
+ "statur-core",
+ "statur-store",
+]
+
+[[package]]
 name = "statur-store"
 version = "0.1.0"
 dependencies = [

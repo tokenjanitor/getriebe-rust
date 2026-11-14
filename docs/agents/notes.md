@@ -37,3 +37,6 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   a predicate in `.expect`.
 - **A mutant that cannot occur in a configuration passes silently.** Check that each mutant is detected; for example
   `consume_any` needs two tokens in one inbox place, which only the `messages` configuration produces.
+- **`Engine::wait_idle` has no timeout.** A defect in the shell that leaves an instance under way makes an engine test
+  hang instead of fail. Reproduce it with the harness in `crates/statur-shell/tests/common`, which drives the state
+  machine step by step over the model store.
