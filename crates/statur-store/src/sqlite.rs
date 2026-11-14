@@ -1,4 +1,5 @@
-//! The SQLite store: one database file in WAL mode, one writing connection, one transaction per write (ADR 0006).
+//! The SQLite store: one database file in WAL mode, one writing connection, one transaction per write or one per
+//! group of writes (group commit), and reading connections for scans and tools (ADR 0006).
 
 use crate::data::{Data, DataError, DataSchema, Type, Value};
 use crate::profile::{self, Profile};
@@ -7,6 +8,7 @@ use crate::store::{
     Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
     canonical, check_stored, to_stored,
 };
+use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
     Connection, OptionalExtension, Row as SqlRow, Transaction, TransactionBehavior, params,
@@ -247,14 +249,6 @@ impl SqliteStore {
             StoreError::CommitFailed(e)
         })
     }
-
-    /// A read transaction: everything read in it belongs to the same commit.
-    fn read(&mut self) -> Result<Transaction<'_>, StoreError> {
-        self.running()?;
-        Ok(self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)?)
-    }
 }
 
 /// The canonical form of `path`: of the file if it exists, else of its directory joined with the file name.
@@ -303,117 +297,19 @@ impl Store for SqliteStore {
         counts: &[usize],
         start: Timestamp,
     ) -> Result<InstanceId, StoreError> {
-        self.running()?;
-        let marking = Marking::initial(net, counts, start)?;
-        check_stored(marking.next_id())?;
-        let tx = begin(&mut self.conn)?;
-        // `AUTOINCREMENT` issues ids in increasing order and never reuses one (FIRE-009).
-        tx.execute(
-            "INSERT INTO instance (version, counts, next_id, start) VALUES (0, ?1, ?2, ?3)",
-            params![
-                encode_counts(counts),
-                to_stored(marking.next_id())?,
-                to_stored(start)?
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        insert_tokens(&tx, id, marking.token_slice())?;
-        Self::commit(&mut self.stopped, tx)?;
-        Ok(id as InstanceId)
+        self.write(|conn| create_in(conn, net, counts, start))
     }
 
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
-        self.running()?;
-        let mut stmt = self.conn.prepare("SELECT id FROM instance ORDER BY id")?;
-        let ids = stmt
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        ids.into_iter()
-            .map(|id| unsigned(id, "instance id"))
-            .collect()
+        read_instances(self.reads()?)
     }
 
     fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        let tx = self.read()?;
-        let row = read_instance(&tx, id)?;
-        let (marking, answers) = read_marking(&tx, net, &row)?;
-        let data = read_data(&tx, row.stored_id)?;
-        tx.finish()?;
-        Ok(Instance {
-            id,
-            version: row.version,
-            counts: row.counts,
-            marking,
-            answers,
-            data,
-        })
+        read_load(self.reads()?, net, id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
-        let tx = self.read()?;
-        let row = read_instance(&tx, id)?;
-        let mut stmt = tx.prepare(
-            "SELECT seq, kind, transition, binding, place, time, answers_position, answers_index
-             FROM journal WHERE instance = ?1 ORDER BY seq",
-        )?;
-        let rows = stmt
-            .query_map([row.stored_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        let mut values = read_journal_values(&tx, row.stored_id)?;
-        tx.finish()?;
-        let mut journal = Vec::with_capacity(rows.len());
-        for (i, (seq, kind, transition, binding, place, time, position, index)) in
-            rows.into_iter().enumerate()
-        {
-            if unsigned(seq, "journal seq")? != i as u64 + 1 {
-                return Err(StoreError::Corrupt(format!(
-                    "journal of instance {id} has seq {seq} at position {}",
-                    i + 1
-                )));
-            }
-            let written = values.remove(&seq).unwrap_or_default();
-            let record = match (kind.as_str(), transition, binding, place, time) {
-                ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
-                    transition: index_of(transition, "transition")?,
-                    binding: decode_binding(&binding)?,
-                    writes: written,
-                },
-                ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
-                    place: index_of(place, "place")?,
-                    time: unsigned(time, "journal time")?,
-                    answers: answered(id, position, index)?.ok_or_else(|| {
-                        StoreError::Corrupt(format!(
-                            "journal record {seq} of instance {id} answers no entry"
-                        ))
-                    })?,
-                    values: written,
-                },
-                _ => {
-                    return Err(StoreError::Corrupt(format!(
-                        "journal record {seq} of instance {id} is malformed"
-                    )));
-                }
-            };
-            journal.push(record);
-        }
-        if let Some(seq) = values.keys().next() {
-            return Err(StoreError::Corrupt(format!(
-                "values of instance {id} belong to no journal record {seq}"
-            )));
-        }
-        Ok(journal)
+        read_journal(self.reads()?, id)
     }
 
     fn fire(
@@ -423,70 +319,7 @@ impl Store for SqliteStore {
         id: InstanceId,
         fire: &FireArgs,
     ) -> Result<Commit, StoreError> {
-        let (version, t) = (fire.version, fire.transition);
-        self.running()?;
-        // FIRE-001: everything below runs in one write transaction; an early return drops `tx` and rolls it back.
-        let tx = begin(&mut self.conn)?;
-        let row = read_instance(&tx, id)?;
-        // STORE-003: the version check, inside the transaction that writes.
-        if row.version != version {
-            return Err(StoreError::Stale {
-                expected: version,
-                actual: row.version,
-            });
-        }
-        let (mut marking, _) = read_marking(&tx, net, &row)?;
-        let consumed = &fire.binding;
-        let firing = marking.fire(net, t, consumed.clone())?;
-        check_stored(marking.next_id())?;
-        let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let instance = row.stored_id;
-        let data = read_data(&tx, instance)?;
-        let entries = new_entries(
-            id,
-            new_version,
-            &firing.outputs,
-            &fire.effects,
-            schema,
-            &Overlay {
-                below: &data,
-                above: &fire.writes,
-            },
-        )?;
-        let stored_version = to_stored(new_version)?;
-        check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
-        // FIRE-002: consume, produce, instance data, journal, outbox, version.
-        {
-            let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
-            for token_id in consumed.consumed.iter().flatten() {
-                if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
-                    return Err(StoreError::Corrupt(format!(
-                        "token {token_id} of instance {id} vanished during the firing"
-                    )));
-                }
-            }
-        }
-        insert_tokens(&tx, instance, &firing.produced)?;
-        tx.execute(
-            "INSERT INTO journal (instance, seq, kind, transition, binding) VALUES (?1, ?2, 'fire', ?3, ?4)",
-            params![
-                instance,
-                stored_version,
-                to_stored(t as u64)?,
-                encode_binding(consumed)
-            ],
-        )?;
-        write_values(&tx, instance, stored_version, &fire.writes)?;
-        for entry in &entries {
-            insert_entry(&tx, entry)?;
-        }
-        set_version(&tx, &row, stored_version, marking.next_id())?;
-        Self::commit(&mut self.stopped, tx)?;
-        Ok(Commit {
-            version: new_version,
-            firing,
-            entries,
-        })
+        self.write(|conn| fire_in(conn, net, schema, id, fire))
     }
 
     fn lease(
@@ -495,34 +328,7 @@ impl Store for SqliteStore {
         attempt: Attempt,
         now: Timestamp,
     ) -> Result<OutboxEntry, StoreError> {
-        self.running()?;
-        check_stored(now)?;
-        let tx = begin(&mut self.conn)?;
-        let current = read_entry(&tx, entry)?;
-        let (leased, expiry) = leased(&current, attempt, now)?;
-        let stored_expiry = to_stored(expiry)?;
-        let key = entry_key(entry)?;
-        // STORE-009: the conditional update; `leased` has checked the same conditions on the row read above.
-        let updated = tx.execute(
-            "UPDATE outbox SET attempt = ?1, expiry = ?2
-             WHERE instance = ?3 AND position = ?4 AND idx = ?5
-               AND kind = 'effect' AND state = 'open' AND attempt = ?6 AND attempt < attempt_limit",
-            params![
-                i64::from(attempt) + 1,
-                stored_expiry,
-                key.0,
-                key.1,
-                key.2,
-                i64::from(attempt)
-            ],
-        )?;
-        if updated != 1 {
-            return Err(StoreError::Corrupt(format!(
-                "outbox entry {entry} changed during the lease"
-            )));
-        }
-        Self::commit(&mut self.stopped, tx)?;
-        Ok(leased)
+        self.write(|conn| lease_in(conn, entry, attempt, now))
     }
 
     fn answer(
@@ -532,108 +338,546 @@ impl Store for SqliteStore {
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
-        self.running()?;
-        if let Answer::Result { time, .. } | Answer::Failure { time, .. } = answer {
-            check_stored(time)?;
-        }
-        let tx = begin(&mut self.conn)?;
-        let current = read_entry(&tx, entry)?;
-        let (place, time, outcome) = answered_by(&current, &answer)?;
-        let row = read_instance(&tx, entry.instance)?;
-        let (mut marking, _) = read_marking(&tx, net, &row)?;
-        let write = marking.write_inbox(net, place, time)?;
-        check_stored(marking.next_id())?;
-        let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let stored_version = to_stored(new_version)?;
-        let key = entry_key(entry)?;
-        let no_values = Data::new();
-        let (values, results) = match (&answer, &current.kind) {
-            (Answer::Result { values, .. }, EntryKind::Effect(effect)) => {
-                (values, Some(&effect.results))
-            }
-            _ => (&no_values, None),
-        };
-        let data = read_data(&tx, row.stored_id)?;
-        check_writes(schema, &data, values, results).map_err(StoreError::Data)?;
-        // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
-        tx.execute(
-            "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                row.stored_id,
-                to_stored(write.token.id)?,
-                to_stored(place as u64)?,
-                to_stored(time)?,
-                key.1,
-                key.2
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO journal (instance, seq, kind, place, time, answers_position, answers_index)
-             VALUES (?1, ?2, 'inbox', ?3, ?4, ?5, ?6)",
-            params![
-                row.stored_id,
-                stored_version,
-                to_stored(place as u64)?,
-                to_stored(time)?,
-                key.1,
-                key.2
-            ],
-        )?;
-        write_values(&tx, row.stored_id, stored_version, values)?;
-        set_version(&tx, &row, stored_version, marking.next_id())?;
-        // The conditional close: `answered_by` has checked the same conditions on the row read above.
-        let attempt = match (&current.kind, &answer) {
-            (
-                EntryKind::Effect(_),
-                Answer::Result { attempt, .. } | Answer::Failure { attempt, .. },
-            ) => Some(i64::from(*attempt)),
-            _ => None,
-        };
-        let closed = tx.execute(
-            "UPDATE outbox SET state = ?1
-             WHERE instance = ?2 AND position = ?3 AND idx = ?4 AND state = 'open' AND attempt IS ?5
-               AND (?1 <> 'failed' OR attempt = attempt_limit)",
-            params![encode_outcome(outcome), key.0, key.1, key.2, attempt],
-        )?;
-        if closed != 1 {
-            return Err(StoreError::Corrupt(format!(
-                "outbox entry {entry} changed during the answer"
-            )));
-        }
-        Self::commit(&mut self.stopped, tx)?;
-        Ok(Accepted {
-            version: new_version,
-            token: write.token,
-        })
+        self.write(|conn| answer_in(conn, net, schema, entry, &answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
-        let tx = self.read()?;
-        let row = read_instance(&tx, id)?;
-        let entries = read_entries(
-            &tx,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM outbox WHERE instance = ?1 ORDER BY position, idx"
-            ),
-            params![row.stored_id],
-        )?;
-        tx.finish()?;
-        Ok(entries)
+        read_outbox(self.reads()?, id)
     }
 
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
-        let tx = self.read()?;
-        let entries = read_entries(
-            &tx,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM outbox WHERE state = 'open' ORDER BY instance, position, idx"
-            ),
-            params![],
-        )?;
-        tx.finish()?;
-        Ok(entries)
+        read_open_entries(self.reads()?)
     }
+}
+
+impl GroupStore for SqliteStore {
+    fn write_group(
+        &mut self,
+        writes: &[Write],
+    ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
+        self.group(writes, write_in)
+    }
+}
+
+impl SqliteStore {
+    /// Runs `f` in a write transaction of its own and commits it; a failure of `f` rolls the transaction back.
+    fn write<T>(
+        &mut self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.running()?;
+        // FIRE-001: everything `f` does runs in one write transaction; if `f` fails, the transaction is rolled back.
+        let tx = begin(&mut self.conn)?;
+        match f(&tx) {
+            Ok(value) => {
+                Self::commit(&mut self.stopped, tx)?;
+                Ok(value)
+            }
+            Err(e) => {
+                Self::roll_back(&mut self.stopped, tx)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// The group commit of `writes`, each carried out by `run` (`write_in`; a unit test passes one that breaks the
+    /// transaction).
+    ///
+    /// The writes run in one transaction, each under its own savepoint, so a write that fails is rolled back to its
+    /// savepoint and changes nothing, and the writes after it see exactly the writes before it that succeeded. If the
+    /// transaction itself does not hold (it cannot begin, a savepoint cannot be set or rolled back, or SQLite rolled
+    /// the whole transaction back after an error, as it may after `SQLITE_FULL` or `SQLITE_IOERR`), nothing of the
+    /// group has taken effect, and the writes run once more, each in its own transaction, as without group commit.
+    /// Either way the results equal those of the writes run one after another.
+    fn group(
+        &mut self,
+        writes: &[Write],
+        run: impl Fn(&Connection, &Write) -> Result<Reply, StoreError>,
+    ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
+        self.running()?;
+        if let Some(results) = self.try_group(writes, &run)? {
+            return Ok(results);
+        }
+        let mut results = Vec::with_capacity(writes.len());
+        for w in writes {
+            match self.write(|conn| run(conn, w)) {
+                Err(e @ (StoreError::CommitFailed(_) | StoreError::Stopped)) => return Err(e),
+                r => results.push(r),
+            }
+        }
+        Ok(results)
+    }
+
+    /// The group commit in one transaction; `None` if the transaction did not hold and was rolled back.
+    fn try_group(
+        &mut self,
+        writes: &[Write],
+        run: &impl Fn(&Connection, &Write) -> Result<Reply, StoreError>,
+    ) -> Result<Option<Vec<Result<Reply, StoreError>>>, StoreError> {
+        let Ok(mut tx) = begin(&mut self.conn) else {
+            return Ok(None);
+        };
+        let mut results = Vec::with_capacity(writes.len());
+        for w in writes {
+            let Ok(sp) = tx.savepoint() else {
+                return Self::abandon(&mut self.stopped, tx);
+            };
+            let result = run(&sp, w);
+            // A savepoint that is not committed rolls back to its start and is released.
+            let held = match result {
+                Ok(_) => sp.commit().is_ok(),
+                Err(_) => sp.finish().is_ok(),
+            };
+            if !held || tx.is_autocommit() {
+                return Self::abandon(&mut self.stopped, tx);
+            }
+            results.push(result);
+        }
+        // STORE-004: the results leave only after this commit has returned.
+        Self::commit(&mut self.stopped, tx)?;
+        Ok(Some(results))
+    }
+
+    /// Rolls back a group whose transaction did not hold.
+    fn abandon<T>(stopped: &mut bool, tx: Transaction<'_>) -> Result<Option<T>, StoreError> {
+        Self::roll_back(stopped, tx)?;
+        Ok(None)
+    }
+
+    /// Rolls `tx` back, unless SQLite has done so already. A failed rollback leaves the connection in an unknown
+    /// state, possibly inside the transaction, so it stops the store like a failed commit (STORE-005).
+    fn roll_back(stopped: &mut bool, tx: Transaction<'_>) -> Result<(), StoreError> {
+        tx.finish().map_err(|e| {
+            *stopped = true;
+            StoreError::CommitFailed(e)
+        })
+    }
+
+    /// The connection for a read, if the store has not stopped.
+    fn reads(&mut self) -> Result<&mut Connection, StoreError> {
+        self.running()?;
+        Ok(&mut self.conn)
+    }
+}
+
+/// A reading connection to the database of a store, for scans and tools (ADR 0006). It cannot write
+/// (`query_only`), and every call runs in a read transaction of its own, so it sees only committed writes, each
+/// completely or not at all. A store hands out its readers; they may outlive it and move to other threads.
+///
+/// A reader does not know whether the store or its store thread has stopped after a commit error (STORE-005): what it
+/// reads is committed, but a caller that acts on it checks `StoreHandle::failed` first.
+#[derive(Debug)]
+pub struct Reader {
+    conn: Connection,
+    path: PathBuf,
+    profile: Profile,
+}
+
+impl SqliteStore {
+    /// A new reading connection to the database of this store.
+    pub fn reader(&self) -> Result<Reader, StoreError> {
+        Reader::open(&self.path, self.profile)
+    }
+}
+
+impl Reader {
+    fn open(path: &Path, profile: Profile) -> Result<Reader, StoreError> {
+        Ok(Reader {
+            conn: profile::open_reader(path, profile)?,
+            path: path.to_path_buf(),
+            profile,
+        })
+    }
+
+    /// Another reading connection to the same database.
+    pub fn another(&self) -> Result<Reader, StoreError> {
+        Reader::open(&self.path, self.profile)
+    }
+
+    /// As `Store::instances`.
+    pub fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
+        read_instances(&mut self.conn)
+    }
+
+    /// As `Store::load`.
+    pub fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+        read_load(&mut self.conn, net, id)
+    }
+
+    /// As `Store::journal`.
+    pub fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
+        read_journal(&mut self.conn, id)
+    }
+
+    /// As `Store::outbox`.
+    pub fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
+        read_outbox(&mut self.conn, id)
+    }
+
+    /// As `Store::open_entries`: the outbox scan.
+    pub fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
+        read_open_entries(&mut self.conn)
+    }
+}
+
+// ---- Reads ----
+
+/// A read transaction: everything read in it belongs to the same commit.
+fn read_tx(conn: &mut Connection) -> Result<Transaction<'_>, StoreError> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Deferred)?)
+}
+
+fn read_instances(conn: &mut Connection) -> Result<Vec<InstanceId>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id FROM instance ORDER BY id")?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.into_iter()
+        .map(|id| unsigned(id, "instance id"))
+        .collect()
+}
+
+fn read_load(conn: &mut Connection, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+    let tx = read_tx(conn)?;
+    let row = read_instance(&tx, id)?;
+    let (marking, answers) = read_marking(&tx, net, &row)?;
+    let data = read_data(&tx, row.stored_id)?;
+    tx.finish()?;
+    Ok(Instance {
+        id,
+        version: row.version,
+        counts: row.counts,
+        marking,
+        answers,
+        data,
+    })
+}
+
+fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, StoreError> {
+    let tx = read_tx(conn)?;
+    let row = read_instance(&tx, id)?;
+    let mut stmt = tx.prepare(
+        "SELECT seq, kind, transition, binding, place, time, answers_position, answers_index
+         FROM journal WHERE instance = ?1 ORDER BY seq",
+    )?;
+    let rows = stmt
+        .query_map([row.stored_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut values = read_journal_values(&tx, row.stored_id)?;
+    tx.finish()?;
+    let mut journal = Vec::with_capacity(rows.len());
+    for (i, (seq, kind, transition, binding, place, time, position, index)) in
+        rows.into_iter().enumerate()
+    {
+        if unsigned(seq, "journal seq")? != i as u64 + 1 {
+            return Err(StoreError::Corrupt(format!(
+                "journal of instance {id} has seq {seq} at position {}",
+                i + 1
+            )));
+        }
+        let written = values.remove(&seq).unwrap_or_default();
+        let record = match (kind.as_str(), transition, binding, place, time) {
+            ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
+                transition: index_of(transition, "transition")?,
+                binding: decode_binding(&binding)?,
+                writes: written,
+            },
+            ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
+                place: index_of(place, "place")?,
+                time: unsigned(time, "journal time")?,
+                answers: answered(id, position, index)?.ok_or_else(|| {
+                    StoreError::Corrupt(format!(
+                        "journal record {seq} of instance {id} answers no entry"
+                    ))
+                })?,
+                values: written,
+            },
+            _ => {
+                return Err(StoreError::Corrupt(format!(
+                    "journal record {seq} of instance {id} is malformed"
+                )));
+            }
+        };
+        journal.push(record);
+    }
+    if let Some(seq) = values.keys().next() {
+        return Err(StoreError::Corrupt(format!(
+            "values of instance {id} belong to no journal record {seq}"
+        )));
+    }
+    Ok(journal)
+}
+
+fn read_outbox(conn: &mut Connection, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
+    let tx = read_tx(conn)?;
+    let row = read_instance(&tx, id)?;
+    let entries = read_entries(
+        &tx,
+        &format!("SELECT {ENTRY_COLUMNS} FROM outbox WHERE instance = ?1 ORDER BY position, idx"),
+        params![row.stored_id],
+    )?;
+    tx.finish()?;
+    Ok(entries)
+}
+
+fn read_open_entries(conn: &mut Connection) -> Result<Vec<OutboxEntry>, StoreError> {
+    let tx = read_tx(conn)?;
+    let entries = read_entries(
+        &tx,
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM outbox WHERE state = 'open' ORDER BY instance, position, idx"
+        ),
+        params![],
+    )?;
+    tx.finish()?;
+    Ok(entries)
+}
+
+// ---- Writes ----
+//
+// Each runs on a connection inside a write transaction that the caller begins and commits: its own (`write`) or the
+// transaction of a group, under a savepoint (`group`).
+
+/// The write `w`.
+fn write_in(conn: &Connection, w: &Write) -> Result<Reply, StoreError> {
+    match w {
+        Write::Create { net, counts, start } => {
+            create_in(conn, net, counts, *start).map(Reply::Created)
+        }
+        Write::Fire {
+            net,
+            schema,
+            id,
+            fire,
+        } => fire_in(conn, net, schema, *id, fire).map(Reply::Fired),
+        Write::Lease {
+            entry,
+            attempt,
+            now,
+        } => lease_in(conn, *entry, *attempt, *now).map(Reply::Leased),
+        Write::Answer {
+            net,
+            schema,
+            entry,
+            answer,
+        } => answer_in(conn, net, schema, *entry, answer).map(Reply::Accepted),
+    }
+}
+
+fn create_in(
+    conn: &Connection,
+    net: &Net,
+    counts: &[usize],
+    start: Timestamp,
+) -> Result<InstanceId, StoreError> {
+    let marking = Marking::initial(net, counts, start)?;
+    check_stored(marking.next_id())?;
+    // `AUTOINCREMENT` issues ids in increasing order and never reuses one that was committed (FIRE-009).
+    conn.execute(
+        "INSERT INTO instance (version, counts, next_id, start) VALUES (0, ?1, ?2, ?3)",
+        params![
+            encode_counts(counts),
+            to_stored(marking.next_id())?,
+            to_stored(start)?
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    insert_tokens(conn, id, marking.token_slice())?;
+    Ok(id as InstanceId)
+}
+
+fn fire_in(
+    tx: &Connection,
+    net: &Net,
+    schema: &DataSchema,
+    id: InstanceId,
+    fire: &FireArgs,
+) -> Result<Commit, StoreError> {
+    let (version, t) = (fire.version, fire.transition);
+    let row = read_instance(tx, id)?;
+    // STORE-003: the version check, inside the transaction that writes.
+    if row.version != version {
+        return Err(StoreError::Stale {
+            expected: version,
+            actual: row.version,
+        });
+    }
+    let (mut marking, _) = read_marking(tx, net, &row)?;
+    let consumed = &fire.binding;
+    let firing = marking.fire(net, t, consumed.clone())?;
+    check_stored(marking.next_id())?;
+    let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
+    let instance = row.stored_id;
+    let data = read_data(tx, instance)?;
+    let entries = new_entries(
+        id,
+        new_version,
+        &firing.outputs,
+        &fire.effects,
+        schema,
+        &Overlay {
+            below: &data,
+            above: &fire.writes,
+        },
+    )?;
+    let stored_version = to_stored(new_version)?;
+    check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
+    // FIRE-002: consume, produce, instance data, journal, outbox, version.
+    {
+        let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
+        for token_id in consumed.consumed.iter().flatten() {
+            if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
+                return Err(StoreError::Corrupt(format!(
+                    "token {token_id} of instance {id} vanished during the firing"
+                )));
+            }
+        }
+    }
+    insert_tokens(tx, instance, &firing.produced)?;
+    tx.execute(
+        "INSERT INTO journal (instance, seq, kind, transition, binding) VALUES (?1, ?2, 'fire', ?3, ?4)",
+        params![
+            instance,
+            stored_version,
+            to_stored(t as u64)?,
+            encode_binding(consumed)
+        ],
+    )?;
+    write_values(tx, instance, stored_version, &fire.writes)?;
+    for entry in &entries {
+        insert_entry(tx, entry)?;
+    }
+    set_version(tx, &row, stored_version, marking.next_id())?;
+    Ok(Commit {
+        version: new_version,
+        firing,
+        entries,
+    })
+}
+
+fn lease_in(
+    tx: &Connection,
+    entry: OutboxId,
+    attempt: Attempt,
+    now: Timestamp,
+) -> Result<OutboxEntry, StoreError> {
+    check_stored(now)?;
+    let current = read_entry(tx, entry)?;
+    let (leased, expiry) = leased(&current, attempt, now)?;
+    let stored_expiry = to_stored(expiry)?;
+    let key = entry_key(entry)?;
+    // STORE-009: the conditional update; `leased` has checked the same conditions on the row read above.
+    let updated = tx.execute(
+        "UPDATE outbox SET attempt = ?1, expiry = ?2
+         WHERE instance = ?3 AND position = ?4 AND idx = ?5
+           AND kind = 'effect' AND state = 'open' AND attempt = ?6 AND attempt < attempt_limit",
+        params![
+            i64::from(attempt) + 1,
+            stored_expiry,
+            key.0,
+            key.1,
+            key.2,
+            i64::from(attempt)
+        ],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::Corrupt(format!(
+            "outbox entry {entry} changed during the lease"
+        )));
+    }
+    Ok(leased)
+}
+
+fn answer_in(
+    tx: &Connection,
+    net: &Net,
+    schema: &DataSchema,
+    entry: OutboxId,
+    answer: &Answer,
+) -> Result<Accepted, StoreError> {
+    if let Answer::Result { time, .. } | Answer::Failure { time, .. } = answer {
+        check_stored(*time)?;
+    }
+    let current = read_entry(tx, entry)?;
+    let (place, time, outcome) = answered_by(&current, answer)?;
+    let row = read_instance(tx, entry.instance)?;
+    let (mut marking, _) = read_marking(tx, net, &row)?;
+    let write = marking.write_inbox(net, place, time)?;
+    check_stored(marking.next_id())?;
+    let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
+    let stored_version = to_stored(new_version)?;
+    let key = entry_key(entry)?;
+    let no_values = Data::new();
+    let (values, results) = match (answer, &current.kind) {
+        (Answer::Result { values, .. }, EntryKind::Effect(effect)) => {
+            (values, Some(&effect.results))
+        }
+        _ => (&no_values, None),
+    };
+    let data = read_data(tx, row.stored_id)?;
+    check_writes(schema, &data, values, results).map_err(StoreError::Data)?;
+    // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
+    tx.execute(
+        "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            row.stored_id,
+            to_stored(write.token.id)?,
+            to_stored(place as u64)?,
+            to_stored(time)?,
+            key.1,
+            key.2
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO journal (instance, seq, kind, place, time, answers_position, answers_index)
+         VALUES (?1, ?2, 'inbox', ?3, ?4, ?5, ?6)",
+        params![
+            row.stored_id,
+            stored_version,
+            to_stored(place as u64)?,
+            to_stored(time)?,
+            key.1,
+            key.2
+        ],
+    )?;
+    write_values(tx, row.stored_id, stored_version, values)?;
+    set_version(tx, &row, stored_version, marking.next_id())?;
+    // The conditional close: `answered_by` has checked the same conditions on the row read above.
+    let attempt = match (&current.kind, answer) {
+        (
+            EntryKind::Effect(_),
+            Answer::Result { attempt, .. } | Answer::Failure { attempt, .. },
+        ) => Some(i64::from(*attempt)),
+        _ => None,
+    };
+    let closed = tx.execute(
+        "UPDATE outbox SET state = ?1
+         WHERE instance = ?2 AND position = ?3 AND idx = ?4 AND state = 'open' AND attempt IS ?5
+           AND (?1 <> 'failed' OR attempt = attempt_limit)",
+        params![encode_outcome(outcome), key.0, key.1, key.2, attempt],
+    )?;
+    if closed != 1 {
+        return Err(StoreError::Corrupt(format!(
+            "outbox entry {entry} changed during the answer"
+        )));
+    }
+    Ok(Accepted {
+        version: new_version,
+        token: write.token,
+    })
 }
 
 /// The instance row, decoded.
@@ -1415,6 +1659,152 @@ fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, StoreError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver;
+    use statur_core::example;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A store in a fresh directory, removed again when the guard is dropped.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("statur-store-{name}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+
+        fn open(&self) -> SqliteStore {
+            SqliteStore::open(&self.0.join("statur.db"), Profile::Dev).unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create(net: &Arc<Net>) -> Write {
+        Write::Create {
+            net: Arc::clone(net),
+            counts: example::initial_counts(),
+            start: 0,
+        }
+    }
+
+    // STORE-001, FIRE-001: a write of a group that fails after it has written is rolled back to its savepoint: the
+    // writes after it see the state without it, and the group commits the others.
+    #[test]
+    fn a_write_that_fails_after_writing_is_rolled_back_to_its_savepoint() {
+        let temp = Temp::new("savepoint");
+        let mut store = temp.open();
+        let net = Arc::new(example::net());
+        let schema = Arc::new(DataSchema::default());
+        store.create(&net, &example::initial_counts(), 0).unwrap();
+        let instance = store.load(&net, 1).unwrap();
+        let (transition, binding) = driver::choose(&net, &instance.marking).unwrap();
+        let fire = Write::Fire {
+            net: Arc::clone(&net),
+            schema,
+            id: 1,
+            fire: FireArgs {
+                version: 0,
+                transition,
+                binding,
+                effects: vec![],
+                writes: Data::new(),
+            },
+        };
+        let calls = Cell::new(0);
+        // The second and the fourth write of the group, a firing and a creation, write everything and then fail.
+        let run = |conn: &Connection, w: &Write| {
+            calls.set(calls.get() + 1);
+            let reply = write_in(conn, w)?;
+            if calls.get() == 2 || calls.get() == 4 {
+                return Err(StoreError::Corrupt("refused after writing".to_string()));
+            }
+            Ok(reply)
+        };
+        let writes = [create(&net), fire.clone(), fire, create(&net), create(&net)];
+        let results = store.group(&writes, run).unwrap();
+        assert_eq!(calls.get(), 5, "the group ran once, without falling back");
+        assert!(matches!(results[0], Ok(Reply::Created(2))));
+        assert!(matches!(results[1], Err(StoreError::Corrupt(_))));
+        // The same firing again: the version is still 0.
+        assert!(matches!(&results[2], Ok(Reply::Fired(c)) if c.version == 1));
+        assert!(matches!(results[3], Err(StoreError::Corrupt(_))));
+        // The id of the rolled-back creation is not taken.
+        assert!(matches!(results[4], Ok(Reply::Created(3))));
+        drop(store);
+        let mut store = temp.open();
+        assert_eq!(store.instances().unwrap(), vec![1, 2, 3]);
+        assert_eq!(store.journal(1).unwrap().len(), 1);
+        driver::check(&mut store, &net, &driver::Description::default(), 1).unwrap();
+    }
+
+    // When SQLite rolls the transaction of a group back, the writes run again, each in a transaction of its own, with
+    // the results they have alone; nothing of the abandoned transaction remains.
+    #[test]
+    fn a_group_whose_transaction_is_rolled_back_runs_its_writes_alone() {
+        let temp = Temp::new("fallback");
+        let mut store = temp.open();
+        let net = Arc::new(example::net());
+        let calls = Cell::new(0);
+        // The second write rolls the whole transaction back, as SQLite may after an I/O error, and fails.
+        let run = |conn: &Connection, w: &Write| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                conn.execute_batch("ROLLBACK")?;
+                return Err(StoreError::Corrupt("transaction rolled back".to_string()));
+            }
+            write_in(conn, w)
+        };
+        let results = store
+            .group(&[create(&net), create(&net), create(&net)], run)
+            .unwrap();
+        assert_eq!(calls.get(), 5, "two calls in the group, then three alone");
+        let ids: Vec<_> = results
+            .into_iter()
+            .map(|r| match r {
+                Ok(Reply::Created(id)) => id,
+                other => panic!("expected a creation, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(store.conn.is_autocommit());
+        drop(store);
+        assert_eq!(temp.open().instances().unwrap(), vec![1, 2, 3]);
+    }
+
+    // A reader cannot write, and it sees only committed writes.
+    #[test]
+    fn a_reader_cannot_write() {
+        let temp = Temp::new("reader");
+        let mut store = temp.open();
+        let net = example::net();
+        let mut reader = store.reader().unwrap();
+        store.create(&net, &example::initial_counts(), 0).unwrap();
+        assert_eq!(reader.instances().unwrap(), vec![1]);
+        match reader.conn.execute_batch("DELETE FROM token") {
+            Err(rusqlite::Error::SqliteFailure(e, _)) => {
+                assert_eq!(e.code, rusqlite::ErrorCode::ReadOnly)
+            }
+            other => panic!("expected a read-only error, got {other:?}"),
+        }
+        // A write transaction of the store is invisible until it commits.
+        let tx = begin(&mut store.conn).unwrap();
+        create_in(&tx, &net, &example::initial_counts(), 0).unwrap();
+        assert_eq!(reader.instances().unwrap(), vec![1]);
+        tx.commit().unwrap();
+        assert_eq!(reader.instances().unwrap(), vec![1, 2]);
+        assert_eq!(reader.another().unwrap().instances().unwrap(), vec![1, 2]);
+    }
 
     #[test]
     fn bindings_and_counts_round_trip() {

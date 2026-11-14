@@ -94,6 +94,22 @@ pub(crate) fn open_connection(path: &Path, profile: Profile) -> Result<Connectio
     Ok(conn)
 }
 
+/// Opens a reading connection to the database at `path`: a connection of `profile` that cannot write
+/// (`query_only`), so that only the store's writing connection changes the database.
+pub(crate) fn open_reader(path: &Path, profile: Profile) -> Result<Connection, StoreError> {
+    let conn = open_connection(path, profile)?;
+    conn.execute_batch("PRAGMA query_only = ON")?;
+    let on: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
+    if on != 1 {
+        return Err(StoreError::Profile {
+            pragma: "query_only",
+            expected: "1",
+            actual: on.to_string(),
+        });
+    }
+    Ok(conn)
+}
+
 /// The effective value of every pragma of `profile` on `conn`, as text; `None` if the pragma reads back nothing.
 pub(crate) fn effective(
     conn: &Connection,

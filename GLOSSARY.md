@@ -163,9 +163,14 @@ replies only after the commit.
 _Avoid_: Writer, database thread
 
 **Group commit**:
-Several firings committed in one transaction of the store thread, each under its own savepoint, so that one sync
-covers them all.
+Several writes (firings, leases, answering tokens) committed in one transaction of the store thread, each under its
+own savepoint, so that one sync covers them all. A write that fails is rolled back to its savepoint; the others
+commit as if they had run one after another.
 _Avoid_: Batch (alone)
+
+**Reader**:
+A reading connection of the embedded store, for scans and tools. It cannot write and sees only committed writes.
+_Avoid_: Replica
 
 **Ready hint**:
 A volatile mark that an instance may have an enabled transition. It is set by every change that can enable one and
