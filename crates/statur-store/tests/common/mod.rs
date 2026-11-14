@@ -1,10 +1,12 @@
-//! Helpers shared by the integration tests: a seeded random generator, scratch directories and the comparison of
-//! store results.
+//! Helpers shared by the integration tests: a seeded random generator, scratch directories, the comparison of store
+//! results, and a net with an effect and a timer together with a deterministic policy that carries them out.
 
 // Every test binary includes this module and uses a different part of it.
 #![allow(dead_code)]
 
-use statur_store::StoreError;
+use statur_core::net::{Net, Request, Transition};
+use statur_store::driver;
+use statur_store::{Answer, EffectSpec, EntryKind, EntryState, InstanceId, Store, StoreError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,9 +98,201 @@ impl Drop for Scratch {
 /// the model store and fail the test.
 pub fn kind(e: &StoreError) -> String {
     match e {
-        StoreError::Sqlite(_) | StoreError::Io(_) | StoreError::Stopped => {
+        StoreError::Sqlite(_)
+        | StoreError::Io(_)
+        | StoreError::CommitFailed(_)
+        | StoreError::Stopped => {
             panic!("backend error: {e}")
         }
         other => format!("{other:?}"),
+    }
+}
+
+// ---- A net with an effect and a timer ----
+
+/// Places of the effects net.
+pub const START: usize = 0;
+pub const WAIT_EFFECT: usize = 1;
+pub const WAIT_TIMER: usize = 2;
+pub const RESULT: usize = 3;
+pub const FAILURE: usize = 4;
+pub const TIMER: usize = 5;
+pub const EFFECT_DONE: usize = 6;
+pub const TIMER_DONE: usize = 7;
+pub const DONE: usize = 8;
+
+/// The duration of the timer request, in milliseconds.
+pub const TIMER_DURATION: u64 = 10;
+
+/// The attempt limit of the effect.
+pub const ATTEMPT_LIMIT: u32 = 2;
+
+/// A net with an effect and a timer. `request` consumes the start token and requests an effect (result place
+/// `RESULT`, failure place `FAILURE`) and a timer (place `TIMER`); `ok` or `failed` take the answer of the effect,
+/// `timeout` the timer token, and `finish` joins both branches into `DONE`.
+pub fn effects_net() -> Net {
+    let row = |pairs: &[(usize, usize)]| {
+        let mut v = vec![0; 9];
+        for &(p, w) in pairs {
+            v[p] = w;
+        }
+        v
+    };
+    let t = |pre: &[(usize, usize)], post: &[(usize, usize)], requests: Vec<Request>| Transition {
+        pre: row(pre),
+        post: row(post),
+        requests,
+    };
+    Net::new(
+        9,
+        vec![RESULT, FAILURE, TIMER],
+        vec![
+            t(
+                &[(START, 1)],
+                &[(WAIT_EFFECT, 1), (WAIT_TIMER, 1)],
+                vec![
+                    Request::Effect {
+                        result: RESULT,
+                        failure: FAILURE,
+                    },
+                    Request::Timer {
+                        place: TIMER,
+                        duration: TIMER_DURATION,
+                    },
+                ],
+            ),
+            t(
+                &[(WAIT_EFFECT, 1), (RESULT, 1)],
+                &[(EFFECT_DONE, 1)],
+                vec![],
+            ),
+            t(
+                &[(WAIT_EFFECT, 1), (FAILURE, 1)],
+                &[(EFFECT_DONE, 1)],
+                vec![],
+            ),
+            t(&[(WAIT_TIMER, 1), (TIMER, 1)], &[(TIMER_DONE, 1)], vec![]),
+            t(&[(EFFECT_DONE, 1), (TIMER_DONE, 1)], &[(DONE, 1)], vec![]),
+        ],
+    )
+    .unwrap()
+}
+
+/// The effect specs of the effects net: transition `request` has one effect request.
+pub fn effects_specs() -> Vec<Vec<EffectSpec>> {
+    vec![vec![EffectSpec {
+        handler: "work".to_string(),
+        attempt_limit: ATTEMPT_LIMIT,
+        lease_duration: 1000,
+    }]]
+}
+
+/// How the policy answers the effect of instance `id`: after how many attempts, and with a result or a failure.
+/// Instances take the three cases in turn: one attempt and a result, two attempts and a failure, two attempts and a
+/// result.
+pub fn plan(id: InstanceId) -> (u32, bool) {
+    match id % 3 {
+        0 => (1, true),
+        1 => (2, false),
+        _ => (2, true),
+    }
+}
+
+/// One step of a deterministic policy that carries instance `id` of the effects net to its end: fire if anything is
+/// enabled; else lease the next attempt of the open effect or answer it as `plan` says; else answer the open timer.
+/// Every step is one committed write; refused writes on the way are asserted, not counted. Returns false when
+/// nothing is left to do.
+///
+/// The policy also tries the writes the store must refuse: an answer before the first lease, a lease of a stale
+/// attempt, the answer of a stale attempt, a failure before the last attempt, and a duplicate answer.
+pub fn step<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    id: InstanceId,
+) -> Result<bool, StoreError> {
+    if driver::fire_next(store, net, &effects_specs(), id)?.is_some() {
+        return Ok(true);
+    }
+    let Some(entry) = store
+        .outbox(id)?
+        .into_iter()
+        .find(|e| e.state == EntryState::Open)
+    else {
+        return Ok(false);
+    };
+    let start = store.load(net, id)?.marking.start_time();
+    match entry.kind {
+        EntryKind::Timer { .. } => {
+            store.answer(net, entry.id, Answer::Timer)?;
+        }
+        EntryKind::Effect(effect) => {
+            let (attempts, succeeds) = plan(id);
+            let a = effect.attempt;
+            if a == 0 {
+                refused(store.answer(
+                    net,
+                    entry.id,
+                    Answer::Result {
+                        attempt: 0,
+                        time: start,
+                    },
+                ));
+            } else {
+                refused(store.lease(entry.id, a - 1, start));
+                refused(store.answer(
+                    net,
+                    entry.id,
+                    Answer::Result {
+                        attempt: a - 1,
+                        time: start,
+                    },
+                ));
+            }
+            if a < attempts {
+                if a > 0 {
+                    // The attempt is current but not the last one.
+                    refused(store.answer(
+                        net,
+                        entry.id,
+                        Answer::Failure {
+                            attempt: a,
+                            time: start,
+                        },
+                    ));
+                }
+                store.lease(entry.id, a, start + 1000 * u64::from(a))?;
+                return Ok(true);
+            }
+            let time = start + 100 * u64::from(a) + 1;
+            let answer = if succeeds {
+                Answer::Result { attempt: a, time }
+            } else {
+                refused(store.answer(
+                    net,
+                    entry.id,
+                    Answer::Failure {
+                        attempt: a - 1,
+                        time,
+                    },
+                ));
+                Answer::Failure { attempt: a, time }
+            };
+            store.answer(net, entry.id, answer)?;
+            refused(store.answer(net, entry.id, answer));
+        }
+    }
+    Ok(true)
+}
+
+/// Asserts that a write was refused by a rule of the store, not by a backend error.
+fn refused<T: std::fmt::Debug>(r: Result<T, StoreError>) {
+    match r {
+        Err(
+            StoreError::StaleAttempt { .. }
+            | StoreError::NoAttempt(_)
+            | StoreError::EntryClosed(_)
+            | StoreError::AttemptLimit(_),
+        ) => {}
+        other => panic!("expected a refused write, got {other:?}"),
     }
 }

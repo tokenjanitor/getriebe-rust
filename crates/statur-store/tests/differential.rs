@@ -1,27 +1,86 @@
 //! Differential tests: random sequences of store calls on random nets run against the model store and the SQLite
-//! store; after every call both return the same result and hold the same instances, markings and journals.
+//! store; after every call both return the same result and hold the same instances, markings, journals and outbox
+//! entries. A second test injects a commit or sync error into one accepted write and checks both outcomes after a
+//! restart.
 
 mod common;
 
 use common::{Rng, Scratch, kind};
 use statur_core::example;
-use statur_core::net::{Binding, Marking, Net, Transition};
+use statur_core::net::{Binding, Marking, Net, Request, Transition};
 use statur_store::driver;
-use statur_store::{Commit, InstanceId, ModelStore, Profile, SqliteStore, Store, StoreError};
+use statur_store::fault::{self, Durability, Fault, Faulty};
+use statur_store::{
+    Answer, EffectSpec, EntryKind, EntryState, FireArgs, InstanceId, ModelStore, OutboxEntry,
+    OutboxId, Profile, SqliteStore, Store, StoreError,
+};
+use std::collections::BTreeMap;
 
-/// A random net: up to 5 places and 6 transitions, arc weights up to 2.
-fn random_net(rng: &mut Rng) -> Net {
-    let places = 1 + rng.index(5);
+/// Values at and above the range of the store, which both stores must reject alike.
+const MAX_STORED: u64 = i64::MAX as u64;
+const ABOVE: [u64; 3] = [MAX_STORED, MAX_STORED + 1, u64::MAX];
+
+/// A random net with up to 6 places, some of them inbox places, and up to 6 transitions with arc weights up to 2 and
+/// up to 2 requests each; with the effect specs of its transitions. Most nets have at least two inbox places, so that
+/// most requests can be effects.
+fn random_net(rng: &mut Rng) -> (Net, Vec<Vec<EffectSpec>>) {
+    let places = 1 + rng.index(6);
+    let mut inbox: Vec<usize> = (0..places).filter(|_| rng.chance(30)).collect();
+    if places >= 3 && rng.chance(80) {
+        while inbox.len() < 2 {
+            let p = rng.index(places);
+            if !inbox.contains(&p) {
+                inbox.push(p);
+            }
+        }
+        inbox.sort();
+    }
+    let mut specs = Vec::new();
     let transitions = (0..1 + rng.index(6))
-        .map(|_| Transition {
-            pre: (0..places)
-                .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
-                .collect(),
-            post: (0..places).map(|_| rng.index(3)).collect(),
-            requests: Vec::new(),
+        .map(|_| {
+            let mut requests = Vec::new();
+            let mut effects = Vec::new();
+            for _ in 0..rng.index(3) {
+                if inbox.len() >= 2 && rng.chance(75) {
+                    let result = inbox[rng.index(inbox.len())];
+                    let others: Vec<usize> =
+                        inbox.iter().copied().filter(|&p| p != result).collect();
+                    let failure = others[rng.index(others.len())];
+                    requests.push(Request::Effect { result, failure });
+                    effects.push(EffectSpec {
+                        handler: format!("h{}", rng.index(3)),
+                        attempt_limit: 1 + rng.index(3) as u32,
+                        lease_duration: if rng.chance(3) {
+                            ABOVE[rng.index(3)]
+                        } else {
+                            rng.below(1000)
+                        },
+                    });
+                } else if !inbox.is_empty() {
+                    let duration = if rng.chance(5) {
+                        ABOVE[rng.index(3)]
+                    } else {
+                        rng.below(100)
+                    };
+                    requests.push(Request::Timer {
+                        place: inbox[rng.index(inbox.len())],
+                        duration,
+                    });
+                }
+            }
+            specs.push(effects);
+            Transition {
+                pre: (0..places)
+                    .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
+                    .collect(),
+                post: (0..places)
+                    .map(|p| if inbox.contains(&p) { 0 } else { rng.index(3) })
+                    .collect(),
+                requests,
+            }
         })
         .collect();
-    Net::new(places, Vec::new(), transitions).unwrap()
+    (Net::new(places, inbox, transitions).unwrap(), specs)
 }
 
 /// A random binding that enables `t` in `m`, if there is one.
@@ -82,15 +141,354 @@ fn spoil(rng: &mut Rng, mut b: Binding, next: u64) -> Binding {
     b
 }
 
+/// A call of the store interface.
+#[derive(Debug)]
+enum Call {
+    Create {
+        counts: Vec<usize>,
+        start: u64,
+    },
+    Load(InstanceId),
+    Journal(InstanceId),
+    /// With `wrong_net`, the call passes a net that does not fit the instance.
+    Fire {
+        id: InstanceId,
+        fire: FireArgs,
+        wrong_net: bool,
+    },
+    Lease {
+        entry: OutboxId,
+        attempt: u32,
+        now: u64,
+    },
+    Answer {
+        entry: OutboxId,
+        answer: Answer,
+        wrong_net: bool,
+    },
+    Outbox(InstanceId),
+    Scan,
+}
+
+impl Call {
+    /// The kind of write, or `None` for a read.
+    fn write(&self) -> Option<&'static str> {
+        match self {
+            Call::Create { .. } => Some("create"),
+            Call::Fire { .. } => Some("fire"),
+            Call::Lease { .. } => Some("lease"),
+            Call::Answer { .. } => Some("answer"),
+            _ => None,
+        }
+    }
+
+    /// What the call is, for the coverage counts.
+    fn label(&self) -> &'static str {
+        match self {
+            Call::Answer {
+                answer: Answer::Result { .. },
+                ..
+            } => "result",
+            Call::Answer {
+                answer: Answer::Failure { .. },
+                ..
+            } => "failure",
+            Call::Answer {
+                answer: Answer::Timer,
+                ..
+            } => "timer",
+            other => other.write().unwrap_or("read"),
+        }
+    }
+}
+
+/// Runs `call` against `store`; the success value as text.
+fn apply<S: Store + ?Sized>(call: &Call, net: &Net, store: &mut S) -> Result<String, StoreError> {
+    fn text<T: std::fmt::Debug>(r: Result<T, StoreError>) -> Result<String, StoreError> {
+        r.map(|v| format!("{v:?}"))
+    }
+    // A net with one more place than `net`: it fits no instance of `net`.
+    let other = Net::new(net.places() + 1, vec![], vec![]).unwrap();
+    let pick = |wrong: bool| if wrong { &other } else { net };
+    match call {
+        Call::Create { counts, start } => text(store.create(net, counts, *start)),
+        Call::Load(id) => text(store.load(net, *id)),
+        Call::Journal(id) => text(store.journal(*id)),
+        Call::Fire {
+            id,
+            fire,
+            wrong_net,
+        } => text(store.fire(pick(*wrong_net), *id, fire)),
+        Call::Lease {
+            entry,
+            attempt,
+            now,
+        } => text(store.lease(*entry, *attempt, *now)),
+        Call::Answer {
+            entry,
+            answer,
+            wrong_net,
+        } => text(store.answer(pick(*wrong_net), *entry, *answer)),
+        Call::Outbox(id) => text(store.outbox(*id)),
+        Call::Scan => text(store.open_entries()),
+    }
+}
+
 /// The comparable outcome of a call.
-fn outcome<T: std::fmt::Debug>(r: &Result<T, StoreError>) -> String {
+fn outcome(r: &Result<String, StoreError>) -> String {
     match r {
-        Ok(v) => format!("Ok({v:?})"),
+        Ok(v) => format!("Ok({v})"),
         Err(e) => format!("Err({})", kind(e)),
     }
 }
 
-/// Asserts that both stores hold the same instances, and that every instance passes the consistency check.
+/// The name of the outcome, for the coverage counts: `Ok` or the error variant.
+fn outcome_name(r: &Result<String, StoreError>) -> String {
+    match r {
+        Ok(_) => "Ok".to_string(),
+        Err(e) => {
+            let text = format!("{e:?}");
+            text.split(['(', ' ', '{']).next().unwrap().to_string()
+        }
+    }
+}
+
+/// An instance id: mostly an existing one, sometimes one that does not exist.
+fn some_instance(rng: &mut Rng, ids: &[InstanceId]) -> InstanceId {
+    if ids.is_empty() || rng.chance(5) {
+        ids.last().map_or(1, |l| l + 1) + rng.below(3)
+    } else {
+        ids[rng.index(ids.len())]
+    }
+}
+
+/// An outbox entry: mostly an open one, effects preferred when `effects` is set, sometimes a closed one; `None`
+/// stands for one that does not exist.
+fn some_entry(
+    rng: &mut Rng,
+    model: &mut ModelStore,
+    ids: &[InstanceId],
+    effects: bool,
+) -> Option<OutboxEntry> {
+    let open = model.open_entries().unwrap();
+    let open_effects: Vec<_> = open
+        .iter()
+        .filter(|e| matches!(e.kind, EntryKind::Effect(_)))
+        .cloned()
+        .collect();
+    // A closed entry now and then, for duplicates.
+    if rng.chance(12) {
+        let closed: Vec<OutboxEntry> = ids
+            .iter()
+            .flat_map(|&id| model.outbox(id).unwrap())
+            .filter(|e| e.state != EntryState::Open)
+            .collect();
+        if !closed.is_empty() {
+            return Some(closed[rng.index(closed.len())].clone());
+        }
+    }
+    if effects && !open_effects.is_empty() && rng.chance(80) {
+        return Some(open_effects[rng.index(open_effects.len())].clone());
+    }
+    if !open.is_empty() && rng.chance(70) {
+        return Some(open[rng.index(open.len())].clone());
+    }
+    let all = model.outbox(some_instance(rng, ids)).unwrap_or_default();
+    if all.is_empty() || rng.chance(10) {
+        None
+    } else {
+        Some(all[rng.index(all.len())].clone())
+    }
+}
+
+/// An attempt near `current`, mostly `current` itself.
+fn near(rng: &mut Rng, current: u32) -> u32 {
+    match rng.index(10) {
+        0 => current + 1,
+        1 => current.saturating_sub(1),
+        2 => rng.below(4) as u32,
+        _ => current,
+    }
+}
+
+/// A timestamp, now and then at or above the range of the store.
+fn some_time(rng: &mut Rng) -> u64 {
+    if rng.chance(3) {
+        ABOVE[rng.index(3)]
+    } else if rng.chance(2) {
+        MAX_STORED - rng.below(500)
+    } else {
+        rng.below(1_000_000)
+    }
+}
+
+/// A random call, chosen with the help of the model store's state.
+fn random_call(
+    rng: &mut Rng,
+    net: &Net,
+    specs: &[Vec<EffectSpec>],
+    model: &mut ModelStore,
+) -> Call {
+    let ids = model.instances().unwrap();
+    let roll = rng.index(100);
+    if ids.is_empty() || roll < 8 {
+        let mut counts: Vec<usize> = (0..net.places()).map(|_| rng.index(4)).collect();
+        if rng.chance(10) {
+            counts.push(1);
+        }
+        let start = if rng.chance(5) {
+            ABOVE[rng.index(3)]
+        } else {
+            rng.below(1_000_000)
+        };
+        return Call::Create { counts, start };
+    }
+    if roll < 45 {
+        return random_fire(rng, net, specs, model, &ids);
+    }
+    if roll < 92 {
+        let lease = roll < 66;
+        let effects = lease || rng.chance(60);
+        let entry = some_entry(rng, model, &ids, effects);
+        let missing = OutboxId {
+            instance: some_instance(rng, &ids),
+            position: rng.below(5),
+            index: rng.index(3),
+        };
+        let id = entry.as_ref().map_or(missing, |e| e.id);
+        let (is_effect, current, limit) = match entry.as_ref().map(|e| &e.kind) {
+            Some(EntryKind::Effect(e)) => (true, e.attempt, e.attempt_limit),
+            _ => (false, rng.below(3) as u32, 1),
+        };
+        if lease {
+            return Call::Lease {
+                entry: id,
+                attempt: near(rng, current),
+                now: some_time(rng),
+            };
+        }
+        let time = if rng.chance(5) {
+            ABOVE[rng.index(3)]
+        } else {
+            some_time(rng)
+        };
+        let answer = match (is_effect, rng.index(10)) {
+            (_, 0) => Answer::Timer,
+            // A failure mostly when the attempt limit is reached, so that some are accepted.
+            (true, 1..=4) => Answer::Failure {
+                attempt: if current == limit && rng.chance(70) {
+                    current
+                } else {
+                    near(rng, current)
+                },
+                time,
+            },
+            (false, 1) => Answer::Failure {
+                attempt: current,
+                time,
+            },
+            (true, _) | (false, 2) => Answer::Result {
+                attempt: near(rng, current),
+                time,
+            },
+            (false, _) => Answer::Timer,
+        };
+        return Call::Answer {
+            entry: id,
+            answer,
+            wrong_net: rng.chance(10),
+        };
+    }
+    let id = some_instance(rng, &ids);
+    match rng.index(4) {
+        0 => Call::Load(id),
+        1 => Call::Journal(id),
+        2 => Call::Outbox(id),
+        _ => Call::Scan,
+    }
+}
+
+/// A random firing: mostly valid, sometimes with a stale version, an unknown transition, a spoiled binding or wrong
+/// effect specs.
+fn random_fire(
+    rng: &mut Rng,
+    net: &Net,
+    specs: &[Vec<EffectSpec>],
+    model: &mut ModelStore,
+    ids: &[InstanceId],
+) -> Call {
+    let id = some_instance(rng, ids);
+    let Ok(instance) = model.load(net, id) else {
+        return Call::Load(id);
+    };
+    let m = &instance.marking;
+    let enabled: Vec<usize> = (0..net.transition_count())
+        .filter(|&t| m.is_enabled(net, t))
+        .collect();
+    let mut version = instance.version;
+    let empty = || Binding {
+        consumed: vec![vec![]; net.places()],
+    };
+    let (transition, binding) = match rng.index(10) {
+        // A stale version. STORE-003
+        0 => {
+            version = if version > 0 && rng.chance(50) {
+                version - 1
+            } else {
+                version + 1 + rng.below(2)
+            };
+            let t = rng.index(net.transition_count());
+            (t, m.lowest_binding(net, t).unwrap_or_else(empty))
+        }
+        // A transition that does not exist.
+        1 => (net.transition_count() + rng.index(2), empty()),
+        // A spoiled binding. NET-003
+        2 => {
+            let t = rng.index(net.transition_count());
+            let b = random_binding(rng, net, m, t).unwrap_or_else(empty);
+            (t, spoil(rng, b, m.next_id()))
+        }
+        // A valid firing, if any transition is enabled.
+        _ => match enabled.as_slice() {
+            [] => (rng.index(net.transition_count()), empty()),
+            ts => {
+                let t = ts[rng.index(ts.len())];
+                (t, random_binding(rng, net, m, t).unwrap())
+            }
+        },
+    };
+    let mut effects = driver::specs(specs, transition).to_vec();
+    if rng.chance(5) {
+        match rng.index(3) {
+            0 => {
+                effects.pop();
+            }
+            1 => effects.push(EffectSpec {
+                handler: "extra".to_string(),
+                attempt_limit: 1,
+                lease_duration: 1,
+            }),
+            _ => {
+                if let Some(e) = effects.first_mut() {
+                    e.attempt_limit = 0;
+                }
+            }
+        }
+    }
+    Call::Fire {
+        id,
+        fire: FireArgs {
+            version,
+            transition,
+            binding,
+            effects,
+        },
+        wrong_net: rng.chance(3),
+    }
+}
+
+/// Asserts that both stores hold the same instances and outbox entries, and that every instance passes the
+/// consistency check.
 fn assert_same_state(net: &Net, model: &mut ModelStore, sqlite: &mut SqliteStore, context: &str) {
     let ids = model.instances().unwrap();
     assert_eq!(sqlite.instances().unwrap(), ids, "{context}: instances");
@@ -105,118 +503,92 @@ fn assert_same_state(net: &Net, model: &mut ModelStore, sqlite: &mut SqliteStore
             model.journal(id).unwrap(),
             "{context}: journal of {id}"
         );
-        // FIRE-004
+        assert_eq!(
+            sqlite.outbox(id).unwrap(),
+            model.outbox(id).unwrap(),
+            "{context}: outbox of {id}"
+        );
+        // FIRE-004, FIRE-007, FIRE-009, STORE-010
         driver::check(sqlite, net, id).unwrap();
     }
+    // FIRE-006: the outbox scan finds the open entries.
+    assert_eq!(
+        sqlite.open_entries().unwrap(),
+        model.open_entries().unwrap(),
+        "{context}: open entries"
+    );
 }
 
-/// One random call against both stores.
-fn random_call(
-    rng: &mut Rng,
-    net: &Net,
-    model: &mut ModelStore,
-    sqlite: &mut SqliteStore,
-) -> (String, String, String) {
-    let ids = model.instances().unwrap();
-    if ids.is_empty() || rng.chance(10) {
-        let mut counts: Vec<usize> = (0..net.places()).map(|_| rng.index(4)).collect();
-        if rng.chance(10) {
-            counts.push(1);
-        }
-        // Now and then a start time at or above the range of the store, which both stores must reject alike.
-        let max_stored = i64::MAX as u64;
-        let start = if rng.chance(5) {
-            [max_stored, max_stored + 1, u64::MAX][rng.index(3)]
-        } else {
-            rng.below(1_000_000)
-        };
-        let what = format!("create {counts:?} at {start}");
-        return (
-            what,
-            outcome(&model.create(net, &counts, start)),
-            outcome(&sqlite.create(net, &counts, start)),
-        );
+/// How often each kind of call ended with each outcome.
+#[derive(Default)]
+struct Coverage(BTreeMap<(&'static str, String), usize>);
+
+impl Coverage {
+    fn add(&mut self, call: &Call, r: &Result<String, StoreError>) {
+        *self.0.entry((call.label(), outcome_name(r))).or_insert(0) += 1;
     }
-    let id: InstanceId = if rng.chance(3) {
-        ids.len() as u64 + 1 + rng.below(3)
-    } else {
-        ids[rng.index(ids.len())]
-    };
-    let Ok(instance) = model.load(net, id) else {
-        let what = format!("load {id}");
-        return (
-            what,
-            outcome(&model.load(net, id)),
-            outcome(&sqlite.load(net, id)),
-        );
-    };
-    let m = &instance.marking;
-    let enabled: Vec<usize> = (0..net.transition_count())
-        .filter(|&t| m.is_enabled(net, t))
-        .collect();
-    let mut version = instance.version;
-    let (t, binding) = match rng.index(10) {
-        // A stale version. STORE-003
-        0 => {
-            version = if version > 0 && rng.chance(50) {
-                version - 1
-            } else {
-                version + 1 + rng.below(2)
-            };
-            let t = rng.index(net.transition_count());
-            (
-                t,
-                m.lowest_binding(net, t)
-                    .unwrap_or(Binding { consumed: vec![] }),
-            )
-        }
-        // A transition that does not exist.
-        1 => (
-            net.transition_count() + rng.index(2),
-            Binding {
-                consumed: vec![vec![]; net.places()],
-            },
-        ),
-        // A spoiled binding. NET-003
-        2 | 3 => {
-            let t = rng.index(net.transition_count());
-            let b = random_binding(rng, net, m, t).unwrap_or_else(|| Binding {
-                consumed: vec![vec![]; net.places()],
-            });
-            (t, spoil(rng, b, m.next_id()))
-        }
-        // A valid firing, if any transition is enabled.
-        _ => match enabled.as_slice() {
-            [] => {
-                let t = rng.index(net.transition_count());
-                (
-                    t,
-                    Binding {
-                        consumed: vec![vec![]; net.places()],
-                    },
-                )
-            }
-            ts => {
-                let t = ts[rng.index(ts.len())];
-                (t, random_binding(rng, net, m, t).unwrap())
-            }
-        },
-    };
-    let what = format!("fire {id} v{version} t{t} {:?}", binding.consumed);
-    let r_model: Result<Commit, _> = model.fire(net, id, version, t, binding.clone());
-    let r_sqlite = sqlite.fire(net, id, version, t, binding);
-    (what, outcome(&r_model), outcome(&r_sqlite))
+
+    /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer.
+    fn count(&self, label: &str, outcome: &str) -> usize {
+        let fits = |l: &str| {
+            l == label || (label == "answer" && ["result", "failure", "timer"].contains(&l))
+        };
+        self.0
+            .iter()
+            .filter(|((l, o), _)| fits(l) && o == outcome)
+            .map(|(_, n)| n)
+            .sum()
+    }
 }
 
-fn differential(test: &str, profile: Profile, nets: usize, calls: usize, min_percent: usize) {
+/// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
+/// store interface promises them. Rarer outcomes (a deadline or a value out of range in a firing, a stale failure)
+/// occur too, but are not required.
+const MUST_COVER: [(&str, &str); 28] = [
+    ("fire", "Ok"),
+    ("fire", "Stale"),
+    ("fire", "WrongNet"),
+    ("fire", "NotEnabled"),
+    ("fire", "WrongEffects"),
+    ("lease", "Ok"),
+    ("lease", "OutOfRange"),
+    ("lease", "NoEntry"),
+    ("lease", "WrongKind"),
+    ("lease", "EntryClosed"),
+    ("lease", "StaleAttempt"),
+    ("lease", "AttemptLimit"),
+    ("result", "Ok"),
+    ("result", "OutOfRange"),
+    ("result", "NoEntry"),
+    ("result", "WrongKind"),
+    ("result", "EntryClosed"),
+    ("result", "NoAttempt"),
+    ("result", "StaleAttempt"),
+    ("failure", "Ok"),
+    ("failure", "WrongKind"),
+    ("failure", "NoAttempt"),
+    ("failure", "AttemptLimit"),
+    ("timer", "Ok"),
+    ("timer", "NoEntry"),
+    ("timer", "WrongKind"),
+    ("timer", "EntryClosed"),
+    ("answer", "WrongNet"),
+];
+
+/// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets.
+fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> (Net, Vec<Vec<EffectSpec>>) {
+    if n == 0 && example_first {
+        (example::net(), Vec::new())
+    } else {
+        random_net(rng)
+    }
+}
+
+fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: bool) {
     let mut rng = Rng::from_env(test);
-    let mut commits = 0;
+    let mut coverage = Coverage::default();
     for n in 0..nets {
-        let net = if n == 0 {
-            example::net()
-        } else {
-            random_net(&mut rng)
-        };
+        let (net, specs) = net_of_run(&mut rng, n, profile == Profile::Dev);
         let scratch = Scratch::new(test);
         let mut model = ModelStore::new();
         let mut sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
@@ -226,37 +598,37 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, min_per
                 drop(sqlite);
                 sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
             }
-            let (what, expected, actual) = random_call(&mut rng, &net, &mut model, &mut sqlite);
-            let context = format!("net {n} call {c} ({what})");
-            assert_eq!(actual, expected, "{context}");
-            if expected.starts_with("Ok(Commit") {
-                commits += 1;
-            }
+            let call = random_call(&mut rng, &net, &specs, &mut model);
+            let expected = apply(&call, &net, &mut model);
+            let actual = apply(&call, &net, &mut sqlite);
+            let context = format!("net {n} call {c} ({call:?})");
+            assert_eq!(outcome(&actual), outcome(&expected), "{context}");
+            coverage.add(&call, &expected);
             assert_same_state(&net, &mut model, &mut sqlite, &context);
         }
     }
-    // The calls are not only failures: a share of them commits a firing. Short runs on few random nets may fall
-    // below any share, so they pass 0.
-    eprintln!(
-        "{test}: {commits} of {} calls committed a firing",
-        nets * calls
-    );
-    assert!(
-        commits * 100 >= nets * calls * min_percent,
-        "only {commits} firings committed"
-    );
+    eprintln!("{test}: {:?}", coverage.0);
+    if gate {
+        let missing: Vec<_> = MUST_COVER
+            .iter()
+            .filter(|(l, o)| coverage.count(l, o) == 0)
+            .collect();
+        assert!(missing.is_empty(), "not exercised: {missing:?}");
+    }
 }
 
-// FIRE-001, STORE-001, STORE-003, NET-003: on random nets the SQLite store behaves exactly like the model
-// store, including failed firings, stale versions and unknown instances, which change nothing.
+// FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-009, STORE-001, STORE-003, STORE-009, STORE-010, NET-003: on random
+// nets with effects and timers the SQLite store behaves exactly like the model store: firings with their outbox
+// entries, leases, answers and the outbox scan, including failed writes, which change nothing. The run must exercise
+// every outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
     differential(
         "sqlite_store_agrees_with_the_model_store",
         Profile::Dev,
-        25,
+        40,
         80,
-        10,
+        true,
     );
 }
 
@@ -267,8 +639,8 @@ fn sqlite_store_agrees_with_the_model_store_durably() {
         "sqlite_store_agrees_with_the_model_store_durably",
         Profile::Durable,
         2,
-        25,
-        0,
+        30,
+        false,
     );
 }
 
@@ -281,6 +653,96 @@ fn sqlite_store_agrees_with_the_model_store_long() {
         Profile::Dev,
         300,
         200,
-        10,
+        true,
+    );
+}
+
+/// The kinds of write a fault can hit.
+const WRITES: [&str; 4] = ["create", "fire", "lease", "answer"];
+
+/// One run with a fault in the `skip + 1`-th accepted write of kind `target`. Returns false if the run ended before
+/// such a write came up.
+fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &str) -> bool {
+    let (net, specs) = random_net(rng);
+    let scratch = Scratch::new(test);
+    let mut model = ModelStore::new();
+    let mut store = Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
+    let mut skip = rng.below(3);
+    for _ in 0..400 {
+        let call = random_call(rng, &net, &specs, &mut model);
+        let mut after = model.clone();
+        let accepted = apply(&call, &net, &mut after).is_ok();
+        if call.write() == Some(target) && accepted && skip == 0 {
+            store.fail_next(fault);
+            let actual = apply(&call, &net, &mut store);
+            assert!(
+                matches!(actual, Err(StoreError::CommitFailed(_))),
+                "{context}: {actual:?}"
+            );
+            assert!(store.stopped());
+            // The durable outcome took effect in the inner store.
+            if fault.durability == Durability::Durable {
+                model = after;
+            }
+            // STORE-005: after the error the store accepts no further calls, reads included.
+            for _ in 0..5 {
+                let call = random_call(rng, &net, &specs, &mut model);
+                assert!(
+                    matches!(apply(&call, &net, &mut store), Err(StoreError::Stopped)),
+                    "{context}: {call:?} after the fault"
+                );
+            }
+            // The restart sees the write exactly if it was durable. STORE-001, STORE-002
+            drop(store.into_inner());
+            let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+            assert_same_state(&net, &mut model, &mut sqlite, context);
+            return true;
+        }
+        if call.write() == Some(target) && accepted {
+            skip -= 1;
+        }
+        let actual = apply(&call, &net, &mut store);
+        assert_eq!(
+            outcome(&actual),
+            outcome(&apply(&call, &net, &mut model)),
+            "{context}: {call:?}"
+        );
+    }
+    false
+}
+
+/// `rounds` rounds over every kind of write, both durabilities and both kinds of error.
+fn faults(test: &str, rounds: usize) {
+    let mut rng = Rng::from_env(test);
+    let mut runs = 0;
+    for round in 0..rounds {
+        for target in WRITES {
+            for durability in [Durability::Durable, Durability::Lost] {
+                let kind = [fault::Kind::Commit, fault::Kind::Sync][round % 2];
+                let fault = Fault { kind, durability };
+                let context = format!("round {round}: {target} with {fault:?}");
+                let mut tries = 0;
+                while !fault_run(&mut rng, test, target, fault, &context) {
+                    tries += 1;
+                    runs += 1;
+                    assert!(tries < 50, "{context}: no accepted write of that kind");
+                }
+                runs += 1;
+            }
+        }
+    }
+    eprintln!(
+        "{test}: {} faults in accepted writes, {runs} runs",
+        rounds * 8
+    );
+}
+
+// STORE-005, STORE-001, STORE-002: a commit or sync error in an accepted write of each kind stops the store, and after
+// a restart the store holds the state with the write if it was durable and without it if it was lost.
+#[test]
+fn a_failed_commit_stops_the_store_and_either_outcome_recovers() {
+    faults(
+        "a_failed_commit_stops_the_store_and_either_outcome_recovers",
+        4,
     );
 }
