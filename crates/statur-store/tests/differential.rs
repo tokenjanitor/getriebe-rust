@@ -831,7 +831,7 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 // A seed whose first 40 nets miss an outcome of `MUST_COVER` (with this generator a result with a data error); the run
 // goes on until it has them. A change to the generator changes what a seed does: then run
 // `sqlite_store_agrees_with_the_model_store` with `--nocapture` over a range of `STATUR_SEED` values and take a seed
-// whose run prints more than 40 nets (about one in thirty-five does).
+// whose run prints more than 40 nets (about one in fifty does).
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";

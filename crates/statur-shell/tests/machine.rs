@@ -312,7 +312,8 @@ fn a_completion_is_durable_and_told_once() {
     assert!(instance.completed && instance.marking.token_slice().is_empty());
 }
 
-// FIRE-008: an instance that its creation completed is told complete once, by the worker that its creation sent.
+// FIRE-008: an instance that its creation completed is told complete once, by the worker that its creation sent; a
+// later hint finds nothing to do.
 #[test]
 fn an_instance_complete_from_its_creation_is_told() {
     let mut h = Harness::start(
@@ -325,6 +326,8 @@ fn an_instance_complete_from_its_creation_is_told() {
     h.run(100);
     assert_eq!(h.completed(), vec![id]);
     assert!(h.fired().is_empty());
+    h.event(Event::Changed(id));
+    h.run(100);
     h.event(Event::Tick);
     h.run(100);
     assert_eq!(h.completed(), vec![id], "the periodic scan passes it by");

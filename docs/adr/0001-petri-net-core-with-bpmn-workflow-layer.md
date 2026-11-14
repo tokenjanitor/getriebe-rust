@@ -13,7 +13,7 @@ the verification works on. YAWL serves only as an implementation aid, not as an 
 
 - External events and time enter as tokens in inbox places.
 - One firing is one transaction.
-- A process instance is complete when no token is left and nothing is running. The check happens inside the firing
-  step, so no separate completion process is needed, provided firings of one process instance are serialized or
-  version-checked.
+- A process instance is complete when no token is left, nothing is running and no transition can fire. The firing (or
+  the creation) that leaves it so records its completion in the same transaction, so no separate completion process
+  is needed, provided firings of one process instance are serialized or version-checked.
 - Verification has two stages: the engine core, and each process model.

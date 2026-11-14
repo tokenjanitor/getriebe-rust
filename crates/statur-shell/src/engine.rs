@@ -205,7 +205,7 @@ impl<S> Engine<S> {
         };
         match self.call(write)? {
             Reply::Created(id) => {
-                self.wake(id);
+                self.created(id);
                 Ok(id)
             }
             other => unreachable!("a creation replied {other:?}"),
@@ -283,9 +283,9 @@ impl<S> Engine<S> {
         })
     }
 
-    /// CONC-009: the change has committed (the reply came after the commit), so the hint follows it.
-    fn wake(&self, id: InstanceId) {
-        let _ = self.events.send(Input::Event(Event::Changed(id)));
+    /// CONC-009, FIRE-008: the creation has committed (the reply came after the commit), so the hint follows it.
+    fn created(&self, id: InstanceId) {
+        let _ = self.events.send(Input::Event(Event::Created(id)));
     }
 
     /// CONC-009: the entry is closed (the reply came after the commit); its instance gets the hint.
@@ -567,7 +567,7 @@ impl Driver {
 
 /// Carries the reply of the store thread to a timer token back to the machine thread (TIME-002). An accepted token
 /// closes the entry in the machine and wakes its instance (CONC-009); a refusal drops the entry without a hint (an
-/// entry found closed already would mean another writer, and a hint could report a completed instance twice). Such a
+/// entry found closed already would mean another writer, which has woken nothing). Such a
 /// writer can only be a raw write through [`Engine::store`], whose token wakes nothing: it is found by the next
 /// periodic scan, or never without one. Dropped without a reply, it reports that the store thread has stopped
 /// (STORE-005).

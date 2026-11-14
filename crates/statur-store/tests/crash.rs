@@ -1,7 +1,7 @@
 //! Crash tests: a child process carries instances of the effects net (an effect, a timer and instance data), with a
-//! last transition that leaves no token, to their completion in the durable store, with the deterministic policy of `common::step`, and logs every acknowledged write to a
-//! synced file; the parent kills it with SIGKILL at random points and checks the recovered store against the model
-//! store.
+//! last transition that leaves no token, to their completion in the durable store, with the deterministic policy of
+//! `common::step`, and logs every acknowledged write to a synced file; the parent kills it with SIGKILL at random
+//! points and checks the recovered store against the model store.
 //!
 //! Every write of the policy is one step: the creation of an instance, a firing, a lease or an answer. The steps of an
 //! instance are determined by its id, so the model store repeats them and yields the state after any number of steps.

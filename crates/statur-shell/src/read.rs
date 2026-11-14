@@ -15,7 +15,6 @@ pub trait View {
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError>;
     fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError>;
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError>;
-    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError>;
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError>;
 }
 
@@ -28,9 +27,6 @@ impl View for Reader {
     }
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         Reader::journal(self, id)
-    }
-    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
-        Reader::outbox(self, id)
     }
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
         Reader::open_entries(self)
@@ -47,9 +43,6 @@ impl View for ModelStore {
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         Store::journal(self, id)
     }
-    fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
-        Store::outbox(self, id)
-    }
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
         Store::open_entries(self)
     }
@@ -59,9 +52,7 @@ impl View for ModelStore {
 /// transition that fired last is not known (`Last::Unknown`, after a start), it is taken from the journal.
 ///
 /// The store completes an instance in the transaction that leaves it complete (FIRE-008), so a complete instance has
-/// nothing to fire. Its plan is `Plan::Complete` only if its creation completed it (its journal holds only the
-/// completion record): the creation reported no completion, and nothing but the creation wakes such an instance.
-/// Otherwise the firing that completed it has reported it, and the plan is `Plan::Idle`.
+/// nothing to fire; its plan is `Plan::Complete`.
 pub fn prepare<V: View + ?Sized>(
     view: &mut V,
     net: &Net,
@@ -75,11 +66,7 @@ pub fn prepare<V: View + ?Sized>(
         return Ok(Prepared {
             version: instance.version,
             last: None,
-            plan: if instance.version == 1 {
-                Plan::Complete
-            } else {
-                Plan::Idle
-            },
+            plan: Plan::Complete,
         });
     }
     let last = match last {

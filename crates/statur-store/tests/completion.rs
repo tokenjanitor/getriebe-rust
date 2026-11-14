@@ -73,6 +73,52 @@ fn ending_description() -> Description {
     }
 }
 
+const LATER: usize = 3;
+const DROP: usize = 1;
+const TAKE: usize = 2;
+
+/// A net whose `ask` consumes the start token, produces nothing and requests an effect; `drop` consumes a token in
+/// `LATER`, and `take` and `lose` consume the result or the failure.
+fn open_net() -> Net {
+    let row = |p: Option<usize>| {
+        let mut v = vec![0; 4];
+        if let Some(p) = p {
+            v[p] = 1;
+        }
+        v
+    };
+    let t = |pre: usize, requests| Transition {
+        pre: row(Some(pre)),
+        post: row(None),
+        requests,
+    };
+    Net::new(
+        4,
+        vec![RESULT_OF_OPEN, FAILURE_OF_OPEN],
+        vec![
+            t(
+                START,
+                vec![Request::Effect {
+                    result: RESULT_OF_OPEN,
+                    failure: FAILURE_OF_OPEN,
+                }],
+            ),
+            t(LATER, vec![]),
+            t(RESULT_OF_OPEN, vec![]),
+            t(FAILURE_OF_OPEN, vec![]),
+        ],
+    )
+    .unwrap()
+}
+
+const RESULT_OF_OPEN: usize = 1;
+const FAILURE_OF_OPEN: usize = 2;
+
+/// The description of the open net: like that of the ending net.
+fn open_description() -> Description {
+    ending_description()
+}
+
 /// A net of one place whose transition `drain` consumes its token and produces nothing; with `source`, a second
 /// transition without input and output arcs, which is always enabled.
 fn drain_net(source: bool) -> Net {
@@ -116,8 +162,7 @@ fn fire<S: Store + ?Sized>(
     store.fire(net, &description.schema, id, &args)
 }
 
-/// Runs `test` on the model store and on a SQLite store, which it reopens at the end to check that everything is
-/// durable.
+/// Runs `test` on the model store and on a SQLite store.
 fn both(name: &str, test: impl Fn(&mut dyn Store)) {
     test(&mut ModelStore::new());
     let scratch = Scratch::new(name);
@@ -177,16 +222,42 @@ fn the_last_firing_completes_the_instance() {
 }
 
 // FIRE-008: an instance is not complete while a token is left, an outbox entry is open, or a transition is enabled:
-// a firing that consumes the last token but leaves its effect open does not complete, and neither does one that
-// leaves a transition without input arcs enabled.
+// a firing that consumes the last token and requests an effect does not complete, nor does one that consumes the last
+// token while an earlier effect is open, nor one that leaves a transition without input arcs enabled. The answer then
+// leaves a token, and the firing that consumes it completes.
 #[test]
 fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
-    let (net, d) = (ending_net(), ending_description());
+    let (net, d) = (open_net(), open_description());
     both("open_entry_keeps", |store| {
-        // A token waits and the entry is open after `ask`; after the result two tokens wait.
-        let (id, _) = answered(store, &net, &d);
-        assert_eq!(store.load(&net, id).unwrap().version, 2);
-        driver::check(store, &net, &d, id).unwrap();
+        // `ask` consumes the only token and requests an effect.
+        let a = store.create(&net, &[1, 0, 0, 0], 0).unwrap();
+        // `ask` leaves the token in `LATER`, and `drop` consumes it while the effect is open.
+        let b = store.create(&net, &[1, 0, 0, 1], 0).unwrap();
+        let commit = fire(store, &net, &d, a, ASK).unwrap();
+        assert!(!commit.completed && commit.entries.len() == 1);
+        assert!(!fire(store, &net, &d, b, ASK).unwrap().completed);
+        assert!(!fire(store, &net, &d, b, DROP).unwrap().completed);
+        for id in [a, b] {
+            let instance = driver::check(store, &net, &d, id).unwrap();
+            assert!(!instance.completed && instance.marking.token_slice().is_empty());
+            let entry = store.outbox(id).unwrap()[0].id;
+            store.lease(entry, 0, 10).unwrap();
+            let accepted = store
+                .answer(
+                    &net,
+                    &d.schema,
+                    entry,
+                    Answer::Result {
+                        attempt: 1,
+                        time: 20,
+                        values: Data::new(),
+                    },
+                )
+                .unwrap();
+            assert!(!store.load(&net, id).unwrap().completed, "{accepted:?}");
+            assert!(fire(store, &net, &d, id, TAKE).unwrap().completed);
+            driver::check(store, &net, &d, id).unwrap();
+        }
     });
     let source = drain_net(true);
     both("enabled_keeps", |store| {

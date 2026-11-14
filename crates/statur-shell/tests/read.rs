@@ -37,8 +37,8 @@ fn waiting_without_tokens() -> (ModelStore, InstanceId) {
 }
 
 // FIRE-008: an instance without tokens but with an open entry has nothing to fire and is not complete; the firing
-// after the answer completes it in the store, and the worker then finds it idle: the reply of the firing has told the
-// completion. Tokens left in a dead marking keep an instance from completing.
+// after the answer completes it in the store, and the worker then finds it complete. Tokens left in a dead marking
+// keep an instance from completing.
 #[test]
 fn a_complete_instance_has_nothing_to_fire() {
     let net = waiting();
@@ -68,7 +68,7 @@ fn a_complete_instance_has_nothing_to_fire() {
             .completed
     );
     let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
-    assert_eq!((p.version, p.plan), (5, Plan::Idle));
+    assert_eq!((p.version, p.plan), (5, Plan::Complete));
     assert!(read::scan(&mut store, &net, true).unwrap().ready.is_empty());
 
     let net = countdown();
@@ -87,8 +87,7 @@ fn a_complete_instance_has_nothing_to_fire() {
     assert!(!store.load(&net, id).unwrap().completed);
 }
 
-// FIRE-008: an instance that its creation completed is reported complete by the worker that reads it, since its
-// creation told nothing; the scans pass it by.
+// FIRE-008: an instance that its creation completed is complete for the worker that reads it; the scans pass it by.
 #[test]
 fn an_instance_complete_from_its_creation_is_reported_by_its_read() {
     let net = waiting();
