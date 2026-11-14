@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{Rng, Scratch, effects_net, effects_schema, step};
+use common::{Rng, Scratch, effects_description, effects_net, step};
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
@@ -72,7 +72,7 @@ fn crash_child() {
     ack(&mut log, "recovering");
     let ids = store.instances().unwrap();
     for &id in &ids {
-        driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+        driver::check(&mut store, &net, &effects_description(), id).unwrap();
     }
     // FIRE-006: the outbox scan names the instances with open entries; the others may still have enabled
     // transitions, so every instance is driven, those of the scan first.
@@ -288,7 +288,7 @@ impl Run {
         let mut unacked = 0;
         let mut open = Vec::new();
         for &id in &ids {
-            driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+            driver::check(&mut store, &net, &effects_description(), id).unwrap();
             let stored = state(&mut store, &net, id);
             open.extend(
                 stored

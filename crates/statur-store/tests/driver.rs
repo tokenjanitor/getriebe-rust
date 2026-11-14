@@ -9,7 +9,7 @@ use common::{
 };
 use statur_core::example;
 use statur_core::net::{Binding, Token};
-use statur_store::driver::{self, Description};
+use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::{
     Answer, Data, DataError, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, Limits,
     ModelStore, OutboxId, Outcome, Profile, Record, SqliteStore, Store, StoreError, Type, Value,
@@ -62,7 +62,7 @@ fn example_net_runs_durably_through_the_driver() {
     assert_eq!(versions, vec![1, 2, 3]);
 
     let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-    let instance = driver::check(&mut store, &net, &DataSchema::default(), id).unwrap();
+    let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
     assert_eq!(instance.version, 3);
     assert_eq!(
         instance.marking.token_slice(),
@@ -149,7 +149,7 @@ fn recovery_finishes_unfinished_instances() {
     let first = store.journal(1).unwrap();
     for id in ids {
         assert_eq!(
-            driver::check(&mut store, &net, &DataSchema::default(), id)
+            driver::check(&mut store, &net, &plain(), id)
                 .unwrap()
                 .version,
             3
@@ -469,7 +469,7 @@ fn an_answer_writes_its_token_and_closes_its_entry() {
         (TIMER, 5 + TIMER_DURATION)
     );
     assert_eq!(timer.version, 3);
-    driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+    driver::check(&mut store, &net, &effects_description(), id).unwrap();
 }
 
 // CONC-008, FIRE-011: the failure token enters the failure place only after the last attempt.
@@ -525,7 +525,7 @@ fn the_effects_net_runs_to_its_end_durably() {
     assert!(store.open_entries().unwrap().is_empty());
     let mut outcomes = Vec::new();
     for id in store.instances().unwrap() {
-        let instance = driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+        let instance = driver::check(&mut store, &net, &effects_description(), id).unwrap();
         assert_eq!(instance.marking.token_slice().len(), 1);
         assert_eq!(instance.marking.token_slice()[0].place, DONE);
         assert_eq!(instance, model.load(&net, id).unwrap());
@@ -571,7 +571,7 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
             store
                 .answer(&net, &effects_schema(), first(id, 0), result)
                 .unwrap();
-            driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+            driver::check(&mut store, &net, &effects_description(), id).unwrap();
         }
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
         raw.execute_batch(corruption).unwrap();
@@ -579,7 +579,7 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         assert!(
             matches!(
-                driver::check(&mut store, &net, &effects_schema(), 1),
+                driver::check(&mut store, &net, &effects_description(), 1),
                 Err(StoreError::Corrupt(_))
             ),
             "{corruption}"
@@ -711,10 +711,19 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
     .into_iter()
     .collect();
     assert_eq!(inputs(&mut store), copied);
-    store.lease(first(id, 0), 0, 0).unwrap();
-    store.lease(first(id, 0), 1, 1000).unwrap();
+    // Every attempt is handed the entry its lease returns, with the same inputs.
+    for attempt in 0..ATTEMPT_LIMIT {
+        match store
+            .lease(first(id, 0), attempt, 1000 * u64::from(attempt))
+            .unwrap()
+            .kind
+        {
+            EntryKind::Effect(e) => assert_eq!(e.inputs, copied),
+            other => panic!("expected an effect, got {other:?}"),
+        }
+    }
     assert_eq!(inputs(&mut store), copied);
-    driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+    driver::check(&mut store, &net, &effects_description(), id).unwrap();
 }
 
 // DATA-001: every kind of value comes back as it was written, at the edges of its range: booleans, the smallest and
@@ -754,22 +763,30 @@ fn values_come_back_as_written() {
             .marking
             .lowest_binding(&net, 0)
             .unwrap();
+        let spec = EffectSpec {
+            handler: "work".to_string(),
+            attempt_limit: 1,
+            lease_duration: 5,
+            inputs: schema.variables.keys().cloned().collect(),
+            results: names(&[]),
+        };
+        let description = Description {
+            schema: schema.clone(),
+            transitions: vec![TransitionSpec {
+                effects: vec![spec.clone()],
+                data: None,
+            }],
+        };
         let fire = FireArgs {
             version: 0,
             transition: 0,
             binding,
-            effects: vec![EffectSpec {
-                handler: "work".to_string(),
-                attempt_limit: 1,
-                lease_duration: 5,
-                inputs: schema.variables.keys().cloned().collect(),
-                results: names(&[]),
-            }],
+            effects: vec![spec],
             writes: values.clone(),
         };
         store.fire(&net, &schema, id, &fire).unwrap();
         assert_eq!(store.load(&net, id).unwrap().data, values);
-        driver::check(store, &net, &schema, id).unwrap();
+        driver::check(store, &net, &description, id).unwrap();
         match &store.outbox(id).unwrap()[0].kind {
             EntryKind::Effect(e) => assert_eq!(
                 e.inputs,
@@ -876,7 +893,11 @@ fn writes_are_checked() {
                 (other, _) => panic!("{writes:?}: expected {error:?}, got {other:?}"),
             }
             assert_eq!(store.load(&net, id).unwrap().data, expected);
-            driver::check(store, &net, &schema, id).unwrap();
+            let description = Description {
+                schema: schema.clone(),
+                transitions: vec![],
+            };
+            driver::check(store, &net, &description, id).unwrap();
         }
         // An empty write is not held to the limit of the instance, which the caller lowered after the fact.
         let tight = DataSchema {
@@ -991,7 +1012,7 @@ fn a_result_writes_its_values() {
             Some(Record::Inbox { values, .. }) => assert!(values.is_empty()),
             other => panic!("expected an inbox record, got {other:?}"),
         }
-        driver::check(store, &net, &schema, id).unwrap();
+        driver::check(store, &net, &effects_description(), id).unwrap();
 
         // A failure token carries no values either, and the result is gone with the last attempt.
         let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
@@ -1011,13 +1032,14 @@ fn a_result_writes_its_values() {
             )
             .unwrap();
         assert_eq!(store.load(&net, id).unwrap().data, requested());
-        driver::check(store, &net, &schema, id).unwrap();
+        driver::check(store, &net, &effects_description(), id).unwrap();
     }
 }
 
 // DATA-004, FIRE-010, FIRE-011: the consistency check notices instance data that do not fit the journal: a changed
-// or a missing variable, a recorded write that is gone, an input copy that differs from the data after its firing, a
-// value written with a timer token, and a result that writes a variable that is not a result variable.
+// or a missing variable, a recorded write that is gone, an input copy that differs from the data after its firing, an
+// entry whose input or result variables or handler differ from its spec, a value written with a timer token, and a
+// result that writes a variable that is not a result variable.
 #[test]
 fn check_reports_instance_data_that_do_not_fit_the_journal() {
     let net = effects_net();
@@ -1028,6 +1050,9 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         "UPDATE outbox_variable SET value = 2 WHERE name = 'count'",
         "UPDATE outbox_variable SET type = 'int', value = 1 WHERE name = 'note'",
         "DELETE FROM outbox_variable WHERE role = 'result' AND name = 'ok'",
+        "DELETE FROM outbox_variable WHERE role = 'input' AND name = 'count'",
+        "INSERT INTO outbox_variable (instance, position, idx, role, name) VALUES (1, 1, 0, 'result', 'count')",
+        "UPDATE outbox SET handler = 'other' WHERE idx = 0",
         "INSERT INTO journal_value (instance, seq, name, type, value) VALUES (1, 3, 'note', 'text', 'x');
          INSERT INTO variable (instance, name, type, value) VALUES (1, 'note', 'text', 'x')",
         "UPDATE variable SET type = 'text', value = 'x' WHERE name = 'count';
@@ -1050,7 +1075,7 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
             store
                 .answer(&net, &effects_schema(), first(id, 1), Answer::Timer)
                 .unwrap();
-            driver::check(&mut store, &net, &effects_schema(), id).unwrap();
+            driver::check(&mut store, &net, &effects_description(), id).unwrap();
         }
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
         raw.execute_batch(corruption).unwrap();
@@ -1058,7 +1083,7 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         assert!(
             matches!(
-                driver::check(&mut store, &net, &effects_schema(), 1),
+                driver::check(&mut store, &net, &effects_description(), 1),
                 Err(StoreError::Corrupt(_))
             ),
             "{corruption}"
@@ -1066,8 +1091,8 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
     }
 }
 
-// The stored values are checked when they are read: a value whose type column does not fit is refused by the schema,
-// and a value that no journal record wrote is reported as corrupt.
+// The stored values are checked when they are written and read: a value whose type column does not fit is refused by
+// the CHECK constraints of the tables, and a value that no journal record wrote is reported as corrupt.
 #[test]
 fn corrupt_values_are_refused_or_reported() {
     let scratch = Scratch::new("corrupt_values");

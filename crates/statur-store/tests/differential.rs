@@ -23,15 +23,17 @@ const ABOVE: [u64; 3] = [MAX_STORED, MAX_STORED + 1, u64::MAX];
 
 const TYPES: [Type; 4] = [Type::Bool, Type::Int, Type::Text, Type::Bytes];
 
-/// A random schema: up to 4 variables of random types, with small limits so that writes reach them.
+/// A random schema: up to 4 variables of random types, with small limits so that writes reach them: a value of 4 to
+/// 12 bytes, an instance of one to three such values.
 fn random_schema(rng: &mut Rng) -> DataSchema {
+    let value = 4 + rng.index(9);
     DataSchema {
         variables: (0..rng.index(5))
             .map(|i| (format!("v{i}"), TYPES[rng.index(4)]))
             .collect(),
         limits: Limits {
-            value: 4 + rng.index(9),
-            instance: 8 + rng.index(33),
+            value,
+            instance: value + rng.index(2 * value + 1),
         },
     }
 }
@@ -46,9 +48,13 @@ fn some_names(rng: &mut Rng, schema: &DataSchema) -> BTreeSet<String> {
         .collect()
 }
 
-/// A random value of type `ty`; a text or bytes up to one byte above `limit`.
+/// A random value of type `ty`; a text or bytes up to one byte above `limit`, often close to it.
 fn random_value(rng: &mut Rng, ty: Type, limit: usize) -> Value {
-    let len = rng.index(limit + 2);
+    let len = if rng.chance(40) {
+        limit - rng.index(2)
+    } else {
+        rng.index(limit + 2)
+    };
     match ty {
         Type::Bool => Value::Bool(rng.chance(50)),
         Type::Int => Value::Int(match rng.index(4) {
@@ -78,9 +84,9 @@ fn some_writes(rng: &mut Rng, schema: &DataSchema, names: Option<&BTreeSet<Strin
     };
     let mut writes = Data::new();
     for _ in 0..rng.index(4) {
-        let name = if !wanted.is_empty() && rng.chance(85) {
+        let name = if !wanted.is_empty() && rng.chance(90) {
             wanted[rng.index(wanted.len())].clone()
-        } else if !declared.is_empty() && rng.chance(60) {
+        } else if !declared.is_empty() && rng.chance(70) {
             declared[rng.index(declared.len())].0.clone()
         } else {
             "undeclared".to_string()
@@ -333,10 +339,15 @@ fn outcome(r: &Result<String, StoreError>) -> String {
     }
 }
 
-/// The name of the outcome, for the coverage counts: `Ok` or the error variant.
+/// The name of the outcome, for the coverage counts: `Ok` or the error variant, for a data error with its kind, for
+/// example `Data:WrongType`.
 fn outcome_name(r: &Result<String, StoreError>) -> String {
     match r {
         Ok(_) => "Ok".to_string(),
+        Err(StoreError::Data(e)) => {
+            let text = format!("{e:?}");
+            format!("Data:{}", text.split(['(', ' ']).next().unwrap())
+        }
         Err(e) => {
             let text = format!("{e:?}");
             text.split(['(', ' ', '{']).next().unwrap().to_string()
@@ -488,7 +499,7 @@ fn random_call(
         return Call::Answer {
             entry: id,
             answer,
-            wrong_net: rng.chance(10),
+            wrong_net: rng.chance(14),
         };
     }
     let id = some_instance(rng, &ids);
@@ -596,7 +607,7 @@ fn random_fire(
 /// consistency check.
 fn assert_same_state(
     net: &Net,
-    schema: &DataSchema,
+    description: &Description,
     model: &mut ModelStore,
     sqlite: &mut SqliteStore,
     context: &str,
@@ -620,7 +631,7 @@ fn assert_same_state(
             "{context}: outbox of {id}"
         );
         // FIRE-004, FIRE-007, FIRE-009, FIRE-010, STORE-010, DATA-004
-        driver::check(sqlite, net, schema, id).unwrap();
+        driver::check(sqlite, net, description, id).unwrap();
     }
     // FIRE-006: the outbox scan finds the open entries.
     assert_eq!(
@@ -639,14 +650,17 @@ impl Coverage {
         *self.0.entry((call.label(), outcome_name(r))).or_insert(0) += 1;
     }
 
-    /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer.
+    /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer, and the
+    /// outcome `Data` for every kind of data error.
     fn count(&self, label: &str, outcome: &str) -> usize {
         let fits = |l: &str| {
             l == label || (label == "answer" && ["result", "failure", "timer"].contains(&l))
         };
+        let matches =
+            |o: &str| o == outcome || o.strip_prefix("Data:").is_some() && outcome == "Data";
         self.0
             .iter()
-            .filter(|((l, o), _)| fits(l) && o == outcome)
+            .filter(|((l, o), _)| fits(l) && matches(o))
             .map(|(_, n)| n)
             .sum()
     }
@@ -655,13 +669,16 @@ impl Coverage {
 /// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
 /// store interface promises them. Rarer outcomes (a deadline or a value out of range in a firing, a stale failure)
 /// occur too, but are not required.
-const MUST_COVER: [(&str, &str); 30] = [
+const MUST_COVER: [(&str, &str); 34] = [
     ("fire", "Ok"),
     ("fire", "Stale"),
     ("fire", "WrongNet"),
     ("fire", "NotEnabled"),
     ("fire", "WrongEffects"),
-    ("fire", "Data"),
+    ("fire", "Data:Undeclared"),
+    ("fire", "Data:WrongType"),
+    ("fire", "Data:TooLarge"),
+    ("fire", "Data:InstanceTooLarge"),
     ("lease", "Ok"),
     ("lease", "OutOfRange"),
     ("lease", "NoEntry"),
@@ -676,6 +693,7 @@ const MUST_COVER: [(&str, &str); 30] = [
     ("result", "EntryClosed"),
     ("result", "NoAttempt"),
     ("result", "StaleAttempt"),
+    ("result", "Data:NotResult"),
     ("result", "Data"),
     ("failure", "Ok"),
     ("failure", "WrongKind"),
@@ -718,7 +736,7 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: b
             let context = format!("net {n} call {c} ({call:?})");
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
-            assert_same_state(&net, schema, &mut model, &mut sqlite, &context);
+            assert_same_state(&net, &description, &mut model, &mut sqlite, &context);
         }
     }
     eprintln!("{test}: {:?}", coverage.0);
@@ -814,7 +832,7 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
             // The restart sees the write exactly if it was durable. STORE-001, STORE-002
             drop(store.into_inner());
             let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-            assert_same_state(&net, schema, &mut model, &mut sqlite, context);
+            assert_same_state(&net, &description, &mut model, &mut sqlite, context);
             return true;
         }
         if call.write() == Some(target) && accepted {

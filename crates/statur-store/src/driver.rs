@@ -113,14 +113,18 @@ pub fn run<S: Store + ?Sized>(
 /// - the live inbox tokens name the entries their records answered;
 /// - replaying the recorded values, without data functions, yields the stored instance data (DATA-004), every
 ///   recorded write passes the check of `schema` (DATA-002), and only firings and results write (DATA-003, FIRE-011);
-/// - the inputs of every effect entry are the values of its input variables after the firing that created it
-///   (FIRE-010), its result variables are declared, and a result writes only result variables of its entry.
+/// - every effect entry carries the handler, attempt limit, lease duration, input variables and result variables of
+///   its spec in `description`, its inputs are the values of its input variables after the firing that created it
+///   (FIRE-010), and a result writes only result variables of its entry (FIRE-011).
+///
+/// The check needs the description that the instance was fired with; a store does not keep it.
 pub fn check<S: Store + ?Sized>(
     store: &mut S,
     net: &Net,
-    schema: &DataSchema,
+    description: &Description,
     id: InstanceId,
 ) -> Result<Instance, StoreError> {
+    let schema = &description.schema;
     let corrupt = |what: String| StoreError::Corrupt(format!("instance {id}: {what}"));
     let instance = store.load(net, id)?;
     let journal = store.journal(id)?;
@@ -154,6 +158,7 @@ pub fn check<S: Store + ?Sized>(
                 }
                 apply(schema, &mut data, writes)
                     .map_err(|what| corrupt(format!("record {position}: {what}")))?;
+                let mut specs = description.effects(*transition).iter();
                 for o in firing.outputs {
                     let index = match o {
                         Output::Effect { index, .. } | Output::Timer { index, .. } => index,
@@ -163,14 +168,23 @@ pub fn check<S: Store + ?Sized>(
                         position,
                         index,
                     };
-                    // FIRE-010: the inputs are copied after the writes of the firing.
-                    if let Some(EntryKind::Effect(e)) = stored.get(&eid).map(|e| &e.kind) {
+                    // The entry follows its spec, and its inputs are copied after the writes of the firing (FIRE-010).
+                    let spec = match o {
+                        Output::Effect { .. } => specs.next(),
+                        Output::Timer { .. } => None,
+                    };
+                    if let (Some(EntryKind::Effect(e)), Some(spec)) =
+                        (stored.get(&eid).map(|e| &e.kind), spec)
+                    {
+                        let follows = e.handler == spec.handler
+                            && e.attempt_limit == spec.attempt_limit
+                            && e.lease_duration == spec.lease_duration
+                            && e.inputs.keys().eq(spec.inputs.iter())
+                            && e.results == spec.results;
                         let copied = e.inputs.iter().all(|(n, v)| data.get(n) == v.as_ref());
-                        let declared = e.results.iter().all(|n| schema.variables.contains_key(n))
-                            && e.inputs.keys().all(|n| schema.variables.contains_key(n));
-                        if !copied || !declared {
+                        if !follows || !copied {
                             return Err(corrupt(format!(
-                                "the variables of entry {eid} do not fit the data after record {position}"
+                                "entry {eid} does not fit its spec or the data after record {position}"
                             )));
                         }
                     }
@@ -319,7 +333,7 @@ pub fn recover<S: Store + ?Sized>(
 ) -> Result<Vec<InstanceId>, StoreError> {
     let ids = store.instances()?;
     for &id in &ids {
-        check(store, net, &description.schema, id)?;
+        check(store, net, description, id)?;
     }
     for &id in &ids {
         run(store, net, description, id, |c| on_commit(id, c))?;

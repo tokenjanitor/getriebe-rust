@@ -250,8 +250,9 @@ pub struct Accepted {
 
 /// The store interface, implemented by the SQLite store and by the model store.
 ///
-/// A store keeps no nets and no schemas; the caller passes the net and the schema of an instance to every call that
-/// needs them. Every write is atomic: it takes effect completely or not at all (STORE-001), and a write that fails
+/// A store keeps no nets and no schemas; the caller passes the net and the data schema of an instance to every call
+/// that needs them, and it passes the same ones for every call on an instance. The store detects a net that does not
+/// fit (`WrongNet`), but not a different schema. Every write is atomic: it takes effect completely or not at all (STORE-001), and a write that fails
 /// changes nothing. The writes are `create`, `fire`, `lease` and `answer`; only `fire` and `answer` change instance
 /// data (DATA-003). Both stores check the conditions of a write in the order given here, so that they fail alike.
 ///
@@ -281,10 +282,11 @@ pub trait Store {
 
     /// Fires transition `fire.transition` of instance `id` with `fire.binding`, if the instance still has
     /// `fire.version` (FIRE-001, FIRE-002, STORE-003). On success the consumed tokens are gone, the produced tokens are
-    /// stored, the instance data hold `fire.writes`, one outbox entry per request is stored with the id `(id, version +
-    /// 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit, lease duration and
-    /// result variables of its spec and the copy of its input variables after the writes (FIRE-010); the journal has
-    /// the record with `seq = version + 1` and the writes (DATA-004), and the instance has version `version + 1`.
+    /// stored, the written variables hold the values of `fire.writes` while the other variables keep theirs, one outbox
+    /// entry per request is stored with the id `(id, version + 1, index)` (FIRE-009), open, and for an effect at
+    /// attempt 0 with the handler, attempt limit, lease duration and result variables of its spec and the copy of its
+    /// input variables after the writes (FIRE-010); the journal has the record with `seq = version + 1` and the writes
+    /// (DATA-004), and the instance has version `version + 1`.
     ///
     /// Fails, in this order: `NoInstance`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
