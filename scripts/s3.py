@@ -142,7 +142,8 @@ def license_ok(expr):
             raise ValueError(expr)
         if peek() == "WITH":
             take()
-            return name in ALLOWED and take() in ALLOWED_EXCEPTIONS
+            exception = take()
+            return name in ALLOWED and exception in ALLOWED_EXCEPTIONS
         return name in ALLOWED
 
     def conjunction():
