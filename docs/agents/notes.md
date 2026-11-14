@@ -13,6 +13,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   it tidy by hand.
 - **Plain `cargo build` erases the proofs.** A green build or test run says nothing about the contracts; only
   `scripts/verify.sh` (or S1) checks them.
+- **`cargo verus verify` caches regardless of Verus arguments.** A second run with another
+  `--smt-option smt.random_seed=<n>` reports nothing new. To verify again, remove the results of the crate first
+  (`cargo clean -p statur-core`, in the target folder used); `scripts/s2.sh` does that for its seed runs.
 - **Partial verification needs `cargo verus focus`.** `cargo verus verify -- --verify-module m` is refused; use
   `cargo verus focus -p statur-core -- --verify-module m` while working on one module, and the full run before a commit.
 - **`vstd::set::Set` is finite.** In the pinned `vstd`, `Set::new` returns an `Option`; infinite sets are `ISet`. Build
@@ -31,6 +34,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **`quint compile --target=tlaplus` emits only what `init`, `step` and `--invariant` reach.** Without
   `--invariant`, TLC reports the invariant as undefined. The output also needs the `Apalache` and `Variants` modules
   from the Apalache jar and starts with server log lines; `models/quint/check.sh` handles all three.
+- **`quint compile` can fail or cut its output short under load.** It goes through the Apalache server; a call
+  sometimes ends with `RST_STREAM` and no output, or with a module cut off at 64 KiB and exit code 0. `check.sh`
+  checks for the closing `=====` line and repeats the call; do the same when you call it yourself.
 - **TLC's `-deadlock` flag turns the deadlock check off.** The protocol model relies on the deadlock check for its
   terminal states; `check.sh` passes `-deadlock` only for mutants that must violate an invariant.
 - **In a Quint `run`, a step after `A.fail()` sees no state.** Put `.fail()` last in a run, or test enabledness with

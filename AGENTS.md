@@ -13,15 +13,18 @@ verified core. The repository is in an early stage.
 
 ## Building and gates
 
-Commands and requirements are in `README.md`. Run `scripts/s0.sh` before every commit and `scripts/s1.sh` before
-asking for a merge. Call cargo through the scripts or with the pinned toolchain first on `PATH`.
+Commands and requirements are in `README.md`, the stages and their rules in `docs/ci.md`. Run `scripts/s0.sh` before
+every commit and `scripts/s1.sh` before asking for a merge; `scripts/doctor.sh` says what is missing. Call cargo
+through the scripts or with the pinned toolchain first on `PATH`.
 
 - `statur-core` stays inside the Rust subset that Verus supports and does no I/O. Every trusted shortcut
   (`external_body`, `assume`, `admit`) carries a comment that says why it is needed.
 - Tests run in S0 and must stay fast. Slow tests are marked `#[ignore]`; they run outside S0 and S1.
 - A proof, model or test names the requirement ids it establishes in a comment (for example `// NET-003`), and its
   path appears as evidence in `docs/spec/status.md`. `scripts/check-status.sh` rejects ids that are not defined.
-- New checks start outside the merge gate; flakiness is a bug.
+- New checks start in S2, not in the merge gate; flakiness is a bug, and a flaky step leaves S1 until it is fixed.
+- A gate blocks only what would make `main` wrong. Budgets are measurements: keep S0 and S1 within theirs, and do not
+  add a slow check to them.
 
 ## Pull requests
 
@@ -39,8 +42,9 @@ asking for a merge. Call cargo through the scripts or with the pinned toolchain 
 - Artifacts: `GLOSSARY.md`, `docs/adr/`, `docs/spec/` (semantics as readable text, every requirement has an id),
   `docs/constructs.md` (supported and deferred BPMN constructs, deviations, translation scheme per construct),
   `docs/architecture.md` (short overview), `docs/roadmap.md` (milestones and their acceptance tests) and
-  `docs/benchmark.md` (the reference benchmark and its results, with the machine they were measured on) and
-  `docs/server.md` (operation of the standalone server).
+  `docs/benchmark.md` (the reference benchmark and its results, with the machine they were measured on),
+  `docs/server.md` (operation of the standalone server) and `docs/ci.md` (the stages of checking, their steps,
+  budgets and records).
 - The formal artifact decides; the prose explains. If they differ, the prose is wrong. `docs/spec/status.md` lists each
   requirement id with a status (proven, checked, tested, assumed, open) and where the proof or test lives;
   `scripts/check-status.sh` checks in every gate that every id is listed and every proof or test refers to a defined id.

@@ -1,4 +1,4 @@
-# Shared helpers for the gate scripts. Sourced, not executed.
+# Shared helpers for the stage scripts (docs/ci.md). Sourced, not executed.
 
 set -euo pipefail
 
@@ -37,35 +37,206 @@ use_pinned_verus() {
   [ "$have" = "$want" ] || die "Verus $want is required (verus-version), found: ${have:-none (does verus --version run?)}"
 }
 
-GATE_STEPS=()
-
-# step <name> <command...>: runs one check, stops the gate on failure, records the time.
-step() {
-  local name="$1" t0=$SECONDS
-  shift
-  echo "==> $name"
-  "$@" || die "$name failed"
-  GATE_STEPS+=("$(printf '%-12s %4ss' "$name" $((SECONDS - t0)))")
+# Installs the Node packages of the protocol model, pinned in models/quint/package-lock.json, when they are missing
+# or older than the lock file.
+use_quint() {
+  local dir=models/quint
+  command -v npm >/dev/null 2>&1 || die "Node.js with npm is required for the protocol model (models/quint/README.md)"
+  if [ ! -d "$dir/node_modules" ] || [ "$dir/package-lock.json" -nt "$dir/node_modules" ]; then
+    echo "==> npm ci in $dir"
+    (cd "$dir" && npm ci --prefer-offline --no-audit --no-fund --loglevel=error) || die "npm ci in $dir failed"
+    touch "$dir/node_modules"
+  fi
 }
 
-# The checks of S0; S1 runs them too. Slow tests are marked #[ignore] and run outside S0 and S1.
+# --- Runs and their records -----------------------------------------------------------------------------------------
+#
+# Every stage records its steps and measurements in $STATUR_STATE/history.tsv, one line each, so that budgets can be
+# followed over time. S2 and S3 also write a report folder per run, with report.md and one log per step, and point
+# $STATUR_STATE/reports/latest-<stage> at it. STATUR_STATE=none records nothing.
+
+STATUR_STATE="${STATUR_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/statur}"
+STAGE=""
+STAGE_BUDGET=0
+RUN_ID=""
+RUN_DIR=""
+RUN_TMP=""
+STARTED=""
+COMMIT=""
+KEEP_GOING=false
+GATE_STEPS=() # name<TAB>result<TAB>seconds<TAB>budget
+FAILED=()
+
+# begin_stage <stage> <budget in seconds> [--report]: starts the record of a run. With --report the run gets a report
+# folder, and a failed step no longer stops the stage: the stage goes on and fails at the end.
+begin_stage() {
+  STAGE="$1"
+  STAGE_BUDGET="$2"
+  STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  RUN_ID="$STAGE-$(date +%Y%m%d-%H%M%S)"
+  COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  [ -z "$(git status --porcelain 2>/dev/null)" ] || COMMIT="$COMMIT+"
+  RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/statur-$STAGE.XXXXXX")"
+  trap 'rm -rf "$RUN_TMP"' EXIT
+  : > "$RUN_TMP/metrics"
+  if [ "${3:-}" = --report ]; then
+    KEEP_GOING=true
+    if [ "$STATUR_STATE" != none ]; then
+      RUN_DIR="$STATUR_STATE/reports/$RUN_ID"
+      mkdir -p "$RUN_DIR"
+      echo "==> $STAGE: report in $RUN_DIR"
+    fi
+  fi
+}
+
+# step [--budget <seconds>] <name> <command...>: runs one check and records its result and time. A failed step stops
+# the stage, unless the stage has a report (then it goes on). With a report folder the output also goes to
+# <name>.log there and the command runs in a subshell, so it reports measurements with `metric`, not with variables.
+# The command runs where `set -e` does not apply: a shell function given as a step must check its own commands.
+step() {
+  local budget=0 name rc=0 t0 secs result
+  if [ "$1" = --budget ]; then
+    budget="$2"
+    shift 2
+  fi
+  name="$1"
+  shift
+  echo "==> $name"
+  t0=$SECONDS
+  if [ -n "$RUN_DIR" ]; then
+    set +e
+    "$@" 2>&1 | tee "$RUN_DIR/$name.log"
+    rc=${PIPESTATUS[0]}
+    set -e
+  else
+    "$@" || rc=$?
+  fi
+  secs=$((SECONDS - t0))
+  result=ok
+  [ "$rc" -eq 0 ] || result=fail
+  GATE_STEPS+=("$(printf '%s\t%s\t%s\t%s' "$name" "$result" "$secs" "$budget")")
+  if [ "$budget" -gt 0 ] && [ "$secs" -gt "$budget" ]; then
+    echo "warning: $name took ${secs}s, over its budget of ${budget}s" >&2
+  fi
+  if [ "$result" = fail ]; then
+    FAILED+=("$name")
+    echo "error: $name failed (exit code $rc)" >&2
+    $KEEP_GOING || finish_stage
+  fi
+  return 0
+}
+
+# metric <name> <value> <limit> [max|min]: records a measurement. A value above a max limit, or below a min limit, is
+# a finding that the report shows; it does not fail the stage.
+metric() {
+  local name="$1" value="$2" limit="$3" kind="${4:-max}" result=ok
+  if [ "$kind" = max ]; then
+    awk -v v="$value" -v l="$limit" 'BEGIN { exit !(v > l) }' && result=over
+  else
+    awk -v v="$value" -v l="$limit" 'BEGIN { exit !(v < l) }' && result=under
+  fi
+  printf '%s\t%s\t%s %s\t%s\n' "$name" "$value" "$kind" "$limit" "$result" >> "$RUN_TMP/metrics"
+  printf '    %s = %s (%s %s)%s\n' "$name" "$value" "$kind" "$limit" "$([ $result = ok ] || echo ", $result")"
+}
+
+# section <title> <file>: adds a Markdown section to the report, the file's content as it is.
+section() {
+  [ -n "$RUN_DIR" ] || return 0
+  { echo "## $1"; echo; cat "$2"; echo; } >> "$RUN_DIR/sections.md"
+}
+
+# finish_stage: prints the summary, records the run and ends the script, with exit code 1 if a step failed.
+finish_stage() {
+  local total=$SECONDS result=passed line name res secs budget
+  [ ${#FAILED[@]} -eq 0 ] || result=failed
+  echo "==> $STAGE $result"
+  for line in ${GATE_STEPS[@]+"${GATE_STEPS[@]}"}; do
+    IFS=$'\t' read -r name res secs budget <<< "$line"
+    printf '    %-16s %4ss%s\n' "$name" "$secs" "$([ "$res" = ok ] || echo "  FAILED")"
+  done
+  printf '    %-16s %4ss (budget %ss)\n' total "$total" "$STAGE_BUDGET"
+  if [ "$total" -gt "$STAGE_BUDGET" ]; then
+    echo "warning: $STAGE took ${total}s, over its budget of ${STAGE_BUDGET}s" >&2
+  fi
+  if [ "$STATUR_STATE" != none ]; then
+    record_history "$total" "$result"
+    [ -z "$RUN_DIR" ] || write_report "$total" "$result"
+  fi
+  [ "$result" = passed ] || exit 1
+  exit 0
+}
+
+record_history() {
+  local file="$STATUR_STATE/history.tsv" line name res secs budget value limit
+  mkdir -p "$STATUR_STATE"
+  [ -s "$file" ] || printf 'started\tstage\trun\tcommit\tkind\tname\tvalue\tlimit\tresult\n' > "$file"
+  {
+    for line in ${GATE_STEPS[@]+"${GATE_STEPS[@]}"}; do
+      IFS=$'\t' read -r name res secs budget <<< "$line"
+      printf '%s\t%s\t%s\t%s\tstep\t%s\t%s\t%s\t%s\n' "$STARTED" "$STAGE" "$RUN_ID" "$COMMIT" "$name" "$secs" "$budget" "$res"
+    done
+    while IFS=$'\t' read -r name value limit res; do
+      printf '%s\t%s\t%s\t%s\tmetric\t%s\t%s\t%s\t%s\n' "$STARTED" "$STAGE" "$RUN_ID" "$COMMIT" "$name" "$value" "$limit" "$res"
+    done < "$RUN_TMP/metrics"
+    printf '%s\t%s\t%s\t%s\ttotal\t%s\t%s\t%s\t%s\n' "$STARTED" "$STAGE" "$RUN_ID" "$COMMIT" "$STAGE" "$1" "$STAGE_BUDGET" "$2"
+  } >> "$file"
+}
+
+write_report() {
+  local total="$1" result="$2" file="$RUN_DIR/report.md" line name res secs budget value limit f
+  {
+    echo "# $STAGE $result"
+    echo
+    echo "- run \`$RUN_ID\`, started $STARTED, on $(hostname -s) ($(uname -sm))"
+    echo "- commit \`$COMMIT\`$(case "$COMMIT" in *+) echo " (with local changes)" ;; esac)"
+    echo "- took $(fmt_secs "$total") of a budget of $(fmt_secs "$STAGE_BUDGET")"
+    echo
+    echo "## Steps"
+    echo
+    echo "| step | result | time | budget |"
+    echo "|---|---|---|---|"
+    for line in ${GATE_STEPS[@]+"${GATE_STEPS[@]}"}; do
+      IFS=$'\t' read -r name res secs budget <<< "$line"
+      echo "| $name | $res | $(fmt_secs "$secs") | $(if [ "$budget" -gt 0 ]; then fmt_secs "$budget"; else echo -; fi) |"
+    done
+    if [ -s "$RUN_TMP/metrics" ]; then
+      echo
+      echo "## Measurements"
+      echo
+      echo "| measurement | value | limit | result |"
+      echo "|---|---|---|---|"
+      while IFS=$'\t' read -r name value limit res; do
+        echo "| $name | $value | $limit | $res |"
+      done < "$RUN_TMP/metrics"
+    fi
+    for f in ${FAILED[@]+"${FAILED[@]}"}; do
+      echo
+      echo "## Failed: $f"
+      echo
+      echo "Last lines of \`$f.log\`:"
+      echo
+      echo '```text'
+      tail -40 "$RUN_DIR/$f.log" 2>/dev/null || true
+      echo '```'
+    done
+    if [ -f "$RUN_DIR/sections.md" ]; then
+      echo
+      cat "$RUN_DIR/sections.md"
+    fi
+  } > "$file"
+  ln -sfn "$RUN_ID" "$STATUR_STATE/reports/latest-$STAGE"
+  echo "==> report: $file"
+}
+
+fmt_secs() {
+  if [ "$1" -lt 120 ]; then echo "$1 s"; else echo "$((($1 + 30) / 60)) min"; fi
+}
+
+# The checks of S0; S1 and S2 run them too. Slow tests are marked #[ignore] and run in S2.
 quick_checks() {
   step status scripts/check-status.sh
   step fmt cargo fmt --all --check
   step clippy cargo clippy --workspace --all-targets --quiet -- -D warnings
   step build cargo build --workspace --quiet
   step test cargo test --workspace --quiet
-}
-
-# report <gate> <budget in seconds>: prints the step times and warns if the gate is over its budget.
-report() {
-  local gate="$1" budget="$2" line
-  echo "==> $gate passed"
-  for line in "${GATE_STEPS[@]}"; do
-    echo "    $line"
-  done
-  printf '    %-12s %4ss (budget %ss)\n' total "$SECONDS" "$budget"
-  if [ "$SECONDS" -gt "$budget" ]; then
-    echo "warning: $gate took ${SECONDS}s, over its budget of ${budget}s" >&2
-  fi
 }

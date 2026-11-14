@@ -51,7 +51,7 @@ The shell is not in the trusted base; it is tested.
   an error instead of relying on the caller.
 - The Verus version is pinned per repository and upgraded deliberately. Verification of the net core is part of the
   merge gate; heavier checks (full re-verification, solver stability, model checking, long tests, benchmarks) run
-  nightly or at checkpoints, not on every change.
+  nightly or at checkpoints, not on every change ([ADR 0010](0010-ci-stages.md)), and measure the exit criteria below.
 - Without Verus the executable code still builds as plain Rust, so changing the proof tool later keeps the code.
 - **Exit criteria.** Any one of these forces a review of the choice:
   - a property of the net core cannot be proven without trusted shortcuts after two focused attempts;

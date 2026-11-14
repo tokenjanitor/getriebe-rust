@@ -1,0 +1,63 @@
+# S1 on a hosted Linux runner, after every merge into main and on demand (docs/ci.md). It blocks nothing: the merge
+# gate is scripts/s1.sh, run before the merge. A red run here means that main is broken, for example by two pull
+# requests that pass on their own but not together, or by something that only works on the machine that ran S1.
+name: S1 on main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s1-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  s1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The runner keeps no history; nothing to record.
+      STATUR_STATE: none
+      CARGO_TERM_COLOR: never
+      # Checksum of the Linux release of the Verus version in verus-version. Update both together.
+      VERUS_SHA256: f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'verus-version', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install the pinned Verus release
+        run: |
+          version="$(tr -d '[:space:]' < verus-version)"
+          zip="verus-$version-x86-linux.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$zip" \
+            "https://github.com/verus-lang/verus/releases/download/release/$version/$zip"
+          echo "$VERUS_SHA256  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/verus"
+          dir="$(dirname "$(find "$RUNNER_TEMP/verus" -maxdepth 2 -name verus -type f)")"
+          echo "VERUS_DIR=$dir" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: models/quint/package-lock.json
+
+      - name: S1 with all checks
+        run: scripts/s1.sh --all

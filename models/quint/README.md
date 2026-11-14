@@ -187,7 +187,8 @@ Tools, used at development time only: Quint 0.33.1 (pinned in `package.json`), A
 for this Quint version), TLC from `tla2tools.jar` 1.7.4 (downloaded and checksummed by `check.sh`), Java 17 or later
 for Apalache and TLC; the scripts also use python3, curl, unzip and shasum or sha256sum.
 
-`quick` is meant for the merge gate (about a minute). `full` is meant for nightly runs.
+`quick` runs in the merge gate when the model changes (about a minute). The nightly stage runs `apalache`, `tlc` on
+`effects` and `mutants`; the weekly one runs `full` ([docs/ci.md](../../docs/ci.md)).
 
 ## Results
 
