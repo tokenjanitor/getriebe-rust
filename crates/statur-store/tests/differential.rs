@@ -743,7 +743,7 @@ fn differential(
 ) -> usize {
     let mut coverage = Coverage::default();
     let mut n = 0;
-    while n < nets || gate && !coverage.missing().is_empty() && n < COVER_WITHIN * nets {
+    while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing().is_empty()) {
         let (net, description) = net_of_run(&mut rng, n, profile == Profile::Dev);
         let schema = &description.schema;
         let scratch = Scratch::new(test);
@@ -803,8 +803,9 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 }
 
 // A seed whose first 40 nets give no result with a data error, so that `Data:NotResult` and `Data` of a result are
-// missing; the run goes on until it has them. A change to the generator changes what a seed does: then pick a seed
-// whose run prints more than 40 nets.
+// missing; the run goes on until it has them. A change to the generator changes what a seed does: then run
+// `sqlite_store_agrees_with_the_model_store` with `--nocapture` over a range of `STATUR_SEED` values and take a seed
+// whose run prints more than 40 nets (about one in two hundred does).
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";

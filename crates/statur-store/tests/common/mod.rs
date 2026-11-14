@@ -35,7 +35,8 @@ impl Rng {
     }
 
     /// A generator seeded from `STATUR_SEED`, or from the clock. Prints the seed at the start (a run that hangs never
-    /// panics) and again if the test panics.
+    /// panics) and again if the test panics while the generator is alive: keep it alive until the last assertion. A
+    /// panic that is caught later, or one that a `#[should_panic]` test expects, prints the line too.
     pub fn from_env(test: &str) -> Rng {
         let seed = match std::env::var("STATUR_SEED") {
             Ok(s) => s.parse().expect("STATUR_SEED must be a number"),
@@ -53,8 +54,12 @@ impl Rng {
 
     /// The line printed when a test with this generator panics, if it came from the environment.
     fn failure_line(&self) -> Option<String> {
+        let binary = env!("CARGO_CRATE_NAME");
         self.origin.as_ref().map(|(test, seed)| {
-            format!("{test} failed with STATUR_SEED={seed}; repeat it with STATUR_SEED={seed} and --exact {test}")
+            format!(
+                "{test} failed with STATUR_SEED={seed}; repeat it with \
+                 STATUR_SEED={seed} cargo test -p statur-store --test {binary} -- --exact {test}"
+            )
         })
     }
 

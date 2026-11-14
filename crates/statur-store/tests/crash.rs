@@ -438,8 +438,10 @@ struct Recoveries {
 }
 
 /// `single` kills of a running child, each followed by a check, then `double` double crashes: a kill of a running
-/// child, then a kill of the next child shortly after it started recovery, then a check.
-fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
+/// child, then a kill of the next child shortly after it started recovery, then a check. With `must_cover`, some
+/// second kill must have landed after a recovery step and, with `thread`, some kill while a full group was in flight;
+/// checked here, while the generator is alive and names its seed if the check fails.
+fn crash(test: &str, thread: bool, single: usize, double: usize, must_cover: bool) {
     // The workers of the store thread start one after another, since creations wait for each other; full groups
     // form only after that, so the kills of a running child come later; the store holds more instances then, and
     // recovery takes longer before its first step, so the second kills come later too.
@@ -496,7 +498,16 @@ fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
         run.in_full_group,
     );
     recoveries.in_full_group = run.in_full_group;
-    recoveries
+    if must_cover {
+        assert!(
+            recoveries.after_a_recovery_step > 0,
+            "no second kill landed while recovery was writing"
+        );
+        assert!(
+            !thread || recoveries.in_full_group > 0,
+            "no kill landed while a full group was in flight"
+        );
+    }
 }
 
 // FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, FIRE-010, FIRE-011, STORE-001, STORE-002, STORE-009,
@@ -505,7 +516,13 @@ fn crash(test: &str, thread: bool, single: usize, double: usize) -> Recoveries {
 // and outbox entries, leases, results with their values, failures and timer tokens. A short run inside the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
-    crash("recovered_state_equals_the_model_after_kills", false, 3, 2);
+    crash(
+        "recovered_state_equals_the_model_after_kills",
+        false,
+        3,
+        2,
+        false,
+    );
 }
 
 // FIRE-005, FIRE-001, STORE-004, STORE-001, STORE-002: the same with the store thread, group commit and several
@@ -519,6 +536,7 @@ fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
         true,
         3,
         2,
+        false,
     );
 }
 
@@ -526,15 +544,12 @@ fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills() {
-    let recoveries = crash(
+    crash(
         "recovered_state_equals_the_model_after_many_kills",
         false,
         100,
         50,
-    );
-    assert!(
-        recoveries.after_a_recovery_step > 0,
-        "no second kill landed while recovery was writing"
+        true,
     );
 }
 
@@ -542,18 +557,11 @@ fn recovered_state_equals_the_model_after_many_kills() {
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills_of_the_store_thread() {
-    let recoveries = crash(
+    crash(
         "recovered_state_equals_the_model_after_many_kills_of_the_store_thread",
         true,
         100,
         50,
-    );
-    assert!(
-        recoveries.after_a_recovery_step > 0,
-        "no second kill landed while recovery was writing"
-    );
-    assert!(
-        recoveries.in_full_group > 0,
-        "no kill landed while a full group was in flight"
+        true,
     );
 }
