@@ -18,15 +18,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A small seeded generator (SplitMix64). The tests print the seed; `STATUR_SEED=<seed>` repeats a run.
-pub struct Rng(u64);
+/// A small seeded generator (SplitMix64). `STATUR_SEED=<seed>` repeats a run; a generator from [`Rng::from_env`]
+/// prints its seed when it is dropped during a panic, so that the seed of a failed run stands next to the failure.
+pub struct Rng {
+    state: u64,
+    /// The test and the seed it started from, for the message on a panic; `None` for a seed fixed in the code.
+    origin: Option<(String, u64)>,
+}
 
 impl Rng {
     pub fn new(seed: u64) -> Rng {
-        Rng(seed)
+        Rng {
+            state: seed,
+            origin: None,
+        }
     }
 
-    /// A generator seeded from `STATUR_SEED`, or from the clock. Prints the seed, so that a failure can be repeated.
+    /// A generator seeded from `STATUR_SEED`, or from the clock. Prints the seed at the start (a run that hangs never
+    /// panics) and again if the test panics while the generator is alive: keep it alive until the last assertion. A
+    /// panic that is caught later, or one that a `#[should_panic]` test expects, prints the line too.
     pub fn from_env(test: &str) -> Rng {
         let seed = match std::env::var("STATUR_SEED") {
             Ok(s) => s.parse().expect("STATUR_SEED must be a number"),
@@ -36,12 +46,26 @@ impl Rng {
                 .as_nanos() as u64,
         };
         eprintln!("{test}: STATUR_SEED={seed}");
-        Rng(seed)
+        Rng {
+            state: seed,
+            origin: Some((test.to_string(), seed)),
+        }
+    }
+
+    /// The line printed when a test with this generator panics, if it came from the environment.
+    fn failure_line(&self) -> Option<String> {
+        let binary = env!("CARGO_CRATE_NAME");
+        self.origin.as_ref().map(|(test, seed)| {
+            format!(
+                "{test} failed with STATUR_SEED={seed}; repeat it with \
+                 STATUR_SEED={seed} cargo test -p statur-store --test {binary} -- --exact {test}"
+            )
+        })
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
@@ -65,6 +89,16 @@ impl Rng {
     pub fn shuffle<T>(&mut self, v: &mut [T]) {
         for i in (1..v.len()).rev() {
             v.swap(i, self.index(i + 1));
+        }
+    }
+}
+
+impl Drop for Rng {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(line) = self.failure_line()
+        {
+            eprintln!("{line}");
         }
     }
 }
