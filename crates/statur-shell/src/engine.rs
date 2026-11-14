@@ -11,7 +11,9 @@
 //!
 //! A reply of the store thread comes through a function that the thread calls after the commit. If the thread stops
 //! after a commit or sync error, it drops these functions without calling them; dropping one tells the machine that
-//! the store thread has stopped (STORE-005), and the engine stops. A later start, with its scan, recovers.
+//! the store thread has stopped (STORE-005), and the engine stops. The machine thread also watches
+//! `StoreHandle::failed`, so it may stop before it has taken the replies of the last commits; their notices are then
+//! missing. A later start, with its scan, recovers.
 
 use crate::choice::Refused;
 use crate::machine::{self, Command, Event, Last, Machine, Notice};
@@ -89,7 +91,8 @@ pub struct Engine<S> {
 impl<S: GroupStore + Send + 'static> Engine<S> {
     /// Starts an engine on `store`, which every instance of `net` with `description` is in. `reader` is a reading
     /// connection to the same database; the firing workers get further ones from it. Before anything runs, the
-    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006). Every notice goes to `observer` (see [`Observer`]).
+    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006). Every notice goes to `observer`
+    /// (see [`Observer`]).
     pub fn start(
         store: S,
         mut reader: Reader,

@@ -4,7 +4,8 @@
 //! So far it only keeps the open effect entries that the outbox hands it: those found by the outbox scan at start
 //! and those created by firings. Leases, handlers and answers follow; they extend [`Command`], [`Event`] and
 //! [`Effects`] without changing the rest of the machine. An answer it writes goes through the store thread like any
-//! other write, and the instance it answers must then get its ready hint (`Event::Changed` of the machine).
+//! other write; after the commit the machine must get `Event::Closed` for the entry, which wakes the instance and
+//! drops the entry here.
 
 use statur_store::{Effect, OutboxId};
 use std::collections::BTreeMap;

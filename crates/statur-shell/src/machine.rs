@@ -14,8 +14,9 @@
 //! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by
 //! every change that can enable one (`Event::Changed` for a creation, `Event::Closed` for an inbox token, which in the
 //! store closes its outbox entry in the same transaction), by the scan at start and by the periodic scan (ADR 0004),
-//! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed after the clearing sets the hint again,
-//! so a worker that finds nothing to fire cannot lose it: the instance is read once more. A hint set while a worker
+//! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed
+//! after the clearing sets the hint again, so a worker that finds nothing to fire cannot lose it: the instance is read
+//! once more. A hint set while a worker
 //! holds the instance waits until the worker lets go.
 //!
 //! **Scheduling.** Instances with a hint wait in a queue, first come first served. A worker keeps an instance for a

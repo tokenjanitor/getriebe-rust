@@ -4,7 +4,8 @@
 //! So far it only keeps the open timer entries that the outbox hands it: those found by the outbox scan at start and
 //! those created by firings. The clock, the deadlines and the timer tokens follow; they extend [`Command`],
 //! [`Event`] and [`Timers`] without changing the rest of the machine. A timer token it writes goes through the store
-//! thread like any other write, and the instance must then get its ready hint (`Event::Changed` of the machine).
+//! thread like any other write; after the commit the machine must get `Event::Closed` for the entry, which wakes the
+//! instance and drops the entry here.
 
 use statur_core::net::Timestamp;
 use statur_store::OutboxId;
