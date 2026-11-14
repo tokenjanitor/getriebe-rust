@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use statur_shell::choice;
-use statur_shell::machine::{Command, Config, Event, Notice, Plan, Scan};
+use statur_shell::machine::{Command, Config, Event, Notice, Plan};
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::{DataError, ModelStore, Store, StoreError, Value};
 use std::collections::BTreeMap;
@@ -211,7 +211,7 @@ fn a_hint_set_during_a_read_is_not_lost() {
     // The result commits after the read, and its hint arrives before the worker reports.
     let net = h.net.clone();
     answer_in(&mut h.store, &net, waiting_entry(id));
-    h.event(Event::Changed(id));
+    h.event(Event::Closed(waiting_entry(id)));
     assert!(h.pending.is_empty(), "the instance has its worker");
     h.event(found);
     assert!(matches!(h.pending.front(), Some(Command::Read { .. })));
@@ -252,7 +252,12 @@ fn an_answer_wakes_and_completes_its_instance() {
     );
     let net = h.net.clone();
     answer_in(&mut h.store, &net, waiting_entry(id));
-    h.event(Event::Changed(id));
+    h.event(Event::Closed(waiting_entry(id)));
+    assert_eq!(
+        h.machine.outbox().effects.open().count(),
+        0,
+        "the closed entry leaves"
+    );
     h.run(100);
     assert_eq!(h.completed(), vec![id]);
     assert!(h.machine.is_idle());
@@ -284,12 +289,6 @@ fn the_scan_at_start_finds_every_instance() {
     let fired = h.fired();
     assert_eq!(fired, vec![(a, 1, 2), (a, 0, 3), (b, 0, 1), (b, 1, 2)]);
     assert_eq!(h.store.load(&h.net, c).unwrap().version, 0);
-
-    // A machine that skipped the scan would find nothing to do.
-    let mut store = ModelStore::new();
-    store.create(&fork_net, &[1, 0, 0], 0).unwrap();
-    let mut h = Harness::start_with(store, fork(), plain(), config(1, 8), Scan::default());
-    assert_eq!(h.run(100), 0);
 
     // Open outbox entries go to the effect worker at start.
     let net = waiting();

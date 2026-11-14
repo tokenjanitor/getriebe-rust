@@ -4,11 +4,12 @@
 //! Entries reach it in two ways: from the outbox scan at start, which finds every open entry (FIRE-006, CONC-009),
 //! and from the commits of firings, which create them. Both go through [`Outbox::admit`], so the effect worker and
 //! the timer service see one stream of open entries and need not know where an entry came from. An entry may arrive
-//! twice; the parts keep it once. Closed entries are not handed on.
+//! twice; the parts keep it once. Closed entries are not handed on, and an entry that a token closes leaves its part
+//! (`Outbox::close`).
 
 use crate::effects::{self, Effects};
 use crate::timers::{self, Timer, Timers};
-use statur_store::{EntryKind, EntryState, OutboxEntry};
+use statur_store::{EntryKind, EntryState, OutboxEntry, OutboxId};
 
 /// A command of the effect worker or the timer service.
 #[derive(Debug)]
@@ -48,6 +49,12 @@ impl Outbox {
             }
         }
         commands
+    }
+
+    /// Drops entry `id`, which a token has closed, from the part that holds it.
+    pub fn close(&mut self, id: OutboxId) {
+        self.effects.close(id);
+        self.timers.close(id);
     }
 
     /// Whether neither part waits for anything that the driver must deliver.

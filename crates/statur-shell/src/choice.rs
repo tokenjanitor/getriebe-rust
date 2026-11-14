@@ -7,7 +7,8 @@
 //! lowest ids, so the oldest token of a place goes first). A transition that stays enabled is reached within one
 //! round of the transitions, because every firing moves the start past the transition that fired. The transition
 //! that fired last is part of the journal, so the choice depends only on durable state, and a restart chooses as an
-//! uninterrupted run would.
+//! uninterrupted run would; only transitions refused at the current version (DATA-003) are forgotten at a restart and
+//! tried again.
 
 use statur_core::net::{Binding, Marking, Net};
 use statur_store::driver::Description;

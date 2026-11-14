@@ -24,9 +24,11 @@ fn plain() -> Description {
     Description::default()
 }
 
+/// A configuration without the periodic scan, so that a test sees only what the hints cause.
 fn config(workers: usize, turn: usize) -> Config {
     Config {
         machine: machine::Config { workers, turn },
+        scan_interval: None,
         ..Config::default()
     }
 }
@@ -107,7 +109,7 @@ fn example_net_runs_durably_through_the_shell() {
     let id = {
         let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
         let reader = store.reader().unwrap();
-        let (engine, notices) = start(store, reader, example::net(), plain(), Config::default());
+        let (engine, notices) = start(store, reader, example::net(), plain(), config(4, 16));
         let id = engine.create(&example::initial_counts(), 0).unwrap();
         engine.wait_idle().unwrap();
         let ended = engine.stop();
@@ -389,4 +391,45 @@ fn recovery_finishes_unfinished_instances() {
         assert_eq!(instance.version, 3);
         assert_eq!(store.journal(id).unwrap(), first);
     }
+}
+
+// STORE-005: a commit error on a write that the machine did not send (a lease through the store handle, while nothing
+// fires) stops the engine too.
+#[test]
+fn a_store_error_on_a_foreign_write_stops_the_engine() {
+    let scratch = Scratch::new("foreign_write_stops");
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let reader = store.reader().unwrap();
+    let net = waiting();
+    let id = store.create(&net, &waiting_counts(), 0).unwrap();
+    let mut faulty = Faulty::new(store);
+    // The two firings of the instance commit, the lease fails.
+    faulty.fail_after(
+        2,
+        Fault {
+            kind: Kind::Commit,
+            durability: Durability::Lost,
+        },
+    );
+    let (engine, notices) = start(
+        faulty,
+        reader,
+        waiting(),
+        waiting_description(),
+        config(2, 8),
+    );
+    engine.wait_idle().unwrap();
+    let leased = engine.store().call(Write::Lease {
+        entry: waiting_entry(id),
+        attempt: 0,
+        now: 0,
+    });
+    assert!(matches!(leased, Err(StoreError::Stopped)), "{leased:?}");
+    assert!(matches!(engine.wait_idle(), Err(StoreError::Stopped)));
+    let seen: Vec<Notice> = notices.try_iter().collect();
+    assert!(matches!(seen.last(), Some(Notice::Stopped)), "{seen:?}");
+    assert!(matches!(
+        engine.stop().error,
+        Some(StoreError::CommitFailed(_))
+    ));
 }

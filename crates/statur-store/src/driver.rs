@@ -1,4 +1,5 @@
 //! The shell's description of a net, a single firing step for tests, and the consistency check of a stored instance.
+//! (The driver of the shell's state machine, in the glossary's sense, is the engine of `statur-shell`.)
 //!
 //! The step fires through the store, one firing per call of `Store::fire`. Its choice is the lowest enabled transition
 //! with the lowest binding; the shell (`statur-shell`) runs instances with a fair choice instead. The step computes

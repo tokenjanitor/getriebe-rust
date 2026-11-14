@@ -30,7 +30,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// The configuration of an engine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     pub machine: machine::Config,
     pub store: store_thread::Config,
@@ -39,6 +39,20 @@ pub struct Config {
     /// enters the machine or the store from it.
     pub scan_interval: Option<Duration>,
 }
+
+impl Default for Config {
+    /// The default configurations of the machine and the store thread, and a scan every ten seconds.
+    fn default() -> Config {
+        Config {
+            machine: machine::Config::default(),
+            store: store_thread::Config::default(),
+            scan_interval: Some(Duration::from_secs(10)),
+        }
+    }
+}
+
+/// How often the machine thread looks whether the store thread has stopped while no event arrives.
+const POLL: Duration = Duration::from_millis(50);
 
 /// What reaches the machine thread.
 enum Input {
@@ -57,7 +71,8 @@ enum Job {
     Scan,
 }
 
-/// The receiver of the notices of an engine.
+/// The receiver of the notices of an engine. It runs on the machine thread: it must not block for long, and it must
+/// not call the engine and wait for it (`wait_idle`, `create`, `answer`), which would wait for itself.
 pub type Observer = Box<dyn FnMut(Notice) + Send>;
 
 /// A running engine.
@@ -74,7 +89,7 @@ pub struct Engine<S> {
 impl<S: GroupStore + Send + 'static> Engine<S> {
     /// Starts an engine on `store`, which every instance of `net` with `description` is in. `reader` is a reading
     /// connection to the same database; the firing workers get further ones from it. Before anything runs, the
-    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006). Every notice goes to `observer`.
+    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006). Every notice goes to `observer` (see [`Observer`]).
     pub fn start(
         store: S,
         mut reader: Reader,
@@ -167,12 +182,13 @@ impl<S> Engine<S> {
             entry,
             answer,
         };
-        match self.call(write)? {
-            Reply::Accepted(accepted) => {
-                self.wake(entry.instance);
+        match self.call(write) {
+            Ok(Reply::Accepted(accepted)) => {
+                self.closed(entry);
                 Ok(accepted)
             }
-            other => unreachable!("an answer replied {other:?}"),
+            Ok(other) => unreachable!("an answer replied {other:?}"),
+            Err(e) => Err(e),
         }
     }
 
@@ -187,7 +203,8 @@ impl<S> Engine<S> {
     }
 
     /// A handle of the store thread. A write sent through it bypasses the engine: it wakes no instance, so a change
-    /// that can enable a transition is found only by the next scan. The effect worker writes its leases this way.
+    /// that can enable a transition is found only by the next scan. The effect worker writes its leases this way. A
+    /// commit error on such a write stops the engine too: the machine thread watches `StoreHandle::failed`.
     pub fn store(&self) -> StoreHandle {
         self.handle.clone()
     }
@@ -225,6 +242,11 @@ impl<S> Engine<S> {
     fn wake(&self, id: InstanceId) {
         let _ = self.events.send(Input::Event(Event::Changed(id)));
     }
+
+    /// CONC-009: the entry is closed (the reply came after the commit); its instance gets the hint.
+    fn closed(&self, entry: OutboxId) {
+        let _ = self.events.send(Input::Event(Event::Closed(entry)));
+    }
 }
 
 /// The machine thread.
@@ -245,25 +267,32 @@ impl Driver {
         self.execute(first);
         let mut next_scan = self.scan_interval.map(|d| Instant::now() + d);
         loop {
-            let input = match next_scan {
-                None => inputs.recv().ok(),
-                Some(at) => match inputs.recv_timeout(at.saturating_duration_since(Instant::now()))
-                {
+            let now = Instant::now();
+            // The tick comes when it is due, even while events keep arriving.
+            let input = if next_scan.is_some_and(|at| now >= at) {
+                next_scan = self.scan_interval.map(|d| now + d);
+                Some(Input::Event(Event::Tick))
+            } else {
+                let wait = next_scan.map_or(POLL, |at| at.saturating_duration_since(now).min(POLL));
+                match inputs.recv_timeout(wait) {
                     Ok(input) => Some(input),
-                    Err(RecvTimeoutError::Timeout) => {
-                        next_scan = self.scan_interval.map(|d| Instant::now() + d);
-                        Some(Input::Event(Event::Tick))
-                    }
-                    Err(RecvTimeoutError::Disconnected) => None,
-                },
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             };
             match input {
-                None => break,
+                None => {}
                 Some(Input::Event(event)) => {
                     let commands = self.machine.handle(event);
                     self.execute(commands);
                 }
                 Some(Input::WhenIdle(reply)) => self.waiting.push(reply),
+            }
+            // STORE-005: the store thread may have stopped on a write that the machine did not send (a lease, say),
+            // and then no reply of the machine's own tells it.
+            if self.handle.failed() && !self.machine.is_stopped() {
+                let commands = self.machine.handle(Event::StoreStopped);
+                self.execute(commands);
             }
             if self.machine.is_stopped() || self.machine.is_idle() {
                 let answer = || {

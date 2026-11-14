@@ -1,7 +1,7 @@
 //! Shell of Statur: the part of the engine around the net core and the store (see `docs/architecture.md`).
 //!
-//! Its logic is a state machine without input and output of its own (`docs/adr/0007-shell-as-sans-io-state-machine.md`),
-//! driven by threads of the standard library. The shell is tested, not proven; a protocol model in Quint checks its
+//! Its logic is a state machine without input and output of its own
+//! (`docs/adr/0007-shell-as-sans-io-state-machine.md`), driven by threads of the standard library. The shell is tested, not proven; a protocol model in Quint checks its
 //! interplay with the store and crashes (`models/quint/README.md`).
 //!
 //! - `machine`: the state machine: scheduler, ready hints, the firing protocol, completion and the stop;

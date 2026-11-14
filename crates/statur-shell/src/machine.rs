@@ -12,9 +12,9 @@
 //! instance changes or the engine restarts; the other enabled transitions are tried meanwhile (DATA-003).
 //!
 //! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by
-//! every change that can enable one (`Event::Changed`: a creation, an inbox token, which in the store also closes its
-//! outbox entry), by the scan at start and by the periodic scan (ADR 0004), and it is cleared when a worker is about
-//! to read the instance, before the read, never after it. A change committed after the clearing sets the hint again,
+//! every change that can enable one (`Event::Changed` for a creation, `Event::Closed` for an inbox token, which in the
+//! store closes its outbox entry in the same transaction), by the scan at start and by the periodic scan (ADR 0004),
+//! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed after the clearing sets the hint again,
 //! so a worker that finds nothing to fire cannot lose it: the instance is read once more. A hint set while a worker
 //! holds the instance waits until the worker lets go.
 //!
@@ -24,7 +24,8 @@
 //! only on the order of the events, so the machine is deterministic.
 //!
 //! **Completion** (FIRE-008). A worker that finds no token and no open outbox entry reports the instance complete;
-//! the check runs in the worker's step on the instance, so no other firing of it can interleave.
+//! the check runs in the worker's step on the instance, so no other firing of it can interleave. The store keeps no
+//! record of completion yet: the notice is lost if the engine stops before the worker's read.
 //!
 //! **Stop** (STORE-005). When the store thread stops after a commit or sync error (`Event::StoreStopped`), the
 //! machine stops: it issues no command any more and ignores every later event; only a restart, with its scan,
@@ -34,7 +35,7 @@ use crate::choice::Refused;
 use crate::effects;
 use crate::outbox::{self, Outbox};
 use crate::timers;
-use statur_store::{Commit, FireArgs, InstanceId, OutboxEntry, StoreError, Version};
+use statur_store::{Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, StoreError, Version};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The configuration of the machine.
@@ -128,6 +129,10 @@ pub enum Event {
     /// A change committed that can enable a transition of the instance: its creation, or a token written into one of
     /// its inbox places. CONC-009
     Changed(InstanceId),
+    /// An outbox entry was closed by a token that answers it (STORE-010). The instance gets its hint: the token may
+    /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
+    /// or the timer service. CONC-009
+    Closed(OutboxId),
     /// The answer to `Command::Read`.
     Prepared {
         id: InstanceId,
@@ -238,6 +243,10 @@ impl Machine {
         }
         match event {
             Event::Changed(id) => self.wake(id),
+            Event::Closed(entry) => {
+                self.wake(entry.instance);
+                self.outbox.close(entry);
+            }
             Event::Prepared { id, result } => self.prepared(id, result, &mut out),
             Event::Fired { id, result } => self.fired(id, result, &mut out),
             Event::Scanned(result) => {

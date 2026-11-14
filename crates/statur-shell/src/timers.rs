@@ -38,6 +38,11 @@ impl Timers {
         Vec::new()
     }
 
+    /// Drops entry `id`, which a token has closed.
+    pub fn close(&mut self, id: OutboxId) {
+        self.open.remove(&id);
+    }
+
     pub fn handle(&mut self, event: Event) -> Vec<Command> {
         match event {}
     }
