@@ -150,9 +150,11 @@ enum Call {
     },
     Load(InstanceId),
     Journal(InstanceId),
+    /// With `wrong_net`, the call passes a net that does not fit the instance.
     Fire {
         id: InstanceId,
         fire: FireArgs,
+        wrong_net: bool,
     },
     Lease {
         entry: OutboxId,
@@ -162,6 +164,7 @@ enum Call {
     Answer {
         entry: OutboxId,
         answer: Answer,
+        wrong_net: bool,
     },
     Outbox(InstanceId),
     Scan,
@@ -204,17 +207,28 @@ fn apply<S: Store + ?Sized>(call: &Call, net: &Net, store: &mut S) -> Result<Str
     fn text<T: std::fmt::Debug>(r: Result<T, StoreError>) -> Result<String, StoreError> {
         r.map(|v| format!("{v:?}"))
     }
+    // A net with one more place than `net`: it fits no instance of `net`.
+    let other = Net::new(net.places() + 1, vec![], vec![]).unwrap();
+    let pick = |wrong: bool| if wrong { &other } else { net };
     match call {
         Call::Create { counts, start } => text(store.create(net, counts, *start)),
         Call::Load(id) => text(store.load(net, *id)),
         Call::Journal(id) => text(store.journal(*id)),
-        Call::Fire { id, fire } => text(store.fire(net, *id, fire)),
+        Call::Fire {
+            id,
+            fire,
+            wrong_net,
+        } => text(store.fire(pick(*wrong_net), *id, fire)),
         Call::Lease {
             entry,
             attempt,
             now,
         } => text(store.lease(*entry, *attempt, *now)),
-        Call::Answer { entry, answer } => text(store.answer(net, *entry, *answer)),
+        Call::Answer {
+            entry,
+            answer,
+            wrong_net,
+        } => text(store.answer(pick(*wrong_net), *entry, *answer)),
         Call::Outbox(id) => text(store.outbox(*id)),
         Call::Scan => text(store.open_entries()),
     }
@@ -353,7 +367,11 @@ fn random_call(
                 now: some_time(rng),
             };
         }
-        let time = some_time(rng);
+        let time = if rng.chance(5) {
+            ABOVE[rng.index(3)]
+        } else {
+            some_time(rng)
+        };
         let answer = match (is_effect, rng.index(10)) {
             (_, 0) => Answer::Timer,
             // A failure mostly when the attempt limit is reached, so that some are accepted.
@@ -375,7 +393,11 @@ fn random_call(
             },
             (false, _) => Answer::Timer,
         };
-        return Call::Answer { entry: id, answer };
+        return Call::Answer {
+            entry: id,
+            answer,
+            wrong_net: rng.chance(10),
+        };
     }
     let id = some_instance(rng, &ids);
     match rng.index(4) {
@@ -461,6 +483,7 @@ fn random_fire(
             binding,
             effects,
         },
+        wrong_net: rng.chance(3),
     }
 }
 
@@ -505,32 +528,51 @@ impl Coverage {
         *self.0.entry((call.label(), outcome_name(r))).or_insert(0) += 1;
     }
 
+    /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer.
     fn count(&self, label: &str, outcome: &str) -> usize {
+        let fits = |l: &str| {
+            l == label || (label == "answer" && ["result", "failure", "timer"].contains(&l))
+        };
         self.0
             .iter()
-            .filter(|((l, o), _)| *l == label && o == outcome)
+            .filter(|((l, o), _)| fits(l) && o == outcome)
             .map(|(_, n)| n)
             .sum()
     }
 }
 
-/// What a run of the gate must have exercised: the accepted writes and the refusals of the rules of leases and
-/// answers.
-const MUST_COVER: [(&str, &str); 14] = [
+/// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
+/// store interface promises them. Rarer outcomes (a deadline or a value out of range in a firing, a stale failure)
+/// occur too, but are not required.
+const MUST_COVER: [(&str, &str); 28] = [
     ("fire", "Ok"),
-    ("fire", "WrongEffects"),
     ("fire", "Stale"),
+    ("fire", "WrongNet"),
+    ("fire", "NotEnabled"),
+    ("fire", "WrongEffects"),
     ("lease", "Ok"),
+    ("lease", "OutOfRange"),
+    ("lease", "NoEntry"),
+    ("lease", "WrongKind"),
+    ("lease", "EntryClosed"),
     ("lease", "StaleAttempt"),
     ("lease", "AttemptLimit"),
-    ("lease", "WrongKind"),
     ("result", "Ok"),
-    ("result", "StaleAttempt"),
+    ("result", "OutOfRange"),
+    ("result", "NoEntry"),
+    ("result", "WrongKind"),
     ("result", "EntryClosed"),
     ("result", "NoAttempt"),
+    ("result", "StaleAttempt"),
     ("failure", "Ok"),
+    ("failure", "WrongKind"),
+    ("failure", "NoAttempt"),
     ("failure", "AttemptLimit"),
     ("timer", "Ok"),
+    ("timer", "NoEntry"),
+    ("timer", "WrongKind"),
+    ("timer", "EntryClosed"),
+    ("answer", "WrongNet"),
 ];
 
 /// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets.
@@ -577,8 +619,7 @@ fn differential(test: &str, profile: Profile, nets: usize, calls: usize, gate: b
 
 // FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-009, STORE-001, STORE-003, STORE-009, STORE-010, NET-003: on random
 // nets with effects and timers the SQLite store behaves exactly like the model store: firings with their outbox
-// entries, leases, answers and the outbox scan, including failed writes (stale versions and attempts, closed entries,
-// wrong kinds, unknown instances and entries, values out of range), which change nothing. The run must exercise
+// entries, leases, answers and the outbox scan, including failed writes, which change nothing. The run must exercise
 // every outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {

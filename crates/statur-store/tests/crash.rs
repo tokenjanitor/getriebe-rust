@@ -377,10 +377,10 @@ fn crash(test: &str, single: usize, double: usize) -> Recoveries {
     recoveries
 }
 
-// FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, STORE-001, STORE-002, STORE-009, STORE-010: after a SIGKILL at a
-// random point, and after a second SIGKILL during the recovery that follows, the recovered store equals the model up
-// to the last committed step: firings with their outbox entries, leases, results, failures and timer tokens. A short
-// run inside the gates.
+// FIRE-001, FIRE-005, FIRE-004, FIRE-002, FIRE-006, FIRE-007, STORE-001, STORE-002, STORE-009, STORE-010: after a
+// SIGKILL at a random point, and after a second SIGKILL during the recovery that follows, the recovered store equals
+// the model up to the last committed step: firings with their outbox entries, leases, results, failures and timer
+// tokens. A short run inside the gates.
 #[test]
 fn recovered_state_equals_the_model_after_kills() {
     crash("recovered_state_equals_the_model_after_kills", 3, 2);

@@ -11,8 +11,8 @@ use statur_core::example;
 use statur_core::net::{Binding, Token};
 use statur_store::driver;
 use statur_store::{
-    Answer, EntryKind, EntryState, FireArgs, ModelStore, OutboxId, Outcome, Profile, Record,
-    SqliteStore, Store, StoreError,
+    Answer, EffectSpec, EntryKind, EntryState, FireArgs, ModelStore, OutboxId, Outcome, Profile,
+    Record, SqliteStore, Store, StoreError,
 };
 
 const SPLIT: usize = 0;
@@ -507,14 +507,16 @@ fn the_effects_net_runs_to_its_end_durably() {
 }
 
 // The consistency check notices an outbox that does not fit the journal: an entry closed without an answer, an
-// answered entry that is open, an entry that no firing requested, an entry that differs from its request, and an inbox token that names another entry.
+// answered entry that is open, an entry that no firing requested, an entry that differs from its request, and an
+// inbox token that names another entry.
 #[test]
 fn check_reports_an_outbox_that_does_not_fit_the_journal() {
     let net = effects_net();
     for corruption in [
         "UPDATE outbox SET state = 'fired' WHERE idx = 1",
         "UPDATE outbox SET state = 'open' WHERE idx = 0",
-        "INSERT INTO outbox (instance, position, idx, kind, state, place, deadline) VALUES (1, 1, 5, 'timer', 'open', 5, 0)",
+        "INSERT INTO outbox (instance, position, idx, kind, state, place, deadline)
+         VALUES (1, 1, 5, 'timer', 'open', 5, 0)",
         "UPDATE outbox SET deadline = 99 WHERE idx = 1",
         "UPDATE token SET answers_index = 1 WHERE answers_index = 0",
     ] {
@@ -542,5 +544,56 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
             ),
             "{corruption}"
         );
+    }
+}
+
+// STORE-003: a firing checks in the order the store interface promises: the version before the net, the effect specs
+// before the range of their lease durations. Both stores agree.
+#[test]
+fn a_firing_checks_in_the_promised_order() {
+    let scratch = Scratch::new("fire_order");
+    let net = effects_net();
+    let other = statur_core::net::Net::new(3, vec![], vec![]).unwrap();
+    let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let mut model = ModelStore::new();
+    let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
+    for store in stores {
+        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+        let binding = store
+            .load(&net, id)
+            .unwrap()
+            .marking
+            .lowest_binding(&net, 0)
+            .unwrap();
+        let spec = |attempt_limit, lease_duration| EffectSpec {
+            handler: "work".to_string(),
+            attempt_limit,
+            lease_duration,
+        };
+        let fire = |version, effects| FireArgs {
+            version,
+            transition: 0,
+            binding: binding.clone(),
+            effects,
+        };
+        let above = i64::MAX as u64 + 1;
+        assert!(matches!(
+            store.fire(&other, id, &fire(1, vec![])),
+            Err(StoreError::Stale { .. })
+        ));
+        assert!(matches!(
+            store.fire(&other, id, &fire(0, vec![])),
+            Err(StoreError::WrongNet)
+        ));
+        assert!(matches!(
+            store.fire(&net, id, &fire(0, vec![spec(0, above)])),
+            Err(StoreError::WrongEffects)
+        ));
+        assert!(matches!(
+            store.fire(&net, id, &fire(0, vec![spec(1, above)])),
+            Err(StoreError::OutOfRange)
+        ));
+        assert_eq!(store.load(&net, id).unwrap().version, 0);
+        store.fire(&net, id, &fire(0, vec![spec(1, 5)])).unwrap();
     }
 }

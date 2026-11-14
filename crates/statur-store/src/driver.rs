@@ -147,6 +147,12 @@ pub fn check<S: Store + ?Sized>(
     if m != instance.marking {
         return Err(corrupt("the replay differs from the marking".to_string()));
     }
+    // The proven replay of the net core agrees (FIRE-004).
+    let entries: Vec<_> = journal.iter().map(Record::entry).collect();
+    match Marking::replay(net, &instance.counts, m.start_time(), &entries) {
+        Ok(replayed) if replayed == m => {}
+        other => return Err(corrupt(format!("the journal does not replay: {other:?}"))),
+    }
     if requested.keys().ne(stored.keys()) {
         return Err(corrupt(
             "the outbox entries differ from the requests of the journal".to_string(),

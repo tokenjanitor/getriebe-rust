@@ -282,8 +282,9 @@ pub trait Store {
     ///
     /// Fails, in this order: `OutOfRange` if `time` is above `MAX_STORED`; `NoEntry`; `WrongKind` if the answer does
     /// not fit the kind of the entry; `EntryClosed` (a duplicate); `NoAttempt` if the effect has no lease yet;
-    /// `StaleAttempt` if the attempt is not the current one; `AttemptLimit` for a failure before the last attempt; `WrongNet`; `IdsExhausted` if the token
-    /// needs an id above `Id::MAX`; `OutOfRange` if the new id or the new version is above `MAX_STORED`.
+    /// `StaleAttempt` if the attempt is not the current one; `AttemptLimit` for a failure before the last attempt;
+    /// `WrongNet`; `IdsExhausted` if the token needs an id above `Id::MAX`; `OutOfRange` if the new id or the new
+    /// version is above `MAX_STORED`.
     fn answer(
         &mut self,
         net: &Net,

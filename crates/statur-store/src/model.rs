@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub struct ModelStore {
-    instances: BTreeMap<InstanceId, Entry>,
+    instances: BTreeMap<InstanceId, InstanceState>,
     outbox: BTreeMap<OutboxId, OutboxEntry>,
     /// The id of the next instance; ids are never reused.
     next_instance: InstanceId,
@@ -35,7 +35,7 @@ impl Default for ModelStore {
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
+struct InstanceState {
     version: u64,
     counts: Vec<usize>,
     tokens: Vec<Token>,
@@ -51,7 +51,7 @@ impl ModelStore {
         ModelStore::default()
     }
 
-    fn entry(&self, id: InstanceId) -> Result<&Entry, StoreError> {
+    fn instance(&self, id: InstanceId) -> Result<&InstanceState, StoreError> {
         self.instances.get(&id).ok_or(StoreError::NoInstance(id))
     }
 
@@ -60,7 +60,7 @@ impl ModelStore {
     }
 }
 
-impl Entry {
+impl InstanceState {
     fn marking(&self, net: &Net) -> Result<Marking, StoreError> {
         if self.counts.len() != net.places() {
             return Err(StoreError::WrongNet);
@@ -94,7 +94,7 @@ impl Store for ModelStore {
         self.next_instance += 1;
         self.instances.insert(
             id,
-            Entry {
+            InstanceState {
                 version: 0,
                 counts: counts.to_vec(),
                 tokens: marking.token_slice().to_vec(),
@@ -112,7 +112,7 @@ impl Store for ModelStore {
     }
 
     fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        let e = self.entry(id)?;
+        let e = self.instance(id)?;
         Ok(Instance {
             id,
             version: e.version,
@@ -123,11 +123,11 @@ impl Store for ModelStore {
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
-        Ok(self.entry(id)?.journal.clone())
+        Ok(self.instance(id)?.journal.clone())
     }
 
     fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
-        let e = self.entry(id)?;
+        let e = self.instance(id)?;
         if e.version != fire.version {
             return Err(StoreError::Stale {
                 expected: fire.version,
@@ -297,7 +297,7 @@ impl Store for ModelStore {
                 return Err(StoreError::AttemptLimit(entry));
             }
         }
-        let e = self.entry(entry.instance)?;
+        let e = self.instance(entry.instance)?;
         let mut marking = e.marking(net)?;
         let write = marking.write_inbox(net, place, time)?;
         storable(marking.next_id())?;
@@ -325,7 +325,7 @@ impl Store for ModelStore {
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
-        self.entry(id)?;
+        self.instance(id)?;
         Ok(self
             .outbox
             .values()

@@ -443,8 +443,8 @@ impl Store for SqliteStore {
             check_stored(time)?;
         }
         let tx = begin(&mut self.conn)?;
-        let open = read_entry(&tx, entry)?;
-        let (place, time, outcome) = answered_by(&open, answer)?;
+        let current = read_entry(&tx, entry)?;
+        let (place, time, outcome) = answered_by(&current, answer)?;
         let row = read_instance(&tx, entry.instance)?;
         let (mut marking, _) = read_marking(&tx, net, &row)?;
         let write = marking.write_inbox(net, place, time)?;
@@ -479,7 +479,7 @@ impl Store for SqliteStore {
         )?;
         set_version(&tx, &row, stored_version, marking.next_id())?;
         // The conditional close: `answered_by` has checked the same conditions on the row read above.
-        let attempt = match (&open.kind, answer) {
+        let attempt = match (&current.kind, answer) {
             (
                 EntryKind::Effect(_),
                 Answer::Result { attempt, .. } | Answer::Failure { attempt, .. },
