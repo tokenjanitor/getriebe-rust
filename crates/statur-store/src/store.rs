@@ -1,7 +1,7 @@
 //! The store interface: process instances with a version, their markings, their journals and their outbox entries.
 
 use statur_core::net::{
-    Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net, Output,
+    Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net,
     Timestamp, Token,
 };
 use std::fmt;
@@ -140,9 +140,9 @@ pub enum EntryKind {
 pub struct Effect {
     pub handler: String,
     /// The inbox place of the result token.
-    pub result: usize,
+    pub result_place: usize,
     /// The inbox place of the failure token.
-    pub failure: usize,
+    pub failure_place: usize,
     pub attempt_limit: Attempt,
     pub lease_duration: u64,
     /// The current attempt, 0 before the first lease.
@@ -195,6 +195,16 @@ impl Record {
     }
 }
 
+/// What a firing names: the version it was computed on, the transition, the binding, and one effect spec per effect
+/// request of the transition, in request order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FireArgs {
+    pub version: Version,
+    pub transition: usize,
+    pub binding: Binding,
+    pub effects: Vec<EffectSpec>,
+}
+
 /// A committed firing: the version it produced, what it changed, and the outbox entries it created, one per output in
 /// request order.
 #[derive(Debug, PartialEq, Eq)]
@@ -236,40 +246,32 @@ pub trait Store {
     /// The journal of instance `id`, in order: record `i` (from 0) produced version `i + 1`.
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError>;
 
-    /// Fires transition `t` of instance `id` with `binding`, if the instance still has `version` (FIRE-001,
-    /// STORE-003). `effects` holds one spec per effect request of the transition, in request order. On success the
-    /// consumed tokens are gone, the produced tokens are stored, one outbox entry per request is stored with the id
-    /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0; the journal has the record with
-    /// `seq = version + 1`, and the instance has version `version + 1`. Of FIRE-002 the instance data are missing
-    /// still.
+    /// Fires transition `fire.transition` of instance `id` with `fire.binding`, if the instance still has
+    /// `fire.version` (FIRE-001, STORE-003). On success the consumed tokens are gone, the produced tokens are stored,
+    /// one outbox entry per request is stored with the id `(id, version + 1, index)` (FIRE-009), open, and for an
+    /// effect at attempt 0 with the handler, attempt limit and lease duration of its spec; the journal has the record
+    /// with `seq = version + 1`, and the instance has version `version + 1`. Of FIRE-002 the instance data are
+    /// missing still.
     ///
     /// Fails, in this order: `NoInstance`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
-    /// `effects` does not have one spec per effect request or a spec has attempt limit 0; `OutOfRange` if a
+    /// `fire.effects` does not have one spec per effect request or a spec has attempt limit 0; `OutOfRange` if a
     /// deadline, a lease duration or the new version is above `MAX_STORED`.
-    fn fire(
-        &mut self,
-        net: &Net,
-        id: InstanceId,
-        version: Version,
-        t: usize,
-        binding: Binding,
-        effects: &[EffectSpec],
-    ) -> Result<Commit, StoreError>;
+    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError>;
 
     /// Writes the lease of the next attempt of the effect in entry `entry` (STORE-009): moves the entry from attempt
-    /// `attempt` to `attempt + 1`, with the lease expiring at `expiry`, if the entry is open, still has attempt
-    /// `attempt`, and `attempt` is below its attempt limit. It changes neither the marking nor the version and appends
-    /// no journal record. Returns the updated entry.
+    /// `attempt` to `attempt + 1`, with the lease expiring at `now` plus the lease duration of the entry, if the entry
+    /// is open, still has attempt `attempt`, and `attempt` is below its attempt limit (CONC-008). It changes neither
+    /// the marking nor the version and appends no journal record. Returns the updated entry.
     ///
-    /// Fails, in this order: `OutOfRange` if `expiry` is above `MAX_STORED`; `NoEntry`; `WrongKind` for a timer;
+    /// Fails, in this order: `OutOfRange` if `now` is above `MAX_STORED`; `NoEntry`; `WrongKind` for a timer;
     /// `EntryClosed`; `StaleAttempt` if the entry has another attempt; `AttemptLimit` if `attempt` is the attempt
-    /// limit.
+    /// limit; `OutOfRange` if the expiry is above `MAX_STORED`.
     fn lease(
         &mut self,
         entry: OutboxId,
         attempt: Attempt,
-        expiry: Timestamp,
+        now: Timestamp,
     ) -> Result<OutboxEntry, StoreError>;
 
     /// Accepts the token `answer` for outbox entry `entry` (STORE-010, FIRE-007): writes the token into the result
@@ -279,8 +281,8 @@ pub trait Store {
     /// current attempt when it is the last one.
     ///
     /// Fails, in this order: `OutOfRange` if `time` is above `MAX_STORED`; `NoEntry`; `WrongKind` if the answer does
-    /// not fit the kind of the entry; `EntryClosed` (a duplicate); `StaleAttempt` if the attempt is not the current
-    /// one or is 0; `AttemptLimit` for a failure before the last attempt; `WrongNet`; `IdsExhausted` if the token
+    /// not fit the kind of the entry; `EntryClosed` (a duplicate); `NoAttempt` if the effect has no lease yet;
+    /// `StaleAttempt` if the attempt is not the current one; `AttemptLimit` for a failure before the last attempt; `WrongNet`; `IdsExhausted` if the token
     /// needs an id above `Id::MAX`; `OutOfRange` if the new id or the new version is above `MAX_STORED`.
     fn answer(
         &mut self,
@@ -329,6 +331,8 @@ pub enum StoreError {
         expected: Attempt,
         actual: Attempt,
     },
+    /// An answer for an effect that has no attempt yet. STORE-010
+    NoAttempt(OutboxId),
     /// A lease beyond the attempt limit, or a failure before the last attempt. CONC-008
     AttemptLimit(OutboxId),
     /// The stored data violate an invariant of the store.
@@ -342,7 +346,7 @@ pub enum StoreError {
     /// Another store holds the lock on this database.
     Locked(PathBuf),
     /// A commit or a sync failed. Whether the write took effect is unknown, and the store has stopped. STORE-005
-    Commit(rusqlite::Error),
+    CommitFailed(rusqlite::Error),
     /// An earlier commit failed; the store accepts no further calls. STORE-005
     Stopped,
     Io(std::io::Error),
@@ -374,9 +378,11 @@ impl fmt::Display for StoreError {
                 f,
                 "stale attempt: expected {expected}, the effect has {actual}"
             ),
-            StoreError::AttemptLimit(e) => {
-                write!(f, "outbox entry {e} is not at the fitting attempt limit")
-            }
+            StoreError::NoAttempt(e) => write!(f, "outbox entry {e} has no attempt yet"),
+            StoreError::AttemptLimit(e) => write!(
+                f,
+                "outbox entry {e}: a lease beyond the attempt limit or a failure before it"
+            ),
             StoreError::Corrupt(what) => write!(f, "corrupt store: {what}"),
             StoreError::Profile {
                 pragma,
@@ -387,7 +393,7 @@ impl fmt::Display for StoreError {
                 "pragma {pragma} is {actual}, the profile requires {expected}"
             ),
             StoreError::Locked(path) => write!(f, "{} is locked by another store", path.display()),
-            StoreError::Commit(e) => write!(f, "commit failed, the store stopped: {e}"),
+            StoreError::CommitFailed(e) => write!(f, "commit failed, the store stopped: {e}"),
             StoreError::Stopped => write!(f, "the store stopped after a failed commit"),
             StoreError::Io(e) => write!(f, "i/o error: {e}"),
             StoreError::Sqlite(e) => write!(f, "sqlite error: {e}"),
@@ -449,155 +455,6 @@ pub(crate) fn check_stored(v: u64) -> Result<(), StoreError> {
     to_stored(v).map(|_| ())
 }
 
-// ---- Rules shared by both stores ----
-//
-// The functions below decide what a write does; both stores apply them, the model store to its maps and the SQLite
-// store inside its transaction, where conditional updates enforce them once more. Sharing them keeps the two stores
-// from drifting apart on the rules, which are checked by the unit tests below; the differential tests then check what
-// each store adds: persistence, encoding, atomicity and the rules applied to the stored data.
-
-/// The outbox entries that a firing of instance `id`, producing version `position`, creates from its outputs: one per
-/// output, open, effects at attempt 0. `effects` holds one spec per effect output, in order.
-pub(crate) fn new_entries(
-    id: InstanceId,
-    position: Version,
-    outputs: &[Output],
-    effects: &[EffectSpec],
-) -> Result<Vec<OutboxEntry>, StoreError> {
-    let wanted = outputs
-        .iter()
-        .filter(|o| matches!(o, Output::Effect { .. }))
-        .count();
-    if wanted != effects.len() || effects.iter().any(|s| s.attempt_limit == 0) {
-        return Err(StoreError::WrongEffects);
-    }
-    let mut specs = effects.iter();
-    let mut entries = Vec::with_capacity(outputs.len());
-    for o in outputs {
-        let (index, kind) = match *o {
-            Output::Effect {
-                index,
-                result,
-                failure,
-            } => {
-                let spec = specs.next().ok_or(StoreError::WrongEffects)?;
-                check_stored(spec.lease_duration)?;
-                (
-                    index,
-                    EntryKind::Effect(Effect {
-                        handler: spec.handler.clone(),
-                        result,
-                        failure,
-                        attempt_limit: spec.attempt_limit,
-                        lease_duration: spec.lease_duration,
-                        attempt: 0,
-                        expiry: None,
-                    }),
-                )
-            }
-            Output::Timer {
-                index,
-                place,
-                deadline,
-            } => {
-                check_stored(deadline)?;
-                (index, EntryKind::Timer { place, deadline })
-            }
-        };
-        entries.push(OutboxEntry {
-            id: OutboxId {
-                instance: id,
-                position,
-                index,
-            },
-            state: EntryState::Open,
-            kind,
-        });
-    }
-    Ok(entries)
-}
-
-impl OutboxEntry {
-    /// The entry after a lease of attempt `attempt + 1` expiring at `expiry` (STORE-009), or why there is none. The
-    /// caller checks the range of `expiry` and the existence of the entry first.
-    pub(crate) fn leased(
-        &self,
-        attempt: Attempt,
-        expiry: Timestamp,
-    ) -> Result<OutboxEntry, StoreError> {
-        let EntryKind::Effect(effect) = &self.kind else {
-            return Err(StoreError::WrongKind(self.id));
-        };
-        if self.state != EntryState::Open {
-            return Err(StoreError::EntryClosed(self.id));
-        }
-        if effect.attempt != attempt {
-            return Err(StoreError::StaleAttempt {
-                expected: attempt,
-                actual: effect.attempt,
-            });
-        }
-        if attempt >= effect.attempt_limit {
-            return Err(StoreError::AttemptLimit(self.id));
-        }
-        Ok(OutboxEntry {
-            kind: EntryKind::Effect(Effect {
-                attempt: attempt + 1,
-                expiry: Some(expiry),
-                ..effect.clone()
-            }),
-            ..self.clone()
-        })
-    }
-
-    /// Where `answer` puts its token, with which timestamp, and with which outcome it closes the entry (STORE-010), or
-    /// why it is refused. The caller checks the range of the time and the existence of the entry first.
-    pub(crate) fn answered_by(
-        &self,
-        answer: Answer,
-    ) -> Result<(usize, Timestamp, Outcome), StoreError> {
-        match (&self.kind, answer) {
-            (EntryKind::Timer { place, deadline }, Answer::Timer) => {
-                self.check_open()?;
-                Ok((*place, *deadline, Outcome::Fired))
-            }
-            (EntryKind::Effect(effect), Answer::Result { attempt, time })
-            | (EntryKind::Effect(effect), Answer::Failure { attempt, time }) => {
-                self.check_open()?;
-                if attempt == 0 || attempt != effect.attempt {
-                    return Err(StoreError::StaleAttempt {
-                        expected: attempt,
-                        actual: effect.attempt,
-                    });
-                }
-                if matches!(answer, Answer::Result { .. }) {
-                    Ok((effect.result, time, Outcome::Result))
-                } else if attempt == effect.attempt_limit {
-                    Ok((effect.failure, time, Outcome::Failed))
-                } else {
-                    Err(StoreError::AttemptLimit(self.id))
-                }
-            }
-            _ => Err(StoreError::WrongKind(self.id)),
-        }
-    }
-
-    fn check_open(&self) -> Result<(), StoreError> {
-        match self.state {
-            EntryState::Open => Ok(()),
-            EntryState::Closed(_) => Err(StoreError::EntryClosed(self.id)),
-        }
-    }
-}
-
-/// The time an answer names, if any; both stores check it against the stored range before anything else.
-pub(crate) fn answer_time(answer: Answer) -> Option<Timestamp> {
-    match answer {
-        Answer::Result { time, .. } | Answer::Failure { time, .. } => Some(time),
-        Answer::Timer => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,115 +489,5 @@ mod tests {
         ] {
             assert_eq!(text.parse::<OutboxId>(), Err(ParseOutboxIdError), "{text}");
         }
-    }
-
-    fn effect(attempt: Attempt, limit: Attempt, state: EntryState) -> OutboxEntry {
-        OutboxEntry {
-            id: OutboxId {
-                instance: 1,
-                position: 1,
-                index: 0,
-            },
-            state,
-            kind: EntryKind::Effect(Effect {
-                handler: "h".to_string(),
-                result: 1,
-                failure: 2,
-                attempt_limit: limit,
-                lease_duration: 10,
-                attempt,
-                expiry: if attempt == 0 { None } else { Some(5) },
-            }),
-        }
-    }
-
-    fn timer(state: EntryState) -> OutboxEntry {
-        OutboxEntry {
-            kind: EntryKind::Timer {
-                place: 3,
-                deadline: 7,
-            },
-            ..effect(0, 1, state)
-        }
-    }
-
-    // STORE-009, CONC-008: a lease moves an open effect from attempt n to n + 1 below the limit, and nothing else.
-    #[test]
-    fn a_lease_needs_an_open_effect_at_its_attempt_below_the_limit() {
-        let open = effect(1, 2, EntryState::Open);
-        let EntryKind::Effect(leased) = open.leased(1, 99).unwrap().kind else {
-            panic!("an effect");
-        };
-        assert_eq!((leased.attempt, leased.expiry), (2, Some(99)));
-        assert!(matches!(
-            open.leased(0, 99),
-            Err(StoreError::StaleAttempt {
-                expected: 0,
-                actual: 1
-            })
-        ));
-        assert!(matches!(
-            effect(2, 2, EntryState::Open).leased(2, 99),
-            Err(StoreError::AttemptLimit(_))
-        ));
-        assert!(matches!(
-            effect(1, 2, EntryState::Closed(Outcome::Result)).leased(1, 99),
-            Err(StoreError::EntryClosed(_))
-        ));
-        assert!(matches!(
-            timer(EntryState::Open).leased(0, 99),
-            Err(StoreError::WrongKind(_))
-        ));
-    }
-
-    // STORE-010, FIRE-007, FIRE-011: only an open entry and its current attempt are answered; a failure only at the
-    // last attempt; a timer token carries the deadline.
-    #[test]
-    fn an_answer_needs_an_open_entry_and_the_current_attempt() {
-        let open = effect(1, 2, EntryState::Open);
-        let result = |attempt| Answer::Result { attempt, time: 4 };
-        let failure = |attempt| Answer::Failure { attempt, time: 4 };
-        assert_eq!(
-            open.answered_by(result(1)).unwrap(),
-            (1, 4, Outcome::Result)
-        );
-        assert!(matches!(
-            open.answered_by(result(2)),
-            Err(StoreError::StaleAttempt { .. })
-        ));
-        assert!(matches!(
-            effect(0, 2, EntryState::Open).answered_by(result(0)),
-            Err(StoreError::StaleAttempt { .. })
-        ));
-        assert!(matches!(
-            open.answered_by(failure(1)),
-            Err(StoreError::AttemptLimit(_))
-        ));
-        assert_eq!(
-            effect(2, 2, EntryState::Open)
-                .answered_by(failure(2))
-                .unwrap(),
-            (2, 4, Outcome::Failed)
-        );
-        assert!(matches!(
-            effect(1, 2, EntryState::Closed(Outcome::Result)).answered_by(result(1)),
-            Err(StoreError::EntryClosed(_))
-        ));
-        assert!(matches!(
-            open.answered_by(Answer::Timer),
-            Err(StoreError::WrongKind(_))
-        ));
-        assert_eq!(
-            timer(EntryState::Open).answered_by(Answer::Timer).unwrap(),
-            (3, 7, Outcome::Fired)
-        );
-        assert!(matches!(
-            timer(EntryState::Open).answered_by(result(1)),
-            Err(StoreError::WrongKind(_))
-        ));
-        assert!(matches!(
-            timer(EntryState::Closed(Outcome::Fired)).answered_by(Answer::Timer),
-            Err(StoreError::EntryClosed(_))
-        ));
     }
 }

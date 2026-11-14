@@ -7,8 +7,8 @@
 //! FIRE-002, STORE-003), the lease of an attempt (STORE-009), or the token that answers an outbox entry
 //! (STORE-010).
 //!
-//! - `store`: the store interface, its types and the rules both stores apply;
-//! - `sqlite`: the SQLite store;
+//! - `store`: the store interface and its types;
+//! - `sqlite`: the SQLite store and its rules for outbox entries;
 //! - `profile`: the durability profiles and the one place that opens connections;
 //! - `model`: the model store;
 //! - `fault`: fault injection at the store interface;
@@ -26,6 +26,6 @@ pub use model::ModelStore;
 pub use profile::Profile;
 pub use sqlite::SqliteStore;
 pub use store::{
-    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, Instance,
-    InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
+    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
+    Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
 };

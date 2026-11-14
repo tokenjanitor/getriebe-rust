@@ -19,7 +19,7 @@ names is checked in review.
 | CONC-005 | concurrency.md | open | - |
 | CONC-006 | concurrency.md | open | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-007 | concurrency.md | open | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
-| CONC-008 | concurrency.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/src/store.rs, models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
+| CONC-008 | concurrency.md | open | crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-009 | concurrency.md | open | models/quint/protocol.qnt::quiescent |
 | CONC-010 | concurrency.md | open | models/quint/protocol.qnt::EffectHandedOutBeforeFailure |
 | TIME-001 | concurrency.md | open | models/quint/protocol.qnt::TimerNotEarly |
@@ -31,11 +31,11 @@ names is checked in review.
 | FIRE-004 | firing.md | tested | crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/proofs.rs::lemma_replay_extends_inbox, crates/statur-core/src/proofs.rs::lemma_replay_is_marking, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::ReplayEqualsMarking |
 | FIRE-005 | firing.md | tested | crates/statur-store/tests/crash.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::NoCommittedFiringLost, models/quint/protocol.qnt::NothingUncommittedVisible |
 | FIRE-006 | firing.md | open | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::OutboxEntryRecoverable, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/protocol.qnt::EventuallyResolved |
-| FIRE-007 | firing.md | open | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/src/store.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
+| FIRE-007 | firing.md | open | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-008 | firing.md | open | models/quint/protocol.qnt::CompleteMeansQuiet |
 | FIRE-009 | firing.md | tested | crates/statur-store/src/store.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-010 | firing.md | open | - |
-| FIRE-011 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/src/store.rs |
+| FIRE-011 | firing.md | open | crates/statur-store/tests/driver.rs |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs |
@@ -44,8 +44,8 @@ names is checked in review.
 | STORE-006 | firing.md | assumed | crates/statur-store/tests/profile.rs |
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |
-| STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/store.rs |
-| STORE-010 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/store.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
+| STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
+| STORE-010 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
 | DATA-001 | data.md | open | - |
 | DATA-002 | data.md | open | - |
 | DATA-003 | data.md | open | - |
@@ -57,7 +57,7 @@ names is checked in review.
 | NET-005 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
 | NET-006 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_spares_inbox, crates/statur-core/src/net.rs::Net::new, crates/statur-core/tests/net.rs |
 | NET-007 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_outputs, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
-| NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-store/tests/driver.rs |
+| NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
 | NET-009 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
 | TRANS-001 | translation.md | open | - |
 | TRANS-002 | translation.md | open | - |

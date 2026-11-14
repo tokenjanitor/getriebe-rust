@@ -6,15 +6,15 @@
 //! and that recovery after a restart is correct either way.
 
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, EffectSpec, Instance, InstanceId, OutboxEntry, OutboxId,
-    Record, Store, StoreError, Version,
+    Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, OutboxEntry, OutboxId,
+    Record, Store, StoreError,
 };
 use rusqlite::ffi;
-use statur_core::net::{Binding, Net, Timestamp};
+use statur_core::net::{Net, Timestamp};
 
 /// What the failed write reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
+pub enum Kind {
     /// The commit failed (`SQLITE_IOERR`).
     Commit,
     /// The sync of the commit failed (`SQLITE_IOERR_FSYNC`).
@@ -23,42 +23,47 @@ pub enum Error {
 
 /// What the failed write did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// The write took effect: it is in the inner store, and will be found after a restart.
+pub enum Durability {
+    /// The write was passed on to the inner store: if the inner store accepted it, it is there and will be found
+    /// after a restart.
     Durable,
     /// The write did not take effect: the inner store never saw it.
     Lost,
 }
 
-/// A fault: which write fails (counted from 1, over `create`, `fire`, `lease` and `answer`), how, and with which
-/// outcome.
+/// A fault: how the write fails, and what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault {
-    pub write: u64,
-    pub error: Error,
-    pub outcome: Outcome,
+    pub kind: Kind,
+    pub durability: Durability,
 }
 
-/// A store that passes every call to `inner` until the write named by its fault. That write fails with
-/// `StoreError::Commit`, after it was passed on (`Durable`) or without it (`Lost`); from then on every call fails with
-/// `StoreError::Stopped`. Reads do not count as writes and never fail by injection.
+/// A store that passes every call to `inner` until a fault is armed with `fail_next`. The next write (`create`,
+/// `fire`, `lease` or `answer`) then fails with `StoreError::CommitFailed`, after it was passed on (`Durable`) or
+/// without it (`Lost`); from then on every call fails with `StoreError::Stopped`. Reads never fail by injection.
+///
+/// To produce a durable outcome that changed something, arm the fault only for a write the inner store will accept;
+/// a write the inner store refuses commits nothing, whatever the fault says.
 #[derive(Debug)]
 pub struct Faulty<S> {
     inner: S,
-    fault: Option<Fault>,
-    writes: u64,
+    armed: Option<Fault>,
     stopped: bool,
 }
 
 impl<S: Store> Faulty<S> {
-    /// Wraps `inner`; `fault` names the write that fails, or `None` for no fault.
-    pub fn new(inner: S, fault: Option<Fault>) -> Faulty<S> {
+    /// Wraps `inner`, with no fault armed.
+    pub fn new(inner: S) -> Faulty<S> {
         Faulty {
             inner,
-            fault,
-            writes: 0,
+            armed: None,
             stopped: false,
         }
+    }
+
+    /// Arms `fault` for the next write.
+    pub fn fail_next(&mut self, fault: Fault) {
+        self.armed = Some(fault);
     }
 
     /// Whether the fault has happened.
@@ -85,27 +90,25 @@ impl<S: Store> Faulty<S> {
         call: impl FnOnce(&mut S) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.running()?;
-        self.writes += 1;
-        match self.fault {
-            Some(fault) if fault.write == self.writes => {
-                if fault.outcome == Outcome::Durable {
-                    // The write's own result is lost with the reply; a write the inner store refused committed
-                    // nothing, which is one of the outcomes the caller must expect anyway.
+        match self.armed.take() {
+            Some(fault) => {
+                if fault.durability == Durability::Durable {
+                    // The reply is lost with the error.
                     let _ = call(&mut self.inner);
                 }
                 self.stopped = true;
-                Err(StoreError::Commit(injected(fault.error)))
+                Err(StoreError::CommitFailed(injected(fault.kind)))
             }
-            _ => call(&mut self.inner),
+            None => call(&mut self.inner),
         }
     }
 }
 
 /// The SQLite error that a real failure of this kind reports.
-fn injected(error: Error) -> rusqlite::Error {
-    let code = match error {
-        Error::Commit => ffi::SQLITE_IOERR,
-        Error::Sync => ffi::SQLITE_IOERR_FSYNC,
+fn injected(kind: Kind) -> rusqlite::Error {
+    let code = match kind {
+        Kind::Commit => ffi::SQLITE_IOERR,
+        Kind::Sync => ffi::SQLITE_IOERR_FSYNC,
     };
     rusqlite::Error::SqliteFailure(ffi::Error::new(code), Some("injected fault".to_string()))
 }
@@ -135,25 +138,17 @@ impl<S: Store> Store for Faulty<S> {
         self.inner.journal(id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        id: InstanceId,
-        version: Version,
-        t: usize,
-        binding: Binding,
-        effects: &[EffectSpec],
-    ) -> Result<Commit, StoreError> {
-        self.write(|s| s.fire(net, id, version, t, binding, effects))
+    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+        self.write(|s| s.fire(net, id, fire))
     }
 
     fn lease(
         &mut self,
         entry: OutboxId,
         attempt: Attempt,
-        expiry: Timestamp,
+        now: Timestamp,
     ) -> Result<OutboxEntry, StoreError> {
-        self.write(|s| s.lease(entry, attempt, expiry))
+        self.write(|s| s.lease(entry, attempt, now))
     }
 
     fn answer(
@@ -182,33 +177,23 @@ mod tests {
     use crate::ModelStore;
     use statur_core::example;
 
-    fn faulty(write: u64, error: Error, outcome: Outcome) -> Faulty<ModelStore> {
-        Faulty::new(
-            ModelStore::new(),
-            Some(Fault {
-                write,
-                error,
-                outcome,
-            }),
-        )
-    }
-
-    // STORE-005: the chosen write fails with a commit error of the chosen kind, takes effect only for the durable
-    // outcome, and every later call fails with `Stopped`.
+    // STORE-005: the armed write fails with a commit error of the chosen kind, takes effect only when durable, and
+    // every later call fails with `Stopped`.
     #[test]
-    fn the_chosen_write_fails_and_the_store_stops() {
+    fn the_armed_write_fails_and_the_store_stops() {
         let net = example::net();
-        for (error, code) in [
-            (Error::Commit, ffi::SQLITE_IOERR),
-            (Error::Sync, ffi::SQLITE_IOERR_FSYNC),
+        for (kind, code) in [
+            (Kind::Commit, ffi::SQLITE_IOERR),
+            (Kind::Sync, ffi::SQLITE_IOERR_FSYNC),
         ] {
-            for outcome in [Outcome::Durable, Outcome::Lost] {
-                let mut store = faulty(2, error, outcome);
+            for durability in [Durability::Durable, Durability::Lost] {
+                let mut store = Faulty::new(ModelStore::new());
                 store.create(&net, &example::initial_counts(), 0).unwrap();
+                store.fail_next(Fault { kind, durability });
                 assert_eq!(store.instances().unwrap(), vec![1]);
                 assert!(!store.stopped());
                 match store.create(&net, &example::initial_counts(), 0) {
-                    Err(StoreError::Commit(rusqlite::Error::SqliteFailure(e, _))) => {
+                    Err(StoreError::CommitFailed(rusqlite::Error::SqliteFailure(e, _))) => {
                         assert_eq!(e.extended_code, code)
                     }
                     other => panic!("expected an injected commit error, got {other:?}"),
@@ -221,20 +206,20 @@ mod tests {
                     store.create(&net, &example::initial_counts(), 0),
                     Err(StoreError::Stopped)
                 ));
-                let expected = match outcome {
-                    Outcome::Durable => vec![1, 2],
-                    Outcome::Lost => vec![1],
+                let expected = match durability {
+                    Durability::Durable => vec![1, 2],
+                    Durability::Lost => vec![1],
                 };
                 assert_eq!(store.into_inner().instances().unwrap(), expected);
             }
         }
     }
 
-    // Without a fault the wrapper only passes calls on.
+    // Without an armed fault the wrapper only passes calls on.
     #[test]
     fn without_a_fault_every_call_passes() {
         let net = example::net();
-        let mut store = Faulty::new(ModelStore::new(), None);
+        let mut store = Faulty::new(ModelStore::new());
         for _ in 0..3 {
             store.create(&net, &example::initial_counts(), 0).unwrap();
         }

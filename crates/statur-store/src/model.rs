@@ -1,30 +1,42 @@
 //! The model store: process instances in memory, the oracle of the differential and crash tests.
 //!
-//! It shares nothing with the SQLite store but the net core and the store interface, including the rules of the
-//! interface (`new_entries`, `OutboxEntry::leased`, `OutboxEntry::answered_by`): no SQL, no encoding, no
-//! transactions. A write either replaces entries of its maps after every check has passed, or changes nothing, which
-//! makes atomicity and the version check evident.
+//! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
+//! transactions, and its own reading of the rules for outbox entries, leases and answers. A write checks everything
+//! first and then replaces entries of its maps, or changes nothing, which makes atomicity and the version check
+//! evident.
 //!
 //! Both stores fire through the proven net core (`Marking::fire`, `Marking::write_inbox`), so the differential tests
 //! check what the stores add: persistence, encoding, the version check, the conditions of leases and answers, and
 //! atomicity, not the firing rule itself.
 
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, EffectSpec, EntryState, Instance, InstanceId, MAX_STORED,
-    OutboxEntry, OutboxId, Record, Store, StoreError, Version, answer_time, new_entries,
+    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
+    Instance, InstanceId, MAX_STORED, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
 };
-use statur_core::net::{Binding, Id, Marking, Net, Timestamp, Token};
+use statur_core::net::{Id, Marking, Net, Output, Timestamp, Token};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ModelStore {
     instances: BTreeMap<InstanceId, Entry>,
     outbox: BTreeMap<OutboxId, OutboxEntry>,
+    /// The id of the next instance; ids are never reused.
+    next_instance: InstanceId,
 }
 
-#[derive(Debug)]
+impl Default for ModelStore {
+    fn default() -> ModelStore {
+        ModelStore {
+            instances: BTreeMap::new(),
+            outbox: BTreeMap::new(),
+            next_instance: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Entry {
-    version: Version,
+    version: u64,
     counts: Vec<usize>,
     tokens: Vec<Token>,
     start: Timestamp,
@@ -60,11 +72,11 @@ impl Entry {
 
 /// Checks that `v` (an id bound, a version, a duration or a timestamp) fits the range of the embedded store, so that
 /// both stores accept the same inputs.
-fn check_storable(v: u64) -> Result<(), StoreError> {
+fn storable(v: u64) -> Result<u64, StoreError> {
     if v > MAX_STORED {
         Err(StoreError::OutOfRange)
     } else {
-        Ok(())
+        Ok(v)
     }
 }
 
@@ -76,9 +88,10 @@ impl Store for ModelStore {
         start: Timestamp,
     ) -> Result<InstanceId, StoreError> {
         let marking = Marking::initial(net, counts, start)?;
-        check_storable(marking.next_id())?;
-        check_storable(start)?;
-        let id = self.instances.keys().next_back().map_or(1, |last| last + 1);
+        storable(marking.next_id())?;
+        storable(start)?;
+        let id = self.next_instance;
+        self.next_instance += 1;
         self.instances.insert(
             id,
             Entry {
@@ -113,57 +126,95 @@ impl Store for ModelStore {
         Ok(self.entry(id)?.journal.clone())
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        id: InstanceId,
-        version: Version,
-        t: usize,
-        binding: Binding,
-        effects: &[EffectSpec],
-    ) -> Result<Commit, StoreError> {
+    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
         let e = self.entry(id)?;
-        if e.version != version {
+        if e.version != fire.version {
             return Err(StoreError::Stale {
-                expected: version,
+                expected: fire.version,
                 actual: e.version,
             });
         }
         let mut marking = e.marking(net)?;
-        let firing = marking.fire(net, t, binding.clone())?;
-        check_storable(marking.next_id())?;
-        let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let entries = new_entries(id, new_version, &firing.outputs, effects)?;
-        check_storable(new_version)?;
-        for entry in &entries {
-            if self.outbox.contains_key(&entry.id) {
-                return Err(StoreError::Corrupt(format!(
-                    "outbox entry {} exists already",
-                    entry.id
-                )));
-            }
+        let firing = marking.fire(net, fire.transition, fire.binding.clone())?;
+        storable(marking.next_id())?;
+        let position = fire.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
+        // One spec per effect output, in order, each with at least one attempt.
+        let effect_outputs = firing
+            .outputs
+            .iter()
+            .filter(|o| matches!(o, Output::Effect { .. }));
+        if effect_outputs.count() != fire.effects.len()
+            || fire.effects.iter().any(|s| s.attempt_limit < 1)
+        {
+            return Err(StoreError::WrongEffects);
         }
+        let mut specs: std::slice::Iter<'_, EffectSpec> = fire.effects.iter();
+        let mut created = Vec::new();
+        for output in &firing.outputs {
+            let (index, kind) = match output {
+                Output::Timer {
+                    index,
+                    place,
+                    deadline,
+                } => (
+                    *index,
+                    EntryKind::Timer {
+                        place: *place,
+                        deadline: storable(*deadline)?,
+                    },
+                ),
+                Output::Effect {
+                    index,
+                    result,
+                    failure,
+                } => {
+                    let spec = specs.next().ok_or(StoreError::WrongEffects)?;
+                    (
+                        *index,
+                        EntryKind::Effect(Effect {
+                            handler: spec.handler.clone(),
+                            result_place: *result,
+                            failure_place: *failure,
+                            attempt_limit: spec.attempt_limit,
+                            lease_duration: storable(spec.lease_duration)?,
+                            attempt: 0,
+                            expiry: None,
+                        }),
+                    )
+                }
+            };
+            created.push(OutboxEntry {
+                id: OutboxId {
+                    instance: id,
+                    position,
+                    index,
+                },
+                state: EntryState::Open,
+                kind,
+            });
+        }
+        storable(position)?;
         let e = self
             .instances
             .get_mut(&id)
             .ok_or(StoreError::NoInstance(id))?;
-        e.version = new_version;
+        e.version = position;
         e.tokens = marking.token_slice().to_vec();
         e.next = marking.next_id();
-        for k in binding.consumed.iter().flatten() {
+        for k in fire.binding.consumed.iter().flatten() {
             e.answers.remove(k);
         }
         e.journal.push(Record::Fire {
-            transition: t,
-            binding,
+            transition: fire.transition,
+            binding: fire.binding.clone(),
         });
-        for entry in &entries {
+        for entry in &created {
             self.outbox.insert(entry.id, entry.clone());
         }
         Ok(Commit {
-            version: new_version,
+            version: position,
             firing,
-            entries,
+            entries: created,
         })
     }
 
@@ -171,12 +222,35 @@ impl Store for ModelStore {
         &mut self,
         entry: OutboxId,
         attempt: Attempt,
-        expiry: Timestamp,
+        now: Timestamp,
     ) -> Result<OutboxEntry, StoreError> {
-        check_storable(expiry)?;
-        let leased = self.outbox_entry(entry)?.leased(attempt, expiry)?;
-        self.outbox.insert(entry, leased.clone());
-        Ok(leased)
+        storable(now)?;
+        let current = self.outbox_entry(entry)?;
+        let mut updated = current.clone();
+        let EntryKind::Effect(effect) = &mut updated.kind else {
+            return Err(StoreError::WrongKind(entry));
+        };
+        match (current.state, effect.attempt) {
+            (EntryState::Closed(_), _) => return Err(StoreError::EntryClosed(entry)),
+            (EntryState::Open, a) if a != attempt => {
+                return Err(StoreError::StaleAttempt {
+                    expected: attempt,
+                    actual: a,
+                });
+            }
+            (EntryState::Open, a) if a == effect.attempt_limit => {
+                return Err(StoreError::AttemptLimit(entry));
+            }
+            (EntryState::Open, _) => {}
+        }
+        let expiry = storable(
+            now.checked_add(effect.lease_duration)
+                .ok_or(StoreError::OutOfRange)?,
+        )?;
+        effect.attempt += 1;
+        effect.expiry = Some(expiry);
+        self.outbox.insert(entry, updated.clone());
+        Ok(updated)
     }
 
     fn answer(
@@ -185,24 +259,56 @@ impl Store for ModelStore {
         entry: OutboxId,
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
-        if let Some(time) = answer_time(answer) {
-            check_storable(time)?;
+        let given = match answer {
+            Answer::Result { attempt, time } => Some((attempt, time, Outcome::Result)),
+            Answer::Failure { attempt, time } => Some((attempt, time, Outcome::Failed)),
+            Answer::Timer => None,
+        };
+        if let Some((_, time, _)) = given {
+            storable(time)?;
         }
-        let open = self.outbox_entry(entry)?;
-        let (place, time, outcome) = open.answered_by(answer)?;
+        let current = self.outbox_entry(entry)?;
+        let (place, time, outcome) = match (&current.kind, given) {
+            (EntryKind::Timer { place, deadline }, None) => (*place, *deadline, Outcome::Fired),
+            (EntryKind::Effect(effect), Some((_, time, outcome))) => {
+                let place = if outcome == Outcome::Result {
+                    effect.result_place
+                } else {
+                    effect.failure_place
+                };
+                (place, time, outcome)
+            }
+            _ => return Err(StoreError::WrongKind(entry)),
+        };
+        if current.state != EntryState::Open {
+            return Err(StoreError::EntryClosed(entry));
+        }
+        if let (EntryKind::Effect(effect), Some((attempt, _, _))) = (&current.kind, given) {
+            if effect.attempt == 0 {
+                return Err(StoreError::NoAttempt(entry));
+            }
+            if effect.attempt != attempt {
+                return Err(StoreError::StaleAttempt {
+                    expected: attempt,
+                    actual: effect.attempt,
+                });
+            }
+            if outcome == Outcome::Failed && attempt != effect.attempt_limit {
+                return Err(StoreError::AttemptLimit(entry));
+            }
+        }
         let e = self.entry(entry.instance)?;
         let mut marking = e.marking(net)?;
         let write = marking.write_inbox(net, place, time)?;
-        check_storable(marking.next_id())?;
-        let new_version = e.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        check_storable(new_version)?;
-        let mut closed = open.clone();
+        storable(marking.next_id())?;
+        let version = storable(e.version.checked_add(1).ok_or(StoreError::OutOfRange)?)?;
+        let mut closed = current.clone();
         closed.state = EntryState::Closed(outcome);
         let e = self
             .instances
             .get_mut(&entry.instance)
             .ok_or(StoreError::NoInstance(entry.instance))?;
-        e.version = new_version;
+        e.version = version;
         e.tokens = marking.token_slice().to_vec();
         e.next = marking.next_id();
         e.answers.insert(write.token.id, entry);
@@ -213,7 +319,7 @@ impl Store for ModelStore {
         });
         self.outbox.insert(entry, closed);
         Ok(Accepted {
-            version: new_version,
+            version,
             token: write.token,
         })
     }
@@ -257,9 +363,14 @@ mod tests {
         }];
         e.next = MAX_STORED;
         let m = store.load(&net, id).unwrap().marking;
-        let b = m.lowest_binding(&net, 0).unwrap();
+        let fire = FireArgs {
+            version: 0,
+            transition: 0,
+            binding: m.lowest_binding(&net, 0).unwrap(),
+            effects: vec![],
+        };
         assert!(matches!(
-            store.fire(&net, id, 0, 0, b, &[]),
+            store.fire(&net, id, &fire),
             Err(StoreError::OutOfRange)
         ));
         assert_eq!(store.load(&net, id).unwrap().version, 0);

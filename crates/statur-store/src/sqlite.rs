@@ -2,14 +2,14 @@
 
 use crate::profile::{self, Profile};
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, Instance,
-    InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version, answer_time,
-    canonical, check_stored, new_entries, to_stored,
+    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
+    Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
+    canonical, check_stored, to_stored,
 };
 use rusqlite::{
     Connection, OptionalExtension, Row as SqlRow, Transaction, TransactionBehavior, params,
 };
-use statur_core::net::{Binding, Id, Marking, Net, Timestamp, Token};
+use statur_core::net::{Binding, Id, Marking, Net, Output, Timestamp, Token};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
@@ -31,7 +31,7 @@ const SCHEMA_VERSION: i64 = 3;
 ///   current lease. The partial index `outbox_open` serves the outbox scan.
 const SCHEMA: &str = "
 CREATE TABLE instance (
-    id INTEGER PRIMARY KEY CHECK (id >= 1),
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1),
     version INTEGER NOT NULL CHECK (version >= 0),
     counts TEXT NOT NULL,
     next_id INTEGER NOT NULL CHECK (next_id >= 0),
@@ -91,7 +91,8 @@ CREATE TABLE outbox (
         ELSE state IN ('open', 'result', 'failed') AND place IS NULL AND deadline IS NULL
             AND handler IS NOT NULL AND result_place IS NOT NULL AND failure_place IS NOT NULL
             AND attempt_limit IS NOT NULL AND lease_duration IS NOT NULL AND attempt IS NOT NULL
-            AND (attempt = 0) = (expiry IS NULL)
+            AND (attempt = 0) = (expiry IS NULL) AND result_place <> failure_place
+            AND (state <> 'result' OR attempt >= 1) AND (state <> 'failed' OR attempt = attempt_limit)
     END)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX outbox_open ON outbox (instance, position, idx) WHERE state = 'open';
@@ -180,7 +181,7 @@ impl SqliteStore {
     fn commit(stopped: &mut bool, tx: Transaction<'_>) -> Result<(), StoreError> {
         tx.commit().map_err(|e| {
             *stopped = true;
-            StoreError::Commit(e)
+            StoreError::CommitFailed(e)
         })
     }
 
@@ -243,18 +244,16 @@ impl Store for SqliteStore {
         let marking = Marking::initial(net, counts, start)?;
         check_stored(marking.next_id())?;
         let tx = begin(&mut self.conn)?;
-        let id: i64 = tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM instance", [], |r| {
-            r.get(0)
-        })?;
+        // `AUTOINCREMENT` issues ids in increasing order and never reuses one (FIRE-009).
         tx.execute(
-            "INSERT INTO instance (id, version, counts, next_id, start) VALUES (?1, 0, ?2, ?3, ?4)",
+            "INSERT INTO instance (version, counts, next_id, start) VALUES (0, ?1, ?2, ?3)",
             params![
-                id,
                 encode_counts(counts),
                 to_stored(marking.next_id())?,
                 to_stored(start)?
             ],
         )?;
+        let id = tx.last_insert_rowid();
         insert_tokens(&tx, id, marking.token_slice())?;
         Self::commit(&mut self.stopped, tx)?;
         Ok(id as InstanceId)
@@ -343,15 +342,8 @@ impl Store for SqliteStore {
         Ok(journal)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        id: InstanceId,
-        version: Version,
-        t: usize,
-        binding: Binding,
-        effects: &[EffectSpec],
-    ) -> Result<Commit, StoreError> {
+    fn fire(&mut self, net: &Net, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+        let (version, t) = (fire.version, fire.transition);
         self.running()?;
         // FIRE-001: everything below runs in one write transaction; an early return drops `tx` and rolls it back.
         let tx = begin(&mut self.conn)?;
@@ -364,11 +356,11 @@ impl Store for SqliteStore {
             });
         }
         let (mut marking, _) = read_marking(&tx, net, &row)?;
-        let consumed = binding.clone();
-        let firing = marking.fire(net, t, binding)?;
+        let consumed = &fire.binding;
+        let firing = marking.fire(net, t, consumed.clone())?;
         check_stored(marking.next_id())?;
         let new_version = version.checked_add(1).ok_or(StoreError::OutOfRange)?;
-        let entries = new_entries(id, new_version, &firing.outputs, effects)?;
+        let entries = new_entries(id, new_version, &firing.outputs, &fire.effects)?;
         let stored_version = to_stored(new_version)?;
         let instance = row.stored_id;
         // FIRE-002 without the instance data: consume, produce, journal, outbox, version.
@@ -389,7 +381,7 @@ impl Store for SqliteStore {
                 instance,
                 stored_version,
                 to_stored(t as u64)?,
-                encode_binding(&consumed)
+                encode_binding(consumed)
             ],
         )?;
         for entry in &entries {
@@ -408,13 +400,14 @@ impl Store for SqliteStore {
         &mut self,
         entry: OutboxId,
         attempt: Attempt,
-        expiry: Timestamp,
+        now: Timestamp,
     ) -> Result<OutboxEntry, StoreError> {
         self.running()?;
-        let stored_expiry = to_stored(expiry)?;
+        check_stored(now)?;
         let tx = begin(&mut self.conn)?;
         let current = read_entry(&tx, entry)?;
-        let leased = current.leased(attempt, expiry)?;
+        let (leased, expiry) = leased(&current, attempt, now)?;
+        let stored_expiry = to_stored(expiry)?;
         let key = entry_key(entry)?;
         // STORE-009: the conditional update; `leased` has checked the same conditions on the row read above.
         let updated = tx.execute(
@@ -446,12 +439,12 @@ impl Store for SqliteStore {
         answer: Answer,
     ) -> Result<Accepted, StoreError> {
         self.running()?;
-        if let Some(time) = answer_time(answer) {
+        if let Answer::Result { time, .. } | Answer::Failure { time, .. } = answer {
             check_stored(time)?;
         }
         let tx = begin(&mut self.conn)?;
         let open = read_entry(&tx, entry)?;
-        let (place, time, outcome) = open.answered_by(answer)?;
+        let (place, time, outcome) = answered_by(&open, answer)?;
         let row = read_instance(&tx, entry.instance)?;
         let (mut marking, _) = read_marking(&tx, net, &row)?;
         let write = marking.write_inbox(net, place, time)?;
@@ -495,7 +488,8 @@ impl Store for SqliteStore {
         };
         let closed = tx.execute(
             "UPDATE outbox SET state = ?1
-             WHERE instance = ?2 AND position = ?3 AND idx = ?4 AND state = 'open' AND attempt IS ?5",
+             WHERE instance = ?2 AND position = ?3 AND idx = ?4 AND state = 'open' AND attempt IS ?5
+               AND (?1 <> 'failed' OR attempt = attempt_limit)",
             params![encode_outcome(outcome), key.0, key.1, key.2, attempt],
         )?;
         if closed != 1 {
@@ -751,8 +745,8 @@ impl EntryRow {
             ("effect", None, None) => {
                 let (
                     Some(handler),
-                    Some(result),
-                    Some(failure),
+                    Some(result_place),
+                    Some(failure_place),
                     Some(limit),
                     Some(duration),
                     Some(attempt),
@@ -777,8 +771,8 @@ impl EntryRow {
                 }
                 EntryKind::Effect(Effect {
                     handler,
-                    result: index_of(result, "result place")?,
-                    failure: index_of(failure, "failure place")?,
+                    result_place: index_of(result_place, "result place")?,
+                    failure_place: index_of(failure_place, "failure place")?,
                     attempt_limit: attempt_of(limit)?,
                     lease_duration: unsigned(duration, "lease duration")?,
                     attempt,
@@ -820,8 +814,8 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                 key.2,
                 state,
                 e.handler,
-                to_stored(e.result as u64)?,
-                to_stored(e.failure as u64)?,
+                to_stored(e.result_place as u64)?,
+                to_stored(e.failure_place as u64)?,
                 i64::from(e.attempt_limit),
                 to_stored(e.lease_duration)?,
                 i64::from(e.attempt),
@@ -869,6 +863,147 @@ fn index_of(v: i64, what: &str) -> Result<usize, StoreError> {
 
 fn attempt_of(v: i64) -> Result<Attempt, StoreError> {
     Attempt::try_from(v).map_err(|_| StoreError::Corrupt(format!("attempt {v} out of range")))
+}
+
+// ---- The rules of the writes ----
+//
+// What `fire`, `lease` and `answer` do to outbox entries, decided on the rows read inside the transaction; the
+// conditional updates above enforce the same conditions once more. The model store has its own version of these
+// rules, so that the differential tests compare two independent implementations.
+
+/// The outbox entries that a firing of instance `id`, producing version `position`, creates from its outputs: one per
+/// output, open, effects at attempt 0. `effects` holds one spec per effect output, in order.
+fn new_entries(
+    id: InstanceId,
+    position: Version,
+    outputs: &[Output],
+    effects: &[EffectSpec],
+) -> Result<Vec<OutboxEntry>, StoreError> {
+    let wanted = outputs
+        .iter()
+        .filter(|o| matches!(o, Output::Effect { .. }))
+        .count();
+    if wanted != effects.len() || effects.iter().any(|s| s.attempt_limit == 0) {
+        return Err(StoreError::WrongEffects);
+    }
+    let mut specs = effects.iter();
+    let mut entries = Vec::with_capacity(outputs.len());
+    for o in outputs {
+        let (index, kind) = match *o {
+            Output::Effect {
+                index,
+                result,
+                failure,
+            } => {
+                let spec = specs.next().ok_or(StoreError::WrongEffects)?;
+                check_stored(spec.lease_duration)?;
+                let effect = Effect {
+                    handler: spec.handler.clone(),
+                    result_place: result,
+                    failure_place: failure,
+                    attempt_limit: spec.attempt_limit,
+                    lease_duration: spec.lease_duration,
+                    attempt: 0,
+                    expiry: None,
+                };
+                (index, EntryKind::Effect(effect))
+            }
+            Output::Timer {
+                index,
+                place,
+                deadline,
+            } => {
+                check_stored(deadline)?;
+                (index, EntryKind::Timer { place, deadline })
+            }
+        };
+        let id = OutboxId {
+            instance: id,
+            position,
+            index,
+        };
+        entries.push(OutboxEntry {
+            id,
+            state: EntryState::Open,
+            kind,
+        });
+    }
+    Ok(entries)
+}
+
+/// The entry after a lease of attempt `attempt + 1` written at `now` (STORE-009), with its expiry, or why there is
+/// none.
+fn leased(
+    entry: &OutboxEntry,
+    attempt: Attempt,
+    now: Timestamp,
+) -> Result<(OutboxEntry, Timestamp), StoreError> {
+    let EntryKind::Effect(effect) = &entry.kind else {
+        return Err(StoreError::WrongKind(entry.id));
+    };
+    if entry.state != EntryState::Open {
+        return Err(StoreError::EntryClosed(entry.id));
+    }
+    if effect.attempt != attempt {
+        return Err(StoreError::StaleAttempt {
+            expected: attempt,
+            actual: effect.attempt,
+        });
+    }
+    if attempt >= effect.attempt_limit {
+        return Err(StoreError::AttemptLimit(entry.id));
+    }
+    let expiry = now
+        .checked_add(effect.lease_duration)
+        .ok_or(StoreError::OutOfRange)?;
+    let leased = OutboxEntry {
+        kind: EntryKind::Effect(Effect {
+            attempt: attempt + 1,
+            expiry: Some(expiry),
+            ..effect.clone()
+        }),
+        ..entry.clone()
+    };
+    Ok((leased, expiry))
+}
+
+/// Where `answer` puts its token, with which timestamp, and with which outcome it closes `entry` (STORE-010), or why
+/// it is refused.
+fn answered_by(
+    entry: &OutboxEntry,
+    answer: Answer,
+) -> Result<(usize, Timestamp, Outcome), StoreError> {
+    let open = || match entry.state {
+        EntryState::Open => Ok(()),
+        EntryState::Closed(_) => Err(StoreError::EntryClosed(entry.id)),
+    };
+    match (&entry.kind, answer) {
+        (EntryKind::Timer { place, deadline }, Answer::Timer) => {
+            open()?;
+            Ok((*place, *deadline, Outcome::Fired))
+        }
+        (EntryKind::Effect(effect), Answer::Result { attempt, time })
+        | (EntryKind::Effect(effect), Answer::Failure { attempt, time }) => {
+            open()?;
+            if effect.attempt == 0 {
+                return Err(StoreError::NoAttempt(entry.id));
+            }
+            if attempt != effect.attempt {
+                return Err(StoreError::StaleAttempt {
+                    expected: attempt,
+                    actual: effect.attempt,
+                });
+            }
+            if matches!(answer, Answer::Result { .. }) {
+                Ok((effect.result_place, time, Outcome::Result))
+            } else if attempt == effect.attempt_limit {
+                Ok((effect.failure_place, time, Outcome::Failed))
+            } else {
+                Err(StoreError::AttemptLimit(entry.id))
+            }
+        }
+        _ => Err(StoreError::WrongKind(entry.id)),
+    }
 }
 
 // ---- Encoding of counts and bindings ----

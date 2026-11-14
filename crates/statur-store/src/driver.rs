@@ -7,8 +7,8 @@
 //! creates outbox entries but carries out no effects and no timers; that is the work of the shell.
 
 use crate::store::{
-    Commit, EffectSpec, EntryKind, EntryState, Instance, InstanceId, OutboxId, Outcome, Record,
-    Store, StoreError, Version,
+    Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxId, Outcome,
+    Record, Store, StoreError, Version,
 };
 use statur_core::net::{Binding, Id, Marking, Net, Output};
 use std::collections::BTreeMap;
@@ -37,9 +37,15 @@ pub fn fire_next<S: Store + ?Sized>(
     let instance = store.load(net, id)?;
     match choose(net, &instance.marking) {
         None => Ok(None),
-        Some((t, b)) => store
-            .fire(net, id, instance.version, t, b, specs(effects, t))
-            .map(Some),
+        Some((transition, binding)) => {
+            let fire = FireArgs {
+                version: instance.version,
+                transition,
+                binding,
+                effects: specs(effects, transition).to_vec(),
+            };
+            store.fire(net, id, &fire).map(Some)
+        }
     }
 }
 
@@ -62,12 +68,13 @@ pub fn run<S: Store + ?Sized>(
 
 /// Checks the stored instance `id` and returns it:
 ///
-/// - the journal has one record per version, and its replay from the initial counts yields the stored marking
-///   (FIRE-004);
+/// - the journal has one record per version, and its replay from the initial counts, firing by firing and token by
+///   token through the net core, yields the stored marking (FIRE-004);
 /// - the outbox entries of the instance are exactly those that the firings of the journal requested, with the ids of
 ///   FIRE-009 and the places and deadlines of the outputs;
-/// - every inbox record answers an entry created earlier, puts its token into the place that fits the outcome of the
-///   entry, and every entry is answered at most once: exactly the closed entries are answered (FIRE-007, STORE-010);
+/// - every inbox record answers an entry created earlier, and every entry is answered at most once: exactly the closed
+///   entries are answered (FIRE-007, STORE-010), each into the place that fits its outcome, a timer with its deadline
+///   as the timestamp (TIME-002), a result after at least one attempt and a failure at the attempt limit (CONC-008);
 /// - the live inbox tokens name the entries their records answered.
 pub fn check<S: Store + ?Sized>(
     store: &mut S,
@@ -85,17 +92,9 @@ pub fn check<S: Store + ?Sized>(
             journal.len()
         )));
     }
-    let entries: Vec<_> = journal.iter().map(Record::entry).collect();
-    let start = instance.marking.start_time();
-    match Marking::replay(net, &instance.counts, start, &entries) {
-        Ok(m) if m == instance.marking => {}
-        Ok(_) => return Err(corrupt("the replay differs from the marking".to_string())),
-        Err(e) => return Err(corrupt(format!("the journal does not replay: {e:?}"))),
-    }
-    // A second replay, step by step, for the outputs of the firings and the answers.
-    let mut m = Marking::initial(net, &instance.counts, start)?;
+    let mut m = Marking::initial(net, &instance.counts, instance.marking.start_time())?;
     let mut requested: BTreeMap<OutboxId, Output> = BTreeMap::new();
-    let mut answered: BTreeMap<OutboxId, usize> = BTreeMap::new();
+    let mut answered: BTreeMap<OutboxId, (usize, u64)> = BTreeMap::new();
     let mut live: BTreeMap<Id, OutboxId> = BTreeMap::new();
     let stored: BTreeMap<OutboxId, _> = outbox.iter().map(|e| (e.id, e)).collect();
     for (i, record) in journal.iter().enumerate() {
@@ -138,12 +137,15 @@ pub fn check<S: Store + ?Sized>(
                         "record {position} answers {answers}, which no earlier firing requested"
                     )));
                 }
-                if answered.insert(*answers, *place).is_some() {
+                if answered.insert(*answers, (*place, *time)).is_some() {
                     return Err(corrupt(format!("entry {answers} is answered twice")));
                 }
                 live.insert(write.token.id, *answers);
             }
         }
+    }
+    if m != instance.marking {
+        return Err(corrupt("the replay differs from the marking".to_string()));
     }
     if requested.keys().ne(stored.keys()) {
         return Err(corrupt(
@@ -152,14 +154,26 @@ pub fn check<S: Store + ?Sized>(
     }
     for (eid, output) in &requested {
         let entry = stored[eid];
-        let places = match (output, &entry.kind) {
+        let fits = match (output, &entry.kind) {
             (
                 Output::Effect {
                     result, failure, ..
                 },
                 EntryKind::Effect(e),
-            ) if e.result == *result && e.failure == *failure => {
-                [(Outcome::Result, *result), (Outcome::Failed, *failure)].to_vec()
+            ) if e.result_place == *result
+                && e.failure_place == *failure
+                && e.attempt <= e.attempt_limit =>
+            {
+                match (entry.state, answered.get(eid)) {
+                    (EntryState::Open, None) => true,
+                    (EntryState::Closed(Outcome::Result), Some(&(p, _))) => {
+                        p == *result && e.attempt >= 1
+                    }
+                    (EntryState::Closed(Outcome::Failed), Some(&(p, _))) => {
+                        p == *failure && e.attempt == e.attempt_limit
+                    }
+                    _ => false,
+                }
             }
             (
                 Output::Timer {
@@ -169,19 +183,21 @@ pub fn check<S: Store + ?Sized>(
                     place: p,
                     deadline: d,
                 },
-            ) if p == place && d == deadline => [(Outcome::Fired, *place)].to_vec(),
+            ) if p == place && d == deadline => match (entry.state, answered.get(eid)) {
+                (EntryState::Open, None) => true,
+                (EntryState::Closed(Outcome::Fired), Some(&(p, t))) => {
+                    p == *place && t == *deadline
+                }
+                _ => false,
+            },
             _ => return Err(corrupt(format!("entry {eid} differs from its request"))),
         };
-        match (entry.state, answered.get(eid)) {
-            (EntryState::Open, None) => {}
-            (EntryState::Closed(outcome), Some(place)) if places.contains(&(outcome, *place)) => {}
-            _ => {
-                return Err(corrupt(format!(
-                    "entry {eid} is {:?}, answered into {:?}",
-                    entry.state,
-                    answered.get(eid)
-                )));
-            }
+        if !fits {
+            return Err(corrupt(format!(
+                "entry {eid} is {:?}, answered by {:?}",
+                entry.state,
+                answered.get(eid)
+            )));
         }
     }
     if instance.answers != live.into_iter().collect::<Vec<_>>() {

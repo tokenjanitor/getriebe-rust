@@ -98,7 +98,10 @@ impl Drop for Scratch {
 /// the model store and fail the test.
 pub fn kind(e: &StoreError) -> String {
     match e {
-        StoreError::Sqlite(_) | StoreError::Io(_) | StoreError::Commit(_) | StoreError::Stopped => {
+        StoreError::Sqlite(_)
+        | StoreError::Io(_)
+        | StoreError::CommitFailed(_)
+        | StoreError::Stopped => {
             panic!("backend error: {e}")
         }
         other => format!("{other:?}"),
@@ -200,8 +203,8 @@ pub fn plan(id: InstanceId) -> (u32, bool) {
 /// Every step is one committed write; refused writes on the way are asserted, not counted. Returns false when
 /// nothing is left to do.
 ///
-/// The policy also tries the writes the store must refuse: a lease of a stale attempt, the answer of a stale attempt,
-/// a failure before the last attempt, and a duplicate answer (STORE-009, STORE-010, FIRE-007).
+/// The policy also tries the writes the store must refuse: an answer before the first lease, a lease of a stale
+/// attempt, the answer of a stale attempt, a failure before the last attempt, and a duplicate answer.
 pub fn step<S: Store + ?Sized>(
     store: &mut S,
     net: &Net,
@@ -225,8 +228,17 @@ pub fn step<S: Store + ?Sized>(
         EntryKind::Effect(effect) => {
             let (attempts, succeeds) = plan(id);
             let a = effect.attempt;
-            if a > 0 {
-                refused(store.lease(entry.id, a - 1, start + 1));
+            if a == 0 {
+                refused(store.answer(
+                    net,
+                    entry.id,
+                    Answer::Result {
+                        attempt: 0,
+                        time: start,
+                    },
+                ));
+            } else {
+                refused(store.lease(entry.id, a - 1, start));
                 refused(store.answer(
                     net,
                     entry.id,
@@ -248,7 +260,7 @@ pub fn step<S: Store + ?Sized>(
                         },
                     ));
                 }
-                store.lease(entry.id, a, start + 1000 * (u64::from(a) + 1))?;
+                store.lease(entry.id, a, start + 1000 * u64::from(a))?;
                 return Ok(true);
             }
             let time = start + 100 * u64::from(a) + 1;
@@ -277,6 +289,7 @@ fn refused<T: std::fmt::Debug>(r: Result<T, StoreError>) {
     match r {
         Err(
             StoreError::StaleAttempt { .. }
+            | StoreError::NoAttempt(_)
             | StoreError::EntryClosed(_)
             | StoreError::AttemptLimit(_),
         ) => {}

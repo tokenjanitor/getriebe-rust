@@ -11,13 +11,23 @@ use statur_core::example;
 use statur_core::net::{Binding, Token};
 use statur_store::driver;
 use statur_store::{
-    Answer, EntryKind, EntryState, ModelStore, OutboxId, Outcome, Profile, Record, SqliteStore,
-    Store, StoreError,
+    Answer, EntryKind, EntryState, FireArgs, ModelStore, OutboxId, Outcome, Profile, Record,
+    SqliteStore, Store, StoreError,
 };
 
 const SPLIT: usize = 0;
 const WORK: usize = 1;
 const JOIN: usize = 4;
+
+/// A firing without effect specs.
+fn fire_args(version: u64, transition: usize, binding: Binding) -> FireArgs {
+    FireArgs {
+        version,
+        transition,
+        binding,
+        effects: vec![],
+    }
+}
 
 fn entry(transition: usize, consumed: Vec<Vec<u64>>) -> Record {
     Record::Fire {
@@ -143,10 +153,10 @@ fn a_stale_version_is_rejected() {
     let seen = store.load(&net, id).unwrap();
     let b = seen.marking.lowest_binding(&net, SPLIT).unwrap();
     store
-        .fire(&net, id, seen.version, SPLIT, b.clone(), &[])
+        .fire(&net, id, &fire_args(seen.version, SPLIT, b.clone()))
         .unwrap();
     let before = store.load(&net, id).unwrap();
-    match store.fire(&net, id, seen.version, SPLIT, b, &[]) {
+    match store.fire(&net, id, &fire_args(seen.version, SPLIT, b)) {
         Err(StoreError::Stale {
             expected: 0,
             actual: 1,
@@ -204,7 +214,7 @@ fn ids_above_the_stored_range_are_rejected() {
     assert_eq!(before.marking.next_id(), max as u64);
     let b = before.marking.lowest_binding(&net, SPLIT).unwrap();
     assert!(matches!(
-        store.fire(&net, id, 0, SPLIT, b, &[]),
+        store.fire(&net, id, &fire_args(0, SPLIT, b)),
         Err(StoreError::OutOfRange)
     ));
     assert_eq!(store.load(&net, id).unwrap(), before);
@@ -272,7 +282,7 @@ fn a_firing_stores_its_outbox_entries() {
     assert_eq!(open.len(), 2);
     match &open[0].kind {
         EntryKind::Effect(e) => {
-            assert_eq!((e.result, e.failure), (RESULT, FAILURE));
+            assert_eq!((e.result_place, e.failure_place), (RESULT, FAILURE));
             assert_eq!(
                 (e.handler.as_str(), e.attempt_limit),
                 ("work", ATTEMPT_LIMIT)
@@ -281,7 +291,7 @@ fn a_firing_stores_its_outbox_entries() {
         }
         other => panic!("expected an effect, got {other:?}"),
     }
-    // NET-008: the deadline is the time of the firing (the start time) plus the duration.
+    // The deadline is the time of the firing (the start time) plus the duration.
     assert_eq!(
         open[1].kind,
         EntryKind::Timer {
@@ -298,15 +308,15 @@ fn a_firing_stores_its_outbox_entries() {
         .lowest_binding(&net, 0)
         .unwrap();
     assert!(matches!(
-        store.fire(&net, id2, 0, 0, b, &[]),
+        store.fire(&net, id2, &fire_args(0, 0, b)),
         Err(StoreError::WrongEffects)
     ));
     assert_eq!(store.load(&net, id2).unwrap().version, 0);
     assert!(store.outbox(id2).unwrap().is_empty());
 }
 
-// STORE-009: a lease moves the attempt and sets the expiry, conditionally on the attempt, and changes neither the
-// marking nor the version nor the journal.
+// STORE-009, CONC-008: a lease moves the attempt and sets the expiry from the lease duration, conditionally on the
+// attempt and below the attempt limit, and changes neither the marking nor the version nor the journal.
 #[test]
 fn a_lease_changes_only_its_entry() {
     let scratch = Scratch::new("lease_only_entry");
@@ -318,7 +328,7 @@ fn a_lease_changes_only_its_entry() {
     let journal = store.journal(id).unwrap();
     let leased = store.lease(first(id, 0), 0, 700).unwrap();
     match &leased.kind {
-        EntryKind::Effect(e) => assert_eq!((e.attempt, e.expiry), (1, Some(700))),
+        EntryKind::Effect(e) => assert_eq!((e.attempt, e.expiry), (1, Some(1700))),
         other => panic!("expected an effect, got {other:?}"),
     }
     assert_eq!(store.outbox(id).unwrap()[0], leased);
@@ -331,6 +341,11 @@ fn a_lease_changes_only_its_entry() {
             expected: 0,
             actual: 1
         })
+    ));
+    // An expiry beyond the range of the store is refused.
+    assert!(matches!(
+        store.lease(first(id, 0), 1, i64::MAX as u64),
+        Err(StoreError::OutOfRange)
     ));
     store.lease(first(id, 0), 1, 900).unwrap();
     assert!(matches!(
@@ -433,7 +448,7 @@ fn a_failure_needs_the_last_attempt() {
     let failure = |attempt| Answer::Failure { attempt, time: 9 };
     assert!(matches!(
         store.answer(&net, first(id, 0), failure(0)),
-        Err(StoreError::StaleAttempt { .. })
+        Err(StoreError::NoAttempt(_))
     ));
     store.lease(first(id, 0), 0, 700).unwrap();
     assert!(matches!(
@@ -491,21 +506,29 @@ fn the_effects_net_runs_to_its_end_durably() {
     );
 }
 
-// The consistency check notices an outbox that does not fit the journal: an entry closed without an answer, and an
-// entry that no firing requested.
+// The consistency check notices an outbox that does not fit the journal: an entry closed without an answer, an
+// answered entry that is open, an entry that no firing requested, an entry that differs from its request, and an inbox token that names another entry.
 #[test]
 fn check_reports_an_outbox_that_does_not_fit_the_journal() {
     let net = effects_net();
     for corruption in [
-        "UPDATE outbox SET state = 'result' WHERE idx = 0",
+        "UPDATE outbox SET state = 'fired' WHERE idx = 1",
+        "UPDATE outbox SET state = 'open' WHERE idx = 0",
         "INSERT INTO outbox (instance, position, idx, kind, state, place, deadline) VALUES (1, 1, 5, 'timer', 'open', 5, 0)",
         "UPDATE outbox SET deadline = 99 WHERE idx = 1",
+        "UPDATE token SET answers_index = 1 WHERE answers_index = 0",
     ] {
         let scratch = Scratch::new("check_outbox");
         {
             let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
             let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
             driver::fire_next(&mut store, &net, &effects_specs(), id).unwrap();
+            store.lease(first(id, 0), 0, 0).unwrap();
+            let result = Answer::Result {
+                attempt: 1,
+                time: 3,
+            };
+            store.answer(&net, first(id, 0), result).unwrap();
             driver::check(&mut store, &net, id).unwrap();
         }
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
