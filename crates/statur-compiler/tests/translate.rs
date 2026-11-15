@@ -762,6 +762,14 @@ fn messages_agree_after_the_naming_of_calls() {
     );
 }
 
+/// The line (from 1) of the first line of `text` that starts with `start`.
+fn line_of(text: &str, start: &str) -> u32 {
+    text.lines()
+        .position(|l| l.starts_with(start))
+        .map(|i| u32::try_from(i + 1).unwrap())
+        .unwrap_or_else(|| panic!("no line starts with {start:?}"))
+}
+
 // TRANS-001: names derived from the node ids, with the node, the file and the line they come from; the call is
 // inlined with the names, nodes and files of the called process.
 #[test]
@@ -812,10 +820,13 @@ fn places_and_transitions_are_named_after_their_nodes() {
         .unwrap();
     assert_eq!(
         (check.node.as_str(), check.file.as_str(), check.line),
-        ("check", "approval.statur", 8)
+        ("check", "approval.statur", line_of(APPROVAL, "user "))
     );
     let edge = &process.places[0];
-    assert_eq!((edge.node.as_str(), edge.line), ("s", 15));
+    assert_eq!(
+        (edge.node.as_str(), edge.line),
+        ("s", line_of(APPROVAL, "s -> check"))
+    );
 
     let fulfilment = bundle(&[
         ("parallel.statur", FULFILMENT),
@@ -830,7 +841,7 @@ fn places_and_transitions_are_named_after_their_nodes() {
         .unwrap();
     assert_eq!(
         (write.node.as_str(), write.file.as_str(), write.line),
-        ("write", "invoicing.statur", 8)
+        ("write", "invoicing.statur", line_of(INVOICING, "service "))
     );
     assert!(
         fulfilment

@@ -1,14 +1,16 @@
-// Draft. Introductory example 1: approval.
+// Introductory example 1: approval. A user checks the order and answers whether it is approved; an exclusive gateway
+// books an approved order and notifies the customer of any other. Every task is carried out by the handler named
+// after its node (`check`, `book`, `reject`).
 process order_approval
 
-data total: int
-data approved: bool control
+data total: int                    // start data
+data approved: bool control        // the answer of the check
 
 start    s          "Order received"
-user     check      "Check order"    [in=total out=approved]
+user     check      "Check order"       [in=total out=approved]
 xor      decide     "Approved?"
-service  book       "Book order"
-service  reject     "Notify rejection"
+service  book       "Book order"        [in=total]
+service  reject     "Notify rejection"  [in=total]
 end      done_ok    "Booked"
 end      done_no    "Rejected"
 
