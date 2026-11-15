@@ -534,9 +534,7 @@ fn codes_with_receiver(text: &str) -> Vec<Code> {
 #[test]
 fn not_yet() {
     let cases = [
-        "process p\ndata ok: bool control\nstart s\nor g\nend e\nend f\ns -> g\ng -[ok]-> e\ng ==> f\n",
         "process p\nstart s\nservice a [multi=parallel count=3]\nend e\ns -> a -> e\n",
-        "process p\nstart s\nand j \"2 of 3\" [wait=2]\nend e\ns -> j -> e\n",
         "process p\nstart s\nsubprocess a\n  start x\n  end y\n  x -> y\nboundary b timer \"PT1H\" on a\nend e\nend f\ns -> a -> e\nb -> f\n",
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
         "process p\nstart s\nend e terminate\ns -> e\n",
@@ -556,9 +554,13 @@ fn not_yet() {
         [Code::NotYet, Code::NotYet]
     );
     // the diagnostic names the construct
-    let found = diagnostics(&[("m.statur", cases[0])]);
+    let terminate = cases
+        .iter()
+        .find(|c| c.contains("terminate"))
+        .expect("a case");
+    let found = diagnostics(&[("m.statur", terminate)]);
     assert!(
-        found[0].message.contains("inclusive gateway"),
+        found[0].message.contains("terminate end event"),
         "{}",
         found[0]
     );

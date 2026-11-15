@@ -1,7 +1,8 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
-//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`): per process a net
-//! with its initial counts and its description (EXEC-001), the kind of every inbox place, and the origin of every place
-//! and transition. The result is a bundle of the store
+//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
+//! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`):
+//! per process a net with its initial counts, its capacities and its description (EXEC-001), the kind of every inbox
+//! place, and the origin of every place and transition. The result is a bundle of the store
 //! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
@@ -22,12 +23,15 @@
 //! | message catch or receive `c` | `message "<name>"`, one per message name | `c` |
 //! | exclusive gateway `x` | | `x` for a merge with one input, `x.<target>` for each edge of a split |
 //! | parallel gateway `a` | | `a` |
+//! | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, `q.<source>` per input |
 //! | event-based gateway `g` | `g.waiting`, and `c.timer` for every timer catch `c` after it | `g` |
 //! | end `e` | | `e` |
 //! | sub-process `b` | | `b.entry` |
 //! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
 //! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
+//! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
+//! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
 //! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
@@ -40,6 +44,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod boundary;
+mod inclusive;
+mod partial_join;
 
 use statur_core::net::{Request, Transition};
 use statur_store::EffectSpec;
@@ -122,7 +128,7 @@ struct PlaceDef {
     origin: Origin,
     inbox: Option<InboxKind>,
     count: usize,
-    /// The capacity (EXEC-010): 1 for every place of the schemes translated so far (TRANS-032).
+    /// The capacity (EXEC-010, TRANS-032): 1, except for the counters of a partial join or an inclusive join.
     capacity: usize,
 }
 
@@ -240,6 +246,13 @@ impl<'a> Builder<'a> {
     fn node_place(&mut self, sc: &Scope, n: &Node, role: &str, inbox: Option<InboxKind>) -> usize {
         let origin = sc.origin(sc.name(&format!("{}.{role}", n.id)), &n.id, n.line);
         self.place(origin, inbox)
+    }
+
+    /// A counter place `<n>.<role>` of node `n` with the given capacity (TRANS-032).
+    fn counter(&mut self, sc: &Scope, n: &Node, role: &str, capacity: usize) -> usize {
+        let place = self.node_place(sc, n, role, None);
+        self.places[place].capacity = capacity;
+        place
     }
 
     /// A transition of node `n`, named `<n>` followed by `parts` (empty parts left out), consuming one token of every
@@ -364,6 +377,8 @@ impl<'a> Builder<'a> {
     /// The transitions of the nodes of block `b`; its end nodes produce a token on every place of `exit` (none at the
     /// top level of a process).
     fn nodes(&mut self, sc: &Scope, b: &Block, layout: &Layout, exit: &[usize]) {
+        // The counters of the partial joins, which their openers produce into (TRANS-031).
+        let joins = self.partial_joins(sc, b);
         // The boundary events of each host, which the scheme of the host builds (TRANS-017).
         let mut attached: Vec<Vec<usize>> = vec![Vec::new(); b.nodes.len()];
         for (j, n) in b.nodes.iter().enumerate() {
@@ -550,11 +565,16 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                // TRANS-011
-                Kind::And => {
-                    let pre = ins.iter().map(|i| i.place).collect();
-                    self.transition(sc, n, &[], pre, outs.clone());
-                }
+                // TRANS-011, and the partial join of TRANS-031
+                Kind::And => match joins.of(i) {
+                    Some(c) => self.partial_join(sc, n, &ins, c, outs.clone()),
+                    None => {
+                        let pre = ins.iter().map(|i| i.place).collect();
+                        let mut post = outs.clone();
+                        post.extend(joins.gate(i));
+                        self.transition(sc, n, &[], pre, post);
+                    }
+                },
                 // TRANS-014
                 Kind::EventGw => {
                     let gw = &layout.gateways[&i];
@@ -624,7 +644,9 @@ impl<'a> Builder<'a> {
                 }
                 // Built with its host.
                 Kind::Boundary => {}
-                // Rejected by the checks (`E-NOT-YET`): `or`, throw and event sub-process.
+                // Built with its block, after the other nodes (TRANS-025 to TRANS-027).
+                Kind::Or => {}
+                // Rejected by the checks (`E-NOT-YET`): throw and event sub-process.
                 _ => {}
             }
             if let (Some(c), Some((ran, again))) = (looping, back) {
@@ -635,6 +657,7 @@ impl<'a> Builder<'a> {
                 t.spec.guard = Some(store_expr::not(c));
             }
         }
+        self.inclusive(sc, b, layout);
     }
 
     /// The timer places of the gateway `gw` that a catch at node `catch` withdraws: those of every other timer catch.

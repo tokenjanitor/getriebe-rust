@@ -140,12 +140,13 @@ keep the node ids and lines of its own file.
 | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.split`, `m.join`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | `[multi=sequential …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.entry`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, an arrival `q.<source>` per incoming edge |
-| inclusive split `x` | the skip edge `a->b.skip` of every edge in a branch | `x.<set>` per set of edges, `x.default`; `<node>.skip` per node in a branch |
-| inclusive join `j` | `j.real`, `j.skip` | `j.<source>` and `j.<source>.skip` per incoming edge, `j.fire.<a>`, `j.none` |
+| inclusive split `x` | the skip edge `a->b.skip` of every edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip` (empty case); `<node>.skip` per node in such a branch |
+| inclusive join `j` | `j.real`, `j.skip` | `j.<source>` per incoming edge and `j.<source>.skip` per skip edge, `j.fire.<a>`, `j.none` (empty case) |
 
-The pictures of multi-instance nodes, partial joins and inclusive gateways show the design of the specification
-(TRANS-004, TRANS-025 to TRANS-033); the compiler builds them one after the other, and a picture then shows what it
-builds. A place has the capacity 1 where the picture says nothing else (EXEC-010).
+The pictures of multi-instance nodes and partial joins show the design of the specification (TRANS-028 to
+TRANS-031); the compiler builds them one after the other, and a picture then shows what it builds. It builds the
+partial join of an `and` block so far, not yet the one behind a multi-instance node. Inclusive gateways are built as
+their pictures show. A place has the capacity 1 where the picture says nothing else (EXEC-010).
 
 **Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
 token stays in `t.failure` next to the busy token, and the instance is stuck.
@@ -317,10 +318,30 @@ flowchart LR
   join --> out(("r->e"))
 ```
 
-**Partial join** (TRANS-031): `service review [multi=parallel count=n …]` with `data n: int[2..3] control`, followed by
-`and q [wait=2]`. The copies deliver to the counters of the join; copy 3 may be skipped (capacity of `q.skip`: 1, of
-`q.late`: 1). The join takes the gate token and two real tokens at once. Whatever arrives afterwards (a real or a
-skipped copy) is consumed together with the one `late` token.
+**Partial join of an `and` block** (TRANS-011, TRANS-031): `and f` splits into `a`, `b` and `c`, and `and q [wait=2]`
+closes the block. The split puts a token in the gate, each branch puts its token in `q.real` through an arrival
+transition, and the join takes the gate token and two real tokens at once and leaves one `late` token for the branch
+that comes last, before or after the join has fired (capacity of `q.real`: 3, of `q.late`: 1).
+
+```mermaid
+flowchart LR
+  in(("s->f")) --> f["f"] --> fa(("f->a")) & fb(("f->b")) & fc(("f->c"))
+  f --> gate(("q.gate"))
+  aq(("a->q")) --> qa["q.a"] --> real(("q.real<br/>capacity 3"))
+  bq(("b->q")) --> qb["q.b"] --> real
+  cq(("c->q")) --> qc["q.c"] --> real
+  gate --> q["q<br/>gate and 2 x real"]
+  real --> q
+  q --> out(("q->d"))
+  q --> late(("q.late"))
+  real --> drop["q.drop.real"]
+  late --> drop
+```
+
+**Partial join behind a multi-instance node** (TRANS-031): `service review [multi=parallel count=n …]` with
+`data n: int[2..3] control`, followed by `and q [wait=2]`. The copies deliver to the counters of the join; copy 3 may
+be skipped (capacity of `q.skip`: 1, of `q.late`: 1). The join takes the gate token and two real tokens at once.
+Whatever arrives afterwards (a real or a skipped copy) is consumed together with the one `late` token.
 
 ```mermaid
 flowchart LR
@@ -344,7 +365,8 @@ flowchart LR
 `or j` behind them. The split has a transition for each set of edges that can hold together; with a default edge these
 are `{a}` and the default `{b}`. The edge that is not taken gets an empty token on its skip edge, and a skip transition
 carries it through the node of its branch. The join counts real and empty arrivals and fires when both branches have
-arrived. A default edge is taken alone, so the join has no transition for two real arrivals.
+arrived. A default edge is taken alone, so the join has no transition for two real arrivals. A branch that the split
+takes in every case has no skip edge and no skip transition (TRANS-033).
 
 ```mermaid
 flowchart LR
@@ -363,4 +385,29 @@ flowchart LR
   real --> f1["j.fire.1<br/>1 x real, 1 x skip"]
   skip --> f1
   f1 --> out(("j->e"))
+```
+
+**Nested inclusive block** (TRANS-025 to TRANS-027): the block of `or y` with `y -[c2]-> a`, `y ==> f` and the join `k`
+lies in the branch `x -[c1]-> y` of an outer block, which `x ==> d` leaves empty. The picture shows the nested block
+only. When that branch is skipped, the empty case `y.skip` puts an empty token on both edges of `y`, the skip
+transitions carry them to `k`, and the empty case `k.none` passes one empty token on to the outer join. All arrivals at
+`k` can be empty, so `k.skip` has the capacity 2.
+
+```mermaid
+flowchart LR
+  in(("x->y")) --> ya["y.a<br/>c2"] --> ra(("y->a"))
+  ya --> sf(("y->f.skip"))
+  in --> yd["y.default<br/>not c2"] --> rf(("y->f"))
+  yd --> sa(("y->a.skip"))
+  ins(("x->y.skip")) --> yskip["y.skip"]
+  yskip --> sa
+  yskip --> sf
+  ra --> a(["a, as a task"]) --> ak(("a->k")) --> ka["k.a"] --> real(("k.real<br/>capacity 1"))
+  rf --> f(["f, as a task"]) --> fk(("f->k")) --> kf["k.f"] --> real
+  sa --> askip["a.skip"] --> aks(("a->k.skip")) --> kas["k.a.skip"] --> skip(("k.skip<br/>capacity 2"))
+  sf --> fskip["f.skip"] --> fks(("f->k.skip")) --> kfs["k.f.skip"] --> skip
+  real --> f1["k.fire.1<br/>1 x real, 1 x skip"]
+  skip --> f1
+  f1 --> out(("k->j"))
+  skip --> none["k.none<br/>2 x skip"] --> outs(("k->j.skip"))
 ```
