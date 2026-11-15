@@ -23,8 +23,8 @@ module full {
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("results", "timers"),
     CANCEL_PLACES = Set("results", "timers"),
-    MESSAGE_NAMES = Set("pay"),
-    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MESSAGE_NAMES = Set("pay", "ship"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1), ("ship", 1)),
     MAX_SENDS = 2,
     MAX_CATCHES = 1,
     BUGS = Set()
@@ -306,6 +306,34 @@ module scope {
     EXTERNAL = Set(),
     MAX_SENDS = 0,
     MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// Two message names whose messages share their ids (STORE-012): a message id
+/// accepted under one name is answered as already accepted under the other.
+/// Two catches, one shell worker. For TLC.
+module names {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("pay", "ship"),
+    EXTERNAL = Set(("pay", 0), ("ship", 0), ("ship", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 2,
     BUGS = Set()
   ).* from "./protocol"
 }

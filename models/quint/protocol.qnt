@@ -386,14 +386,28 @@ module protocol {
   def nReports(k: (Id, int)): int =
     if (env.reports.keys().contains(k)) env.reports.get(k) else 0
 
-  /// What the receiver does with message entry `id`.
+  /// What the receiver does with message entry `id` (STORE-016): a message it
+  /// accepted before is delivered, also when it has completed since; any other
+  /// message to a complete instance is undeliverable, but only once no earlier
+  /// entry of its stream is open. Otherwise the order of the stream is judged
+  /// by the receiver's counter: the model takes delivering and closing an
+  /// entry as two steps (a crash may come between), the store as one. Defects:
+  /// complete_before_duplicate checks completion first, no_order_check
+  /// ignores the order of the stream.
   def receiveStatus(id: Id): str = {
     val e = entryOf(id)
     val r = instOf(e.target)
     val expected = if (r.m.seqIn.keys().contains(e.owner)) r.m.seqIn.get(e.owner) else -1
+    val earlierOpen = db.outbox.keys().exists(k => {
+      val x = db.outbox.get(k)
+      x.kind == "message" and x.owner == e.owner and x.target == e.target and x.open and x.seq < e.seq
+    })
     if (e.kind != "message" or not(INSTANCES.contains(e.target))) "wait"
+    else if (r.m.done and earlierOpen and not(bug("no_order_check"))) "wait"
+    else if (r.m.done and bug("complete_before_duplicate")) "undeliverable"
+    else if (e.seq < expected and not(bug("no_dedup"))) "duplicate"
     else if (r.m.done) "undeliverable"
-    else if (e.seq < expected) (if (bug("no_dedup")) "accept" else "duplicate")
+    else if (e.seq < expected) "accept"
     else if (e.seq == expected) "accept"
     else if (bug("no_order_check")) "accept"
     else "wait"
@@ -797,20 +811,29 @@ module protocol {
     if (env.sent.keys().contains(k)) env.sent.get(k) else 0
 
   /// Whether instance `i` has accepted a message with id `mid`. The store keeps
-  /// the ids with the instance (the journal holds them); the defect
-  /// dedup_in_memory keeps them in the memory of the engine instead.
-  def accepted(i: str, mid: int): bool =
+  /// the ids with the instance (the journal holds them) for as long as the
+  /// instance is stored, also after it is complete; they count across all
+  /// message names. The defect dedup_in_memory keeps them in the memory of the
+  /// engine instead; the defect ids_per_name counts them per name `n`.
+  def accepted(i: str, n: str, mid: int): bool =
     if (bug("dedup_in_memory")) shell.seen.contains((i, mid))
-    else inboxRecs(i).select(r => r.token.kind == "external" and r.token.mid == mid).length() > 0
+    else inboxRecs(i).select(r =>
+      r.token.kind == "external" and r.token.mid == mid and (r.place == n or not(bug("ids_per_name")))).length() > 0
 
-  /// What the store answers to message `mid` of name `n` for instance `i`.
+  /// What the store answers to message `mid` of name `n` for instance `i`
+  /// (STORE-012): already accepted, whatever else is the case; then complete;
+  /// then busy. The defect complete_before_already checks the complete
+  /// instance first.
   def messageOutcome(i: str, n: str, mid: int): str = {
     val s = instOf(i)
-    if (s.m.done and not(bug("message_after_complete"))) "complete"
-    else if (accepted(i, mid) and not(bug("no_message_dedup"))) "already"
+    val busy = s.m.inbox.get(n).length() > 0
+    val already = accepted(i, n, mid) and not(bug("no_message_dedup"))
+      and not(s.m.done and bug("complete_before_already"))
+    if (already) "already"
+    else if (s.m.done and not(bug("message_after_complete"))) "complete"
     // Defect busy_answered_as_already: a busy place is answered as already accepted.
-    else if (s.m.inbox.get(n).length() > 0 and bug("busy_answered_as_already")) "already"
-    else if (s.m.inbox.get(n).length() > 0 and not(bug("no_busy_check"))) "busy"
+    else if (busy and bug("busy_answered_as_already")) "already"
+    else if (busy and not(bug("no_busy_check"))) "busy"
     else "accepted"
   }
 
@@ -1208,12 +1231,23 @@ module protocol {
   /// STORE-012: the answers to a sender are true. Accepted and already
   /// accepted name a message id that the instance holds in its durable
   /// journal (ids are unique per instance, not per name); complete names a
-  /// complete instance.
+  /// complete instance and an id it does not hold, since an id accepted before
+  /// is answered as such, also after the completion. A complete instance
+  /// accepts nothing, so an id it does not hold now it did not hold when it
+  /// answered.
   val MessageAnswersTrue: bool = ghost.answered.forall(a => {
     val held = externalRecs(a._1).select(r => r.token.mid == a._3).length() == 1
     if (a._4 == "accepted" or a._4 == "already") held
-    else if (a._4 == "complete") db.store.get(a._1).m.done
+    else if (a._4 == "complete") db.store.get(a._1).m.done and not(held)
     else true
+  })
+
+  /// STORE-016, CONC-006: a message entry closed as undeliverable was never
+  /// accepted: its receiver's journal holds no token of it.
+  val AcceptedNeverUndeliverable: bool = db.outbox.keys().forall(id => {
+    val e = db.outbox.get(id)
+    (e.kind == "message" and e.outcome == "undeliverable") implies
+      inboxRecs(e.target).select(r => r.token.kind == "message" and r.token.src == id).length() == 0
   })
 
   /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
@@ -1247,5 +1281,6 @@ module protocol {
     OneMessageWaits,
     MessageKeptUntilConsumed,
     MessageAnswersTrue,
+    AcceptedNeverUndeliverable,
   }
 }

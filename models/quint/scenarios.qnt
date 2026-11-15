@@ -356,8 +356,8 @@ module workflowScenarios {
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("results", "timers"),
     CANCEL_PLACES = Set(),
-    MESSAGE_NAMES = Set("pay"),
-    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MESSAGE_NAMES = Set("pay", "ship"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1), ("ship", 0)),
     MAX_SENDS = 2,
     MAX_CATCHES = 1,
     BUGS = Set()
@@ -375,6 +375,7 @@ module workflowScenarios {
 
   def inbox(p: str): List[Token] = db.store.get("a").m.inbox.get(p)
   def answeredWith(mid: int, outcome: str): bool = ghost.answered.contains(("a", "pay", mid, outcome))
+  def answeredAs(n: str, mid: int, outcome: str): bool = ghost.answered.contains(("a", n, mid, outcome))
 
   /// W1. The timer answers between the read and the commit of the firing that
   ///     withdraws it: the commit fails the version check, and the retry
@@ -478,6 +479,33 @@ module workflowScenarios {
         journalOf("a").select(r => r.kind == "consume")[0].token.src == ("a", 1),
       })
 
+  /// W7. The lease of an attempt commits before the withdraw, and the shell
+  ///     hands the attempt out before it has seen the withdraw: the attempt
+  ///     goes to its handler once, its result is dropped (STORE-010), and no
+  ///     further lease is written (FIRE-012, CONC-010). The hand-out comes
+  ///     after the lease has run out, which the model allows for every
+  ///     attempt (see dispatch); the ticks are there for the final expire.
+  run leasedBeforeWithdrawTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick).then(tick)
+      .then(beginKind(1, "a", "withdraw", "results"))
+      .then(commit(1, "none"))
+      .then(dispatch(a0, 1))
+      .expect(and {
+        Safety,
+        env.issued.contains((a0, 1)),
+        db.outbox.get(a0).outcome == "withdrawn",
+        ghost.stale == Set((a0, 1, false)),
+      })
+      .then(reply(1))
+      .then(report(a0, 1))
+      .expect(and { Safety, answers(a0) == Set(), db.outbox.get(a0).attempt == 1 })
+      .then(fire("a", "complete", ""))
+      .expect(env.now > db.outbox.get(a0).leaseUntil)
+      .then(expire(a0).fail())
+
   /// M1. A message that comes before its catch waits in its place until the
   ///     catch consumes it.
   run messageBufferedTest =
@@ -537,6 +565,33 @@ module workflowScenarios {
       .then(crash)
       .then(receiveMessage("a", "pay", 0))
       .expect(and { Safety, answeredWith(0, "already"), inbox("pay") == List() })
+
+  /// M8. Message ids count per instance across names: an id accepted under
+  ///     one name is answered as already accepted under another, and its
+  ///     place stays empty.
+  run messageIdAcrossNamesTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(receiveMessage("a", "ship", 0))
+      .expect(and { Safety, answeredAs("ship", 0, "already"), inbox("ship") == List(), db.store.get("a").version == 1 })
+
+  /// M9. After the completion, a sender that sends again learns that its
+  ///     message was accepted; a message never accepted is rejected as
+  ///     complete.
+  run messageAgainAfterCompletionTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "complete", ""))
+      .then(receiveMessage("a", "pay", 0))
+      .then(receiveMessage("a", "pay", 1))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        answeredWith(0, "already"),
+        not(answeredWith(0, "complete")),
+        answeredWith(1, "complete"),
+        inbox("pay").length() == 1,
+      })
 
   /// G1. Event-based gateway, the message wins: the catch consumes it, and the
   ///     timer is withdrawn before its deadline.
