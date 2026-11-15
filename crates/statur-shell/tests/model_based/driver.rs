@@ -151,6 +151,9 @@ fn counts() -> Vec<usize> {
 pub enum Divergence {
     /// The step is not one the shell can take by design (two shell workers on one instance, a message).
     NotShellRun { step: usize, why: String },
+    /// The driver cannot tell which action the step takes: the trace is of another model, or the model has an
+    /// action the driver does not know.
+    Unknown { step: usize, why: String },
     /// The shell could not take the step, or its state differs from the model's afterwards.
     Mismatch {
         step: usize,
@@ -164,6 +167,9 @@ impl fmt::Display for Divergence {
         match self {
             Divergence::NotShellRun { step, why } => {
                 write!(f, "step {step} is not a run of the shell: {why}")
+            }
+            Divergence::Unknown { step, why } => {
+                write!(f, "step {step}: the driver cannot tell the action: {why}")
             }
             Divergence::Mismatch { step, action, why } => {
                 write!(f, "step {step} ({action}): {why}")
@@ -231,6 +237,8 @@ enum Action {
     },
     Tick,
     Crash,
+    /// A step of message delivery between instances, which the shell does not have yet.
+    Message,
     Stutter,
 }
 
@@ -279,6 +287,7 @@ impl Action {
             Action::TimerFire { .. } => "timerFire".into(),
             Action::Tick => "tick".into(),
             Action::Crash => "crash".into(),
+            Action::Message => "message".into(),
             Action::Stutter => "stutter".into(),
         }
     }
@@ -373,6 +382,9 @@ fn infer(prev: &Value, next: &Value) -> Result<Action, String> {
     if ne.get("now").int() != pe.get("now").int() {
         return Ok(Action::Tick);
     }
+    if ns.get("toClose") != ps.get("toClose") || ns.get("inFlight") != ps.get("inFlight") {
+        return Ok(Action::Message);
+    }
     for (k, n) in ne.get("reports").pairs() {
         if pe.get("reports").at(k) != Some(n) {
             let t = k.items();
@@ -404,6 +416,7 @@ fn infer(prev: &Value, next: &Value) -> Result<Action, String> {
             "effect" if before.get("attempt").int() == 0 => return Ok(Action::Issue { id }),
             "effect" => return Ok(Action::Expire { id }),
             "timer" => return Ok(Action::TimerFire { id }),
+            "message" => return Ok(Action::Message),
             other => return Err(format!("an outbox entry of kind {other} changed")),
         }
     }
@@ -631,6 +644,8 @@ pub struct Driver<S: Store> {
     timer_wake: Option<Timestamp>,
     now: Timestamp,
     ids: BTreeMap<String, InstanceId>,
+    /// Whether the current step was a `clearHint` of an instance that the shell has already forgotten as complete.
+    cleared_complete: bool,
 }
 
 impl<S: Store> Driver<S> {
@@ -657,6 +672,7 @@ impl<S: Store> Driver<S> {
             timer_wake: None,
             now: 0,
             ids: BTreeMap::new(),
+            cleared_complete: false,
         };
         d.take(commands);
         d
@@ -708,18 +724,21 @@ impl<S: Store> Driver<S> {
         for (k, pair) in trace.states.windows(2).enumerate() {
             let (prev, next) = (&pair[0], &pair[1]);
             let index = k + 1;
-            let action = infer(prev, next).map_err(|why| Divergence::Mismatch {
-                step: index,
-                action: "?".into(),
-                why: format!("cannot tell the action: {why}"),
-            })?;
-            *stats.steps.entry(action.kind(next)).or_default() += 1;
+            let action =
+                infer(prev, next).map_err(|why| Divergence::Unknown { step: index, why })?;
             self.notices.clear();
+            self.cleared_complete = false;
             let step = Step {
                 index,
                 action: &action,
             };
             self.apply(&action, prev, &step)?;
+            let kind = if self.cleared_complete {
+                "clearHint-complete".to_string()
+            } else {
+                action.kind(next)
+            };
+            *stats.steps.entry(kind).or_default() += 1;
             self.poke_timers();
             self.check(next, &step)?;
         }
@@ -868,6 +887,12 @@ impl<S: Store> Driver<S> {
                         why: format!("a second shell worker begins on {inst}"),
                     });
                 }
+                if firing.get("kind").str() == "send" {
+                    return Err(Divergence::NotShellRun {
+                        step: step.index,
+                        why: "messages between instances are not part of the shell yet".into(),
+                    });
+                }
                 let id = self.inst(inst);
                 let Some(Command::Read { last, .. }) =
                     self.take_pending(|c| matches!(c, Command::Read { id: i, .. } if *i == id))
@@ -953,10 +978,17 @@ impl<S: Store> Driver<S> {
                                 self.mismatch(step, format!("the shell does not read {inst}"))
                             );
                         }
+                        self.cleared_complete = true;
                     }
                 }
             }
             Action::Recheck | Action::Stutter => {}
+            Action::Message => {
+                return Err(Divergence::NotShellRun {
+                    step: step.index,
+                    why: "messages between instances are not part of the shell yet".into(),
+                });
+            }
             Action::Commit { inst, error } => {
                 let id = self.inst(inst);
                 let Some(Command::Fire { fire, .. }) =
@@ -1197,12 +1229,16 @@ impl<S: Store> Driver<S> {
                 .iter()
                 .find(|&&t| instance.marking.lowest_binding(&self.net, t).is_some())
                 .ok_or("no finishing transition is enabled")?,
-            "send" => return Err("messages between instances are not part of the shell yet".into()),
             other => return Err(format!("a firing of kind {other}")),
         })
     }
 
-    /// The durable state of the store, projected onto the model's.
+    /// The durable state of the store, projected onto the model's. Three parts of a journal record are derived rather
+    /// than read, as the model has them: its base is its position (the store numbers records by the version they
+    /// produced), the token a consumption takes is the oldest in the place by the journal (the binding is not
+    /// mapped back), and the attempt of a result or failure token is the attempt of its entry (the store accepts a
+    /// token only for the current attempt and keeps it when it closes the entry). With at most one token per inbox
+    /// place, as in the traces, the second is exact; a wrong token would show in the marking.
     fn durable(&mut self) -> Result<Durable, StoreError> {
         let mut instances = BTreeMap::new();
         let mut outbox = BTreeMap::new();

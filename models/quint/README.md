@@ -214,7 +214,7 @@ table when the model changes.
 | Apalache, bounded | `effects` and `full`, 4 steps | no violation of `Safety`, 3 min; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 19 of 19 invariant mutants detected; the four terminal-state mutants need TLC |
 | mutants, TLC | as named in `mutations.txt` | 23 of 23 detected; counterexamples of 2 to 22 states |
-| model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 6 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
+| model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.
@@ -254,10 +254,12 @@ driver in `model_based/driver.rs`), so that the Rust code is held to the protoco
 3. After each step the driver projects the durable state of the store (instance versions, journals, inbox tokens,
    outbox entries with attempts and leases, completion) onto the model's and compares the two. Of the volatile state
    it compares what the shell exposes: whether it has stopped after a store error, the attempts handed out, the
-   replies, the watched leases, the ready hints, and that no timer token and no expiry comes before the model allows.
+   replies, the watched leases, the ready hints, and that the timer service and the effect worker, told the time when
+   they ask to be woken as the engine tells them, write no timer token and expire no lease before the model allows.
 4. Every scenario and every simulated run must replay without a difference. Every counterexample of a mutant must part
-   from the shell, which does not have the defect: a shell with the defect would follow the run, and the test would
-   fail.
+   from the shell, which does not have the defect, at a step the shell takes differently (the test prints where). This
+   check is weaker than the replays: a run may part from the shell for another reason before its defect shows, so a
+   shell with the defect does not always follow the counterexample to its end.
 
 The model lets the shell hand an attempt out at any time before it watches the expiry (`dispatch`); the shell decides
 when the machine takes the reply to the lease (CONC-010). The driver gives that reply as late as the step allows: a
@@ -265,7 +267,8 @@ when the machine takes the reply to the lease (CONC-010). The driver gives that 
 of the lease.
 
 A fixed set of traces lies in `crates/statur-shell/tests/traces` (seed 1, `./traces.sh fixed`) and runs in S0 without
-Node.js. The nightly stage writes a fresh set with a random seed and replays it (`model-based-fresh` in
-[docs/ci.md](../../docs/ci.md)). The library `quint-connect` was considered and not used: it runs Quint at test time
+Node.js; it is chosen so that it takes every kind of step the tests require. The nightly stage checks that the fixed
+set is current with the model (`./traces.sh check`), then writes a fresh set with a random seed and replays it
+(`model-based-fresh` in [docs/ci.md](../../docs/ci.md)). The library `quint-connect` was considered and not used: it runs Quint at test time
 and cannot replay stored traces, and the traces of `quint test` lack the action names it needs; the driver reads the
 traces with a small JSON reader of its own.

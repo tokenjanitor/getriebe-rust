@@ -89,15 +89,18 @@ impl Value {
 pub fn parse_trace(text: &str) -> Result<Trace, String> {
     let json = Parser::new(text).document()?;
     let top = itf(json)?;
-    let vars = top
-        .get("vars")
-        .items()
+    let field = |name: &str| match &top {
+        Value::Record(r) => match r.get(name) {
+            Some(Value::List(items)) => Ok(items),
+            _ => Err(format!("a trace has no list {name}")),
+        },
+        _ => Err("a trace is not a JSON object".to_string()),
+    };
+    let vars = field("vars")?
         .iter()
         .map(|v| short(v.str()).to_string())
         .collect();
-    let states = top
-        .get("states")
-        .items()
+    let states = field("states")?
         .iter()
         .map(|s| match s {
             Value::Record(r) => Value::Record(
@@ -409,6 +412,8 @@ mod tests {
             r#""abc"#,
             "nul",
             r#"{"vars":[],"states":[]} x"#,
+            r#"{"vars":[]}"#,
+            "[]",
         ] {
             assert!(parse_trace(text).is_err(), "{text}");
         }

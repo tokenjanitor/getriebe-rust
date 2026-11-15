@@ -71,11 +71,12 @@ quint() {
   (cd models/quint && "$@")
 }
 
-# Replays fresh traces of the protocol model against the shell: the scenarios, simulated runs with a random seed and
-# counterexamples of the mutants (models/quint/traces.sh, which prints the seed). The fixed set in
-# crates/statur-shell/tests/traces runs in S0.
+# Checks that the fixed traces of the model-based tests (crates/statur-shell/tests/traces, run in S0) are current with
+# the model, then replays fresh traces against the shell: the scenarios, simulated runs with a random seed and
+# counterexamples of the mutants (models/quint/traces.sh, which prints the seed).
 fresh_traces() {
   local dir="$RUN_TMP/traces"
+  quint ./traces.sh check || return 1
   SIM_TRACES=40 quint ./traces.sh "$dir" || return 1
   STATUR_TRACES="$dir" cargo test --quiet -p statur-shell --test model_based
 }

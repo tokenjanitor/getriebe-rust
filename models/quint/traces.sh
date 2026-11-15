@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Traces of the protocol model for the model-based tests of the shell (crates/statur-shell/tests/model_based.rs).
 #
-#   ./traces.sh fixed          rewrite the fixed set in crates/statur-shell/tests/traces (seed 1)
+#   ./traces.sh fixed          rewrite the fixed set in crates/statur-shell/tests/traces
+#   ./traces.sh check          check that the fixed set is what `fixed` would write (it is when the model is unchanged)
 #   ./traces.sh <dir> [seed]   write fresh traces into <dir> (a random seed unless given)
 #
 # Each set has three folders: `scenarios` (the scenarios of scenarios.qnt that the shell can run), `simulation`
@@ -12,8 +13,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 QUINT=(npx --no-install quint)
+FIXED=../../crates/statur-shell/tests/traces
+# The fixed set: its seed and number of simulated runs, chosen so that it takes every kind of step the tests require.
+FIXED_SEED=1
+FIXED_SIM_TRACES=10
 SIM_TRACES=${SIM_TRACES:-6}
-SIM_STEPS=${SIM_STEPS:-40}
+SIM_STEPS=40
 
 # The scenarios without messages between instances (not part of the shell yet) and without two shell workers on
 # one instance (the shell has one at a time, CONC-001): versionConflictTest has two.
@@ -26,9 +31,11 @@ SCENARIOS=(
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+check=false
 case "${1:-}" in
-  fixed) out=../../crates/statur-shell/tests/traces; seed=1 ;;
-  "") fail "usage: $0 fixed | <dir> [seed]" ;;
+  fixed) out=$FIXED; seed=$FIXED_SEED; SIM_TRACES=$FIXED_SIM_TRACES ;;
+  check) out=$(mktemp -d); seed=$FIXED_SEED; SIM_TRACES=$FIXED_SIM_TRACES; check=true ;;
+  "") fail "usage: $0 fixed | check | <dir> [seed]" ;;
   *) out=$1; seed=${2:-$RANDOM$RANDOM} ;;
 esac
 echo "traces into $out, seed $seed"
@@ -91,3 +98,9 @@ while read -r name expected config; do
   n=$((n + 1))
 done < <(grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$')
 echo "$n counterexamples"
+
+if $check; then
+  diff -r -q "$out" "$FIXED" || fail "the fixed traces are stale; run ./traces.sh fixed"
+  rm -rf "$out"
+  echo "the fixed traces are current"
+fi

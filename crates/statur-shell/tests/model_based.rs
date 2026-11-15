@@ -9,7 +9,7 @@
 //! `STATUR_TRACES=<dir>` the tests read the traces from `<dir>` instead (the same layout), for fresh traces.
 //!
 //! FIRE-002, FIRE-003, FIRE-006, FIRE-007, FIRE-008, STORE-004, STORE-005, CONC-001, CONC-002, CONC-003, CONC-008,
-//! CONC-010, TIME-001
+//! CONC-009, CONC-010, TIME-001
 
 mod common;
 #[path = "model_based/driver.rs"]
@@ -72,6 +72,7 @@ fn on_sqlite(trace: &itf::Trace) -> Result<Stats, Divergence> {
 fn all_replay(kind: &str) -> Stats {
     let mut stats = Stats::default();
     for (name, trace) in traces(kind) {
+        eprintln!("replaying {kind}/{name}");
         for (store, run) in [
             ("model store", on_model_store as fn(&itf::Trace) -> _),
             ("SQLite", on_sqlite),
@@ -97,13 +98,16 @@ fn simulated_runs_run_against_the_shell() {
 }
 
 /// A counterexample of a mutant is a run of the defective protocol: the shell, which does not have the defect, must
-/// part from it, and not because the run is outside what the shell can do at all.
+/// part from it at a step it takes differently, not because the run is outside what the shell can do or the driver
+/// cannot tell a step. Where it parts is printed: the check is weaker than the replays above, since a run may part
+/// from the shell for another reason before the defect shows.
 #[test]
 fn the_shell_parts_from_every_counterexample_of_a_mutant() {
     for (name, trace) in traces("mutants") {
+        eprintln!("replaying mutants/{name}");
         match on_model_store(&trace) {
             Err(d @ Divergence::Mismatch { .. }) => eprintln!("mutants/{name}: {d}"),
-            Err(d @ Divergence::NotShellRun { .. }) => panic!("mutants/{name}: {d}"),
+            Err(d) => panic!("mutants/{name}: {d}"),
             Ok(_) => panic!("mutants/{name}: the shell follows the run of the mutant"),
         }
     }
