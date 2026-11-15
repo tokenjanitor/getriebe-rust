@@ -4,8 +4,8 @@
  * constants; the intended protocol has BUGS = Set().
  */
 
-/// Two instances with every kind of outbox entry. For the simulator and for
-/// Apalache with bounded depth.
+/// Two instances with every kind of outbox entry, withdraw and messages from
+/// outside. For the simulator and for Apalache with bounded depth.
 module full {
   import protocol(
     INSTANCES = Set("a", "b"),
@@ -21,6 +21,11 @@ module full {
     MAX_REPORTS = 2,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
     BUGS = Set()
   ).* from "./protocol"
 }
@@ -41,6 +46,11 @@ module effects {
     MAX_REPORTS = 2,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
     BUGS = Set()
   ).* from "./protocol"
 }
@@ -63,6 +73,11 @@ module shell {
     MAX_REPORTS = 2,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
     BUGS = Set()
   ).* from "./protocol"
 }
@@ -83,6 +98,11 @@ module messages {
     MAX_REPORTS = 1,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
     BUGS = Set()
   ).* from "./protocol"
 }
@@ -104,6 +124,66 @@ module mixed {
     MAX_REPORTS = 1,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// One instance with an effect and a timer that firings may withdraw (NET-010,
+/// FIRE-012): an answer races the withdrawing firing, also across a crash.
+/// One shell worker; the version check meets the answers. For TLC.
+module withdraw {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// An event-based gateway: one instance sets a timer and waits for a message
+/// from outside, and a firing may withdraw the timer. The sender sends two
+/// messages of one name, each up to twice (EXEC-006, STORE-012); one catch, so
+/// a message may stay when the instance completes (FIRE-008, EXEC-007). For TLC.
+module gateway {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("timers"),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
     BUGS = Set()
   ).* from "./protocol"
 }

@@ -22,9 +22,9 @@ APALACHE_STEPS=${APALACHE_STEPS:-4}
 APALACHE_CONFIGS=${APALACHE_CONFIGS:-"effects full"}
 SIM_STEPS=${SIM_STEPS:-40}
 SIM_SAMPLES=${SIM_SAMPLES:-2000}
-TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed"}
-# Liveness checking slows TLC down several times; by default only for effects.
-TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects"}
+TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed withdraw gateway"}
+# Liveness checking slows TLC down several times; by default only for the configurations where it stays affordable.
+TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects withdraw gateway"}
 
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -43,9 +43,11 @@ quick() {
     "${QUINT[@]}" typecheck "$f" >/dev/null || fail "type check of $f"
   done
   echo "== scenarios"
-  "${QUINT[@]}" test scenarios.qnt --main=scenarios --max-samples=1 || fail "scenarios"
+  for m in scenarios workflowScenarios messageScenarios; do
+    "${QUINT[@]}" test scenarios.qnt --main="$m" --max-samples=1 || fail "scenarios of $m"
+  done
   echo "== simulation"
-  for m in full effects messages mixed; do
+  for m in full effects messages mixed withdraw gateway; do
     "${QUINT[@]}" run checks.qnt --main="$m" --invariant=Safety \
       --max-steps="$SIM_STEPS" --max-samples="$SIM_SAMPLES" >/dev/null || fail "simulation of $m"
     echo "ok $m"

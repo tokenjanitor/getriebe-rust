@@ -47,6 +47,19 @@ module protocol {
   const MAX_CRASHES: int
   /// Commit or sync errors with unknown outcome.
   const MAX_STORE_ERRORS: int
+  /// Inbox places that a firing may withdraw (NET-010): "results" for effects,
+  /// "timers" for timers. Empty in the configurations without withdraw.
+  const WITHDRAW_PLACES: Set[str]
+  /// Message places for messages from outside, one per message name
+  /// (EXEC-006). Empty in the configurations without them.
+  const MESSAGE_NAMES: Set[str]
+  /// The messages from outside that a sender may send to every instance, as
+  /// pairs of message name and message id.
+  const EXTERNAL: Set[(str, int)]
+  /// How often the sender sends one message: more than once, it retries.
+  const MAX_SENDS: int
+  /// Catches per instance: firings that wait for a message from outside.
+  const MAX_CATCHES: int
   /// Deliberate defects, empty for the intended protocol.
   const BUGS: Set[str]
 
@@ -61,23 +74,24 @@ module protocol {
   /// commit that writes the token, so it grows in commit order.
   type Token = {
     tid: int,
-    kind: str,      // "result" | "failure" | "message" | "timer"
+    kind: str,      // "result" | "failure" | "message" | "timer" | "external"
     src: Id,        // the outbox entry the token answers
     attempt: int,   // effects: the attempt whose result this is
     deadline: int,  // timers: the stored deadline
     at: int,        // timers: the clock when the token was written
     sender: str,    // messages: the sending instance
     seq: int,       // messages: sequence number per sender and receiver
+    mid: int,       // messages from outside: the message id
   }
 
   /// A journal record. Every write to an instance appends one: a firing
-  /// ("effect", "send", "timer", "consume", "complete") or a token written into
-  /// an inbox place ("inbox").
+  /// ("effect", "send", "timer", "consume", "withdraw", "await", "catch",
+  /// "complete") or a token written into an inbox place ("inbox").
   type JournalRecord = {
     base: int,      // the instance version the write was computed on
     kind: str,
-    place: str,     // "consume" and "inbox": the inbox place
-    token: Token,   // "consume" and "inbox": the token
+    place: str,     // "consume", "catch", "inbox": the inbox place; "withdraw": the withdrawn place
+    token: Token,   // "consume", "catch" and "inbox": the token
     target: str,    // "send": the receiver
     deadline: int,  // "timer": the deadline
     entry: Id,      // "effect", "send", "timer": the new outbox entry
@@ -93,6 +107,8 @@ module protocol {
     seqOut: str -> int,         // next sequence number per receiver
     seqIn: str -> int,          // next expected sequence number per sender
     nextTid: int,
+    waiting: int,               // catches waiting for a message: tokens outside the inbox places
+    nCatches: int,
   }
 
   /// One instance in the store.
@@ -106,7 +122,7 @@ module protocol {
     seq: int,        // messages
     deadline: int,   // timers
     open: bool,
-    outcome: str,    // "" | "result" | "failed" | "delivered" | "undeliverable" | "fired"
+    outcome: str,    // "" | "result" | "failed" | "delivered" | "undeliverable" | "fired" | "withdrawn"
     attempt: int,    // effects: 0 = not handed out yet
     leaseUntil: int, // effects: the lease expires when the clock passes it
   }
@@ -126,6 +142,7 @@ module protocol {
     toDispatch: Set[(Id, int)], // durable leases not yet handed to a worker
     toClose: Set[(Id, str)],  // delivered messages whose sender entry is still open
     inFlight: Set[Id],        // only for the mutant close_before_deliver
+    seen: Set[(str, int)],    // only for the mutant dedup_in_memory: accepted message ids
     halted: bool,             // after a store error, until the restart
   }
 
@@ -134,6 +151,7 @@ module protocol {
     now: int,
     issued: Set[(Id, int)],    // attempts handed to external workers
     reports: (Id, int) -> int, // reports per attempt so far
+    sent: (str, str, int) -> int, // sends per instance, message name and message id so far
   }
 
   /// Ghost state for the properties; not part of the system.
@@ -145,15 +163,19 @@ module protocol {
     lostLast: Set[Id],         // effects whose last attempt a crash or store error kept from its hand-out
     errorSinceRestart: bool,
     visibleAfterError: bool,   // a reply or dispatch happened after a store error
+    answered: Set[(str, str, int, str)], // answers to the sender of a message: instance, name, id, outcome
   }
 
   // ---------------------------------------------------------------------------
   // Constants and helpers
 
-  pure val PLACES: Set[str] = Set("results", "messages", "timers")
+  /// The inbox places that count for completion: results and failures of
+  /// effects, messages between instances, timers.
+  pure val BASE_PLACES: Set[str] = Set("results", "messages", "timers")
+  pure val PLACES: Set[str] = BASE_PLACES.union(MESSAGE_NAMES)
   pure val noId: Id = ("", -1)
   pure val noToken: Token =
-    { tid: -1, kind: "", src: noId, attempt: -1, deadline: -1, at: -1, sender: "", seq: -1 }
+    { tid: -1, kind: "", src: noId, attempt: -1, deadline: -1, at: -1, sender: "", seq: -1, mid: -1 }
   pure val noEntry: Entry =
     { kind: "", owner: "", target: "", seq: -1, deadline: -1, open: false, outcome: "",
       attempt: -1, leaseUntil: -1 }
@@ -162,6 +184,11 @@ module protocol {
   pure def bug(name: str): bool = BUGS.contains(name)
 
   pure def others(i: str): Set[str] = INSTANCES.exclude(Set(i))
+
+  /// The inbox place of its owner that an outbox entry answers into; a
+  /// message between instances answers into the receiver, not the owner.
+  pure def answerPlace(e: Entry): str =
+    if (e.kind == "effect") "results" else if (e.kind == "timer") "timers" else ""
 
   pure def mkRec(base: int, kind: str, place: str, token: Token, target: str, deadline: int, entry: Id): JournalRecord =
     { base: base, kind: kind, place: place, token: token, target: target, deadline: deadline, entry: entry }
@@ -175,6 +202,8 @@ module protocol {
     seqOut: others(i).mapBy(j => 0),
     seqIn: others(i).mapBy(j => 0),
     nextTid: 0,
+    waiting: 0,
+    nCatches: 0,
   }
 
   /// The effect of one journal record on the marking. Used both when a write
@@ -184,7 +213,16 @@ module protocol {
     else if (r.kind == "send") { ...m, nEntries: m.nEntries + 1, seqOut: m.seqOut.setBy(r.target, n => n + 1) }
     else if (r.kind == "timer") { ...m, nEntries: m.nEntries + 1, nTimers: m.nTimers + 1 }
     else if (r.kind == "consume") { ...m, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
-    else if (r.kind == "complete") { ...m, done: true }
+    // NET-010: a withdraw empties the place, in the live marking and in replay.
+    else if (r.kind == "withdraw") { ...m, inbox: m.inbox.set(r.place, List()) }
+    else if (r.kind == "await") { ...m, waiting: m.waiting + 1, nCatches: m.nCatches + 1 }
+    else if (r.kind == "catch")
+      { ...m, waiting: m.waiting - 1, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
+    // FIRE-008: tokens in message places stay. Defect complete_drops_messages: completion discards them.
+    else if (r.kind == "complete")
+      { ...m, done: true,
+              inbox: if (bug("complete_drops_messages")) MESSAGE_NAMES.fold(m.inbox, (ib, n) => ib.set(n, List()))
+                     else m.inbox }
     else {
       ...m,
       inbox: m.inbox.setBy(r.place, l => l.append(r.token)),
@@ -247,14 +285,34 @@ module protocol {
       if (s.m.nTimers < MAX_TIMERS) DEADLINES.map(d => mkRec(v, "timer", "", noToken, "", d, newId)) else Set()
     val consumes =
       if (bug("consume_any"))
-        PLACES.map(p => s.m.inbox.get(p).indices().map(k => mkRec(v, "consume", p, s.m.inbox.get(p)[k], "", -1, noId))).flatten()
+        BASE_PLACES.map(p => s.m.inbox.get(p).indices().map(k => mkRec(v, "consume", p, s.m.inbox.get(p)[k], "", -1, noId))).flatten()
       else
-        PLACES.filter(p => s.m.inbox.get(p).length() > 0)
+        BASE_PLACES.filter(p => s.m.inbox.get(p).length() > 0)
           .map(p => mkRec(v, "consume", p, s.m.inbox.get(p).head(), "", -1, noId))
-    val quiet = PLACES.forall(p => s.m.inbox.get(p).length() == 0)
+    // NET-010: a withdraw of a place that holds a token or awaits an answer.
+    // Withdrawing nothing is a firing without effect on the protocol.
+    val withdraws = WITHDRAW_PLACES
+      .filter(p => s.m.inbox.get(p).length() > 0 or openEntries(i).exists(id => answerPlace(db.outbox.get(id)) == p))
+      .map(p => mkRec(v, "withdraw", p, noToken, "", -1, noId))
+    // A catch first waits (a token outside the inbox places), then consumes the
+    // oldest token of a message place. A message may come before or after.
+    val awaits =
+      if (MESSAGE_NAMES != Set() and s.m.nCatches < MAX_CATCHES) Set(mkRec(v, "await", "", noToken, "", -1, noId))
+      else Set()
+    val catches =
+      if (s.m.waiting > 0)
+        MESSAGE_NAMES.filter(n => s.m.inbox.get(n).length() > 0)
+          .map(n => mkRec(v, "catch", n, s.m.inbox.get(n).head(), "", -1, noId))
+      else Set()
+    // FIRE-008, EXEC-007: tokens in message places do not count. Defect
+    // complete_blocked_by_message: they do.
+    val quiet = BASE_PLACES.forall(p => s.m.inbox.get(p).length() == 0)
+      and s.m.waiting == 0
+      and (not(bug("complete_blocked_by_message")) or MESSAGE_NAMES.forall(n => s.m.inbox.get(n).length() == 0))
       and (openEntries(i) == Set() or bug("complete_with_open_entry"))
     val complete = if (quiet) Set(mkRec(v, "complete", "", noToken, "", -1, noId)) else Set()
-    if (s.m.done) Set() else effects.union(sends).union(timers).union(consumes).union(complete)
+    if (s.m.done) Set()
+    else effects.union(sends).union(timers).union(consumes).union(withdraws).union(awaits).union(catches).union(complete)
   }
 
   /// Write token `t` into place `p` of instance `i` as one store transaction.
@@ -271,6 +329,16 @@ module protocol {
 
   def closeEntry(id: Id, outcome: str): Id -> Entry =
     db.outbox.setBy(id, e => { ...e, open: false, outcome: outcome })
+
+  /// FIRE-012: a firing of instance `i` that withdraws place `p` closes every
+  /// entry of `i` that is open and answers into `p`. The version check makes
+  /// "open in the transaction" the same as "open before the firing": an entry
+  /// that answers into the instance closes only with a write to it.
+  def withdrawEntries(i: str, p: str): Id -> Entry =
+    db.outbox.keys().mapBy(id => {
+      val e = db.outbox.get(id)
+      if (e.owner == i and e.open and answerPlace(e) == p) { ...e, open: false, outcome: "withdrawn" } else e
+    })
 
   def nReports(k: (Id, int)): int =
     if (env.reports.keys().contains(k)) env.reports.get(k) else 0
@@ -310,9 +378,10 @@ module protocol {
       toDispatch: Set(),
       toClose: Set(),
       inFlight: Set(),
+      seen: Set(),
       halted: false,
     },
-    env' = { now: 0, issued: Set(), reports: Map() },
+    env' = { now: 0, issued: Set(), reports: Map(), sent: Map() },
     ghost' = {
       history: INSTANCES.mapBy(i => List()),
       replies: Set(),
@@ -321,6 +390,7 @@ module protocol {
       lostLast: Set(),
       errorSinceRestart: false,
       visibleAfterError: false,
+      answered: Set(),
     },
   }
 
@@ -399,7 +469,10 @@ module protocol {
       err == "none" or ghost.storeErrors < MAX_STORE_ERRORS,
       db' = if (applied)
               { store: db.store.set(i, appendRec(s, r)),
-                outbox: if (createsEntry(r)) db.outbox.put(r.entry, entryFor(s, i, r)) else db.outbox }
+                outbox: if (createsEntry(r)) db.outbox.put(r.entry, entryFor(s, i, r))
+                        // FIRE-012. Defect withdraw_keeps_entries: the entries stay open.
+                        else if (r.kind == "withdraw" and not(bug("withdraw_keeps_entries"))) withdrawEntries(i, r.place)
+                        else db.outbox }
             else db,
       env' = env,
       if (err == "none") all {
@@ -562,7 +635,9 @@ module protocol {
     val written = writeInbox(o, "timers", t)
     all {
       not(shell.halted),
-      e.kind == "timer", e.open,
+      e.kind == "timer",
+      // STORE-010: only for an open entry. Defect timer_after_withdraw: also for a withdrawn one.
+      e.open or (bug("timer_after_withdraw") and e.outcome == "withdrawn"),
       env.now >= e.deadline or bug("timer_early"),
       db' = { store: written._1, outbox: closeEntry(id, "fired") },
       shell' = { ...shell, ready: shell.ready.union(Set(o)) },
@@ -657,6 +732,60 @@ module protocol {
   }
 
   // ---------------------------------------------------------------------------
+  // Messages from outside (STORE-012, EXEC-006)
+
+  def nSent(k: (str, str, int)): int =
+    if (env.sent.keys().contains(k)) env.sent.get(k) else 0
+
+  /// Whether instance `i` has accepted a message with id `mid`. The store keeps
+  /// the ids with the instance (the journal holds them); the defect
+  /// dedup_in_memory keeps them in the memory of the engine instead.
+  def accepted(i: str, mid: int): bool =
+    if (bug("dedup_in_memory")) shell.seen.contains((i, mid))
+    else inboxRecs(i).select(r => r.token.kind == "external" and r.token.mid == mid).length() > 0
+
+  /// What the store answers to message `mid` of name `n` for instance `i`.
+  def messageOutcome(i: str, n: str, mid: int): str = {
+    val s = instOf(i)
+    if (s.m.done and not(bug("message_after_complete"))) "complete"
+    else if (accepted(i, mid) and not(bug("no_message_dedup"))) "already"
+    else if (s.m.inbox.get(n).length() > 0 and not(bug("no_busy_check"))) "busy"
+    else "accepted"
+  }
+
+  /// A sender outside the engine sends message `mid` of name `n` to instance
+  /// `i`, at least once: it may send again, for example after a lost answer.
+  /// The store accepts it in one transaction of the instance, or rejects it and
+  /// changes nothing (STORE-012); the answer leaves after the commit
+  /// (STORE-004). An accepted message is an inbox token, so it sets the ready
+  /// hint (CONC-009).
+  action receiveMessage(i: str, n: str, mid: int): bool = {
+    val k = (i, n, mid)
+    val outcome = messageOutcome(i, n, mid)
+    val t = { ...noToken, kind: "external", mid: mid }
+    val written = writeInbox(i, n, t)
+    val answered = ghost.answered.union(Set((i, n, mid, outcome)))
+    all {
+      not(shell.halted),
+      EXTERNAL.contains((n, mid)),
+      nSent(k) < MAX_SENDS,
+      env' = { ...env, sent: env.sent.put(k, nSent(k) + 1) },
+      if (outcome == "accepted") all {
+        db' = { ...db, store: written._1 },
+        shell' = { ...shell,
+                   // Defect message_without_hint: the instance is not woken.
+                   ready: if (bug("message_without_hint")) shell.ready else shell.ready.union(Set(i)),
+                   seen: if (bug("dedup_in_memory")) shell.seen.union(Set((i, mid))) else shell.seen },
+        ghost' = { ...ghost, history: written._2, answered: answered },
+      } else all {
+        db' = db,
+        shell' = shell,
+        ghost' = { ...ghost, answered: answered },
+      },
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Crash and restart
 
   /// The engine process dies at any point and restarts. Volatile state is lost;
@@ -686,6 +815,7 @@ module protocol {
         toDispatch: Set(),
         toClose: Set(),
         inFlight: Set(),
+        seen: Set(),
         halted: false,
       },
       env' = env,
@@ -701,8 +831,9 @@ module protocol {
   // Terminal states
 
   val allEntriesClosed: bool = db.outbox.keys().forall(id => not(db.outbox.get(id).open))
+  /// Message places may keep a token for good (FIRE-008).
   val allInboxesEmpty: bool =
-    INSTANCES.forall(i => PLACES.forall(p => db.store.get(i).m.inbox.get(p).length() == 0))
+    INSTANCES.forall(i => BASE_PLACES.forall(p => db.store.get(i).m.inbox.get(p).length() == 0))
   val noWorkInProgress: bool =
     WORKERS.forall(w => shell.workers.get(w).phase == "idle")
       and shell.toClose == Set() and shell.inFlight == Set() and shell.toDispatch == Set()
@@ -712,8 +843,10 @@ module protocol {
   val resolved: bool = allEntriesClosed and allInboxesEmpty and noWorkInProgress
 
   /// Resolved, and no instance has anything left to fire: every instance has
-  /// done all its work, so no ready hint can have been lost on the way.
+  /// done all its work, so no ready hint can have been lost on the way. Each
+  /// instance is complete or waits for a message that may never come.
   val final: bool = resolved and INSTANCES.forall(i => enabledFirings(i) == Set())
+    and INSTANCES.forall(i => db.store.get(i).m.done or db.store.get(i).m.waiting > 0)
 
   /// Stuttering is allowed only in a final state. A state in which no other
   /// action is enabled and that is not final is therefore a deadlock, which TLC
@@ -759,6 +892,9 @@ module protocol {
     closeDelivered(c._1, c._2),
     nondet id = shell.inFlight.oneOf()
     arrive(id),
+    nondet i = INSTANCES.oneOf()
+    nondet x = EXTERNAL.oneOf()
+    receiveMessage(i, x._1, x._2),
     crash,
     quiescent,
   }
@@ -810,6 +946,8 @@ module protocol {
     val e = db.outbox.get(id)
     if (e.kind == "effect" and e.open)
       e.attempt == 0 or shell.watched.contains(id) or shell.halted
+    // FIRE-012: a withdrawn entry is no longer awaited.
+    else if (e.outcome == "withdrawn") true
     else if (e.kind == "message" and not(e.open))
       e.outcome == "undeliverable" or answers(id) != Set()
     else if (not(e.open))
@@ -854,7 +992,7 @@ module protocol {
   /// CONC-007: the tokens of each inbox place are consumed in commit order.
   val InboxConsumedInCommitOrder: bool = INSTANCES.forall(i => PLACES.forall(p => {
     val written = journalOf(i).select(r => r.kind == "inbox" and r.place == p)
-    val consumed = journalOf(i).select(r => r.kind == "consume" and r.place == p)
+    val consumed = journalOf(i).select(r => (r.kind == "consume" or r.kind == "catch") and r.place == p)
     consumed.length() <= written.length()
       and consumed.indices().forall(k => consumed[k].token.tid == written[k].token.tid)
   }))
@@ -871,15 +1009,79 @@ module protocol {
   val TimerNotEarly: bool = INSTANCES.forall(i =>
     inboxRecs(i).select(r => r.token.kind == "timer").foldl(true, (ok, r) => ok and r.token.at >= r.token.deadline))
 
-  /// FIRE-008: a completed instance has no token and no open outbox entry, and
-  /// nothing is committed to it after the completion.
+  /// FIRE-008, EXEC-007, STORE-011, STORE-012: a completed instance has no
+  /// token outside its message places, no waiting catch and no open outbox
+  /// entry, and nothing is committed to it after the completion, also no
+  /// message.
   val CompleteMeansQuiet: bool = INSTANCES.forall(i => {
     val s = db.store.get(i)
     s.m.done implies and {
-      PLACES.forall(p => s.m.inbox.get(p).length() == 0),
+      BASE_PLACES.forall(p => s.m.inbox.get(p).length() == 0),
+      s.m.waiting == 0,
       openEntries(i) == Set(),
       s.journal.length() > 0 and s.journal[s.journal.length() - 1].kind == "complete",
     }
+  })
+
+  /// The number of outbox entries that instance `i` created before journal
+  /// position `k`. Entry ids count the entries of their owner, so entry
+  /// (i, n) was created before position `k` exactly when n is smaller.
+  def entriesBefore(i: str, k: int): int = journalOf(i).slice(0, k).select(r => createsEntry(r)).length()
+
+  /// NET-010, FIRE-012, STORE-010: a withdraw takes back what it names. After
+  /// a firing of instance `i` withdraws an inbox place, every entry of `i`
+  /// created before it that answers into the place is closed (answered before,
+  /// or withdrawn), and no token that answers such an entry enters the place
+  /// later. An entry closed as withdrawn has no answer at all.
+  val WithdrawTakesBack: bool = and {
+    INSTANCES.forall(i => {
+      val j = journalOf(i)
+      j.indices().forall(k => j[k].kind == "withdraw" implies {
+        val before = entriesBefore(i, k)
+        and {
+          db.outbox.keys().forall(id => {
+            val e = db.outbox.get(id)
+            (id._1 == i and id._2 < before and answerPlace(e) == j[k].place) implies not(e.open)
+          }),
+          j.indices().forall(x =>
+            (x > k and j[x].kind == "inbox" and j[x].place == j[k].place and j[x].token.src._1 == i)
+              implies j[x].token.src._2 >= before),
+        }
+      })
+    }),
+    db.outbox.keys().forall(id => db.outbox.get(id).outcome == "withdrawn" implies answers(id) == Set()),
+  }
+
+  def externalRecs(i: str): List[JournalRecord] = inboxRecs(i).select(r => r.token.kind == "external")
+
+  /// STORE-012, EXEC-006: an instance accepts each message id at most once.
+  val MessageAcceptedOnce: bool = INSTANCES.forall(i => {
+    val got = externalRecs(i)
+    got.indices().forall(a => got.indices().forall(b => got[a].token.mid == got[b].token.mid implies a == b))
+  })
+
+  /// EXEC-006, STORE-012: at most one message of a name waits at a time, so
+  /// the values a catch reads are those of the message it consumes.
+  val OneMessageWaits: bool =
+    INSTANCES.forall(i => MESSAGE_NAMES.forall(n => db.store.get(i).m.inbox.get(n).length() <= 1))
+
+  /// EXEC-006, EXEC-007, FIRE-008: an accepted message stays in its place until
+  /// a catch consumes it, also when the instance completes without it.
+  val MessageKeptUntilConsumed: bool = INSTANCES.forall(i => {
+    val s = db.store.get(i)
+    externalRecs(i).foldl(true, (ok, r) => ok and (
+      s.m.inbox.get(r.place).select(t => t.tid == r.token.tid).length() == 1
+        or journalOf(i).select(x => x.kind == "catch" and x.token.tid == r.token.tid).length() == 1))
+  })
+
+  /// STORE-012, STORE-004: the answers to a sender are true. Accepted and
+  /// already accepted name a message that the instance holds in its durable
+  /// journal; complete names a complete instance.
+  val MessageAnswersTrue: bool = ghost.answered.forall(a => {
+    val held = externalRecs(a._1).select(r => r.token.mid == a._3 and r.place == a._2).length() == 1
+    if (a._4 == "accepted" or a._4 == "already") held
+    else if (a._4 == "complete") db.store.get(a._1).m.done
+    else true
   })
 
   /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
@@ -903,5 +1105,10 @@ module protocol {
     MessagesOnceInSenderOrder,
     TimerNotEarly,
     CompleteMeansQuiet,
+    WithdrawTakesBack,
+    MessageAcceptedOnce,
+    OneMessageWaits,
+    MessageKeptUntilConsumed,
+    MessageAnswersTrue,
   }
 }
