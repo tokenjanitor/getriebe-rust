@@ -723,7 +723,8 @@ fn sender_codes(sender: &str, others: &[(&str, &str)]) -> Vec<Code> {
         .collect()
 }
 
-// LANG-017: the target is a process of the deployment that receives the name, in any of the ways it can.
+// LANG-017, TRANS-016, TRANS-024: the target is a process of the deployment that receives the name, in any of the ways
+// it can, also under the id of a call node.
 #[test]
 fn msg_target() {
     let q = [("q.statur", RECEIVER)];
@@ -818,7 +819,8 @@ fn msg_key() {
     );
 }
 
-// LANG-017, DATA-007: every variable of `in` is declared in the target with its type and written by the message.
+// LANG-017, DATA-007, TRANS-016: every variable of `in` is declared in the target with its type and written by the
+// message.
 #[test]
 fn msg_data() {
     let q = [("q.statur", RECEIVER)];
@@ -961,4 +963,150 @@ fn loop_out() {
 fn empty_message_name() {
     let text = "process p\nstart s\ncatch m message \"\"\nend e\ns -> m -> e\n";
     assert_eq!(codes(text), [Code::Attr]);
+}
+
+// LANG-017: a name under a call that the checks cannot follow is not reported again; the call is.
+#[test]
+fn msg_target_behind_a_broken_call() {
+    let calling = |attrs: &str| {
+        format!(
+            "process q\ndata k: text correlation\nstart s\ncall c [{attrs}]\nend e\ns -> c -> e\n"
+        )
+    };
+    let send = sender("q", "c.m", "text", "v");
+    // the called process is in a file that could not be read, is missing, or the call names it in the wrong form
+    let broken = calling("process=b");
+    for others in [
+        vec![("q.statur", broken.as_str()), ("b.statur", "foo\n")],
+        vec![("q.statur", broken.as_str())],
+    ] {
+        assert_eq!(sender_codes(&send, &others), [Code::NotYet], "{others:?}");
+    }
+    let wrong_form = calling("process=a,b");
+    assert_eq!(
+        sender_codes(&send, &[("q.statur", &wrong_form)]),
+        [Code::NotYet]
+    );
+    // a name outside the broken call is still checked
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", ""), &[("q.statur", &broken)]),
+        [Code::NotYet, Code::MsgTarget]
+    );
+}
+
+// LANG-008, LANG-017, LANG-018: the checks of messages walk a cycle of calls once and leave it to `E-CALL-CYCLE`.
+#[test]
+fn messages_into_a_cycle_of_calls() {
+    let q =
+        "process q\ndata k: text correlation\nstart s\ncall c [process=b]\nend e\ns -> c -> e\n";
+    let b =
+        "process b\nstart s\ncatch w message \"m\"\ncall d [process=q]\nend e\ns -> w -> d -> e\n";
+    let found = diagnostics(&[
+        ("p.statur", &sender("q", "c.m", "text", "")),
+        ("q.statur", q),
+        ("b.statur", b),
+    ]);
+    let in_p: Vec<Code> = found
+        .iter()
+        .filter(|d| d.file == "p.statur")
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(in_p, [Code::NotYet]);
+    assert!(found.iter().any(|d| d.code == Code::CallCycle));
+    // every process calls every other one and has a message start: the walk stays linear in the processes
+    let n = 12;
+    let files: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            let calls: String = (0..n)
+                .filter(|&j| j != i)
+                .map(|j| format!("call c{j} [process=p{j}]\n"))
+                .collect();
+            let chain: String = (0..n)
+                .filter(|&j| j != i)
+                .map(|j| format!(" -> c{j}"))
+                .collect();
+            let text = format!(
+                "process p{i}\ndata k: text correlation\nstart s message \"go\"\n{calls}end e\ns{chain} -> e\n"
+            );
+            (format!("p{i}.statur"), text)
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(f, t)| (f.as_str(), t.as_str()))
+        .collect();
+    assert!(codes_of(&files).contains(&Code::CallCycle));
+}
+
+// LANG-017: no `E-MSG-KEY` against a correlation variable that is `E-CORR-TYPE` in the target.
+#[test]
+fn msg_key_after_corr_type() {
+    let bool_key = RECEIVER.replace("data k: text correlation", "data k: bool correlation");
+    let found = diagnostics(&[
+        ("p.statur", &sender("q", "m", "text", "v")),
+        ("q.statur", &bool_key),
+    ]);
+    let codes: Vec<Code> = found.iter().map(|d| d.code).collect();
+    assert_eq!(
+        codes,
+        [Code::NotYet, Code::NotYet, Code::CorrType],
+        "{found:?}"
+    );
+}
+
+// LANG-016: `out` on a node that takes none is `E-ATTR`, and not also `E-CORR-WRITE`.
+#[test]
+fn corr_write_only_where_out_is_taken() {
+    let with = |nodes: &str| {
+        format!("process p\ndata k: text correlation\nstart s\n{nodes}\nend e\ns -> t -> e\n")
+    };
+    for nodes in [
+        "send t message \"m\" [to=p key=k out=k]",
+        "catch t timer \"PT1M\" [out=k]",
+    ] {
+        let found: Vec<Code> = codes(&with(nodes))
+            .into_iter()
+            .filter(|c| *c == Code::CorrWrite || *c == Code::Attr)
+            .collect();
+        assert_eq!(found, [Code::Attr], "{nodes}");
+    }
+}
+
+// LANG-018, TRANS-024: the start of an event sub-process takes the name of the message start too; the message start
+// of a called process does not, since it is ignored in a call. The diagnostic names the node as the caller sees it.
+#[test]
+fn message_start_name_and_other_starts() {
+    let handler = "process p\ndata k: text correlation\nstart s message \"order\"\nsubprocess b\n  start bs\n  \
+                   service x\n  end be\n  bs -> x -> be\n  subprocess h event\n    start hs message \"order\"\n    \
+                   end he\n    hs -> he\nend e\ns -> b -> e\n";
+    assert_eq!(
+        codes(handler),
+        [Code::NotYet, Code::NotYet, Code::Attr, Code::NotYet]
+    );
+    let caller = "process p\ndata k: text correlation\nstart s message \"c.order\"\ncall c [process=b]\nend e\n\
+                  s -> c -> e\n";
+    let starting =
+        "process b\ndata k: text correlation\nstart s message \"order\"\nend e\ns -> e\n";
+    let found: Vec<Code> = diagnostics(&[("p.statur", caller), ("b.statur", starting)])
+        .iter()
+        .filter(|d| d.file == "p.statur")
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(found, [Code::NotYet, Code::NotYet]);
+    let catching = "process b\nstart s\ncatch w message \"order\"\nend e\ns -> w -> e\n";
+    let found = diagnostics(&[("p.statur", caller), ("b.statur", catching)]);
+    let attr = found
+        .iter()
+        .find(|d| d.code == Code::Attr)
+        .expect("the call receives `c.order`");
+    assert!(attr.message.contains("`c.w`"), "{attr}");
+}
+
+// LANG-017: a variable named twice in `in` is reported once.
+#[test]
+fn msg_data_once_per_variable() {
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", "w,w"), &[("q.statur", RECEIVER)]),
+        [Code::NotYet, Code::MsgData]
+    );
 }

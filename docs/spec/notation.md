@@ -289,7 +289,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`, `key`) | DATA-001 |
 | `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
 | `E-MSG-OUT` | catch nodes, message boundary events and message starts of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
-| `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
+| `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take; the name of a message start that another node of the process receives | LANG-001, LANG-018 |
 | `E-DURATION` | duration outside the allowed subset of ISO 8601, or longer than 2^63 - 1 milliseconds | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task (not `receive`, not `send` with a message), sub-process or call activity | LANG-013 |
 | `E-EVENTSUB-EDGE` | edge into or out of an event sub-process | LANG-014 |
@@ -299,7 +299,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-CORR-MISSING` | message start in a process without a correlation variable | LANG-018 |
 | `E-MSG-TARGET` | `to` names no process of the deployment, or the target receives no message of that name | LANG-017 |
 | `E-MSG-KEY` | `key` of a type other than `text` or `int`; target without a correlation variable, or one whose type is not that of `key` | LANG-017 |
-| `E-MSG-DATA` | variable of `in` not declared in the target with the same type, or not written by the message there | LANG-017 |
+| `E-MSG-DATA` | variable of `in` not declared in the target with the same type, or not written by the message there | LANG-017, DATA-007 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
 | `E-NOT-YET` | construct not translated yet | LANG-011 |
 | `E-BLOCK-SPLIT` | parallel branches inside a block or called process reach an end node without a join | LANG-012 |

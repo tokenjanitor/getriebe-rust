@@ -165,7 +165,7 @@ pub fn check(processes: &[Process], complete: bool) -> Vec<Diagnostic> {
         ck.process(p);
     }
     ck.calls(processes, complete);
-    ck.sends(processes, complete);
+    ck.between_instances(processes, complete);
     ck.diagnostics
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     ck.diagnostics
