@@ -92,10 +92,7 @@ impl Builder<'_> {
                 (Order::Parallel, Some(c)) => vec![c.real],
                 _ => vec![self.node_place(sc, n, &format!("{k}.out"), None)],
             };
-            let mut implicit = implicit(sc.process, n);
-            if let Some(index) = implicit.first_mut() {
-                index.ty = crate::graph::Type::Int(Some((i64::from(k), i64::from(k))));
-            }
+            let implicit = implicit(sc.process, n);
             let copy = CopyOf {
                 prefix: sc.name(&format!("{}.{k}.", n.id)),
                 count: count.clone(),

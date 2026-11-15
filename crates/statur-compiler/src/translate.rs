@@ -155,7 +155,8 @@ struct CopyOf {
     count: String,
     body: BTreeSet<String>,
     /// What conditions in the copy see besides the data of the process, as the checks do (`multi::view`): `index`
-    /// (*k*..*k*), `count` (*K*..*K*) and the variables of copies nested in the body under their relative names.
+    /// (no control data), `count` (control, *K*..*K*) and the variables of copies nested in the body under their
+    /// relative names.
     implicit: Vec<DataDecl>,
 }
 

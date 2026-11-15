@@ -983,9 +983,15 @@ impl<'a> Checker<'a> {
                         "The conditions of `{}` read `{v}`, which is not control data, {no_default}.",
                         n.id
                     );
-                    let hint = format!(
-                        "Add a default edge `==>`, or declare `{v}` as control data with a finite domain."
-                    );
+                    // `index` of a copy is implicit and is no control data (DATA-008).
+                    let hint = if v == "index" && data.first().is_some_and(|d| d.name == "index") {
+                        "Add a default edge `==>`; `index` of a copy is no control data."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Add a default edge `==>`, or declare `{v}` as control data with a finite domain."
+                        )
+                    };
                     self.report(p, n.line, Code::XorNoDefault, message, hint);
                     return;
                 }
