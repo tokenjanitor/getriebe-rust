@@ -4,11 +4,43 @@ Example process models live here as files in the text notation (see [the notatio
 They are compiled, and verified where possible, in CI. The documentation shows excerpts of these files and diagrams
 generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
-The introductory examples in `intro/` pass the checks of the compiler (`staturc check examples/intro/*.statur`,
-and a test in every gate); they cannot run yet, since the translation into nets is still missing.
+The introductory examples in `intro/` and the main examples in `main/` pass the checks of the compiler (`staturc check
+examples/intro/*.statur`, and a test in every gate); they cannot run yet, since the translation into nets is still
+missing. Until it is there, a test runs a main example as a net written by hand in Rust.
 
 Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
-same order-handling setting as the introductory ones.
+same order-handling setting as the introductory ones. The first is here.
+
+## Main examples
+
+Each main example makes a claim that a test checks.
+
+| Example | Claim | Evidence | Status |
+|---|---|---|---|
+| [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
+
+**Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
+payment has come back and the deadline has passed, it ships the order (a second effect). The order writes its item and
+total, the payment its reference, the shipment its parcel number. The test runs the order through the engine on the
+SQLite store. The effects go to fake handlers that stand for a receiver outside the process: its state lives in a
+synced file of its own that outlives every kill, it records every call and carries out each effect id once. A run
+without a crash is the reference and passes 24 crash points: before and after each of the 10 commits (the creation,
+the four firings, two leases, two results and the timer token), and before and after the receiver records each of the
+two hand-overs. Then a child process is killed with SIGKILL at each crash point, and a new child recovers and
+finishes the order; for a double crash, the recovering child is killed at each of its own crash points too, and a
+third child finishes. After every run the order is complete with the reference's marking, instance data and journal
+(up to the times and attempt numbers a crash shifts), every effect has reached the receiver under its effect id, and
+the receiver has carried out each effect exactly once. The crash points are complete because every commit of the
+engine and every hand-over passes through the hooks that count them (only the schema is created before, when the store
+is first opened), and stable because every killed run passes the same crash points
+as the run it repeats up to the kill. The gates run a short selection on the dev profile
+(`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every crash point
+and every pair (24 single and 312 double crashes) runs on the durable profile with
+`cargo test -p statur-shell --test crash_recovery -- --ignored`.
+
+The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
+most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
+lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
 
 ## Diagrams
 
@@ -126,5 +158,32 @@ flowchart LR
     n_again ==>|"default"| n_cancelled
     classDef end_event stroke-width:4px
     class n_ok,n_cancelled end_event
+```
+<!-- end diagram -->
+
+### Crash and recovery
+
+[main/crash-recovery.statur](main/crash-recovery.statur): the payment and the payment deadline run in parallel; once
+both have ended, the order ships.
+
+<!-- diagram: main/crash-recovery.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    n_split{"#43; Pay by the deadline"}
+    n_charge("Request payment (service)")
+    n_deadline((("timer P7D")))
+    n_settle{"#43; Settle at the deadline"}
+    n_ship("Ship order (service)")
+    n_delivered(("Delivered"))
+    n_placed --> n_split
+    n_split --> n_charge
+    n_charge --> n_settle
+    n_split --> n_deadline
+    n_deadline --> n_settle
+    n_settle --> n_ship
+    n_ship --> n_delivered
+    classDef end_event stroke-width:4px
+    class n_delivered end_event
 ```
 <!-- end diagram -->
