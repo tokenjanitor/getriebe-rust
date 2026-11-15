@@ -93,13 +93,13 @@ names is checked in review.
 | EXEC-008 | execution.md | open | - |
 | LANG-001 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::eventgw_target, crates/statur-compiler/tests/diagnostics.rs::id_dup, crates/statur-compiler/tests/diagnostics.rs::attr |
 | LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type |
-| LANG-003 | notation.md | open | - |
+| LANG-003 | notation.md | tested | crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/diagram.rs, scripts/diagrams.sh, examples/README.md |
 | LANG-004 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::gateway_mixed |
 | LANG-005 | notation.md | tested | crates/statur-compiler/src/check.rs::exhaustive, crates/statur-compiler/tests/diagnostics.rs::xor_without_default, crates/statur-compiler/tests/diagnostics.rs::edge_cond |
 | LANG-006 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::flow_cross_scope |
 | LANG-007 | notation.md | tested | crates/statur-compiler/src/diag.rs, crates/statur-compiler/tests/diagnostics.rs::every_diagnostic_has_code_file_line_sentence_and_hint, crates/statur-compiler/tests/diagnostics.rs::several_diagnostics_per_run, crates/statur-compiler/tests/examples.rs::staturc_checks_files |
 | LANG-008 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::call_cycle |
 | LANG-009 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::duration, crates/statur-compiler/tests/diagnostics.rs::attr |
-| LANG-010 | notation.md | open | crates/statur-compiler/src/graph.rs, crates/statur-compiler/tests/examples.rs::examples_round_trip, crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::syntax, crates/statur-compiler/tests/diagnostics.rs::node_unknown, crates/statur-compiler/tests/examples.rs::checks_work_on_graphs, crates/statur-compiler/tests/examples.rs::introductory_examples_pass_the_checks |
+| LANG-010 | notation.md | open | crates/statur-compiler/src/graph.rs, crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/examples.rs::examples_round_trip, crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::syntax, crates/statur-compiler/tests/diagnostics.rs::node_unknown, crates/statur-compiler/tests/examples.rs::checks_work_on_graphs, crates/statur-compiler/tests/examples.rs::introductory_examples_pass_the_checks |
 | LANG-011 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::not_yet, crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips |
 | LANG-012 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::block_split, crates/statur-compiler/tests/diagnostics.rs::eventgw_parallel, crates/statur-compiler/tests/diagnostics.rs::start_many, crates/statur-compiler/tests/diagnostics.rs::start_missing, crates/statur-compiler/tests/diagnostics.rs::flow_dangling, crates/statur-compiler/tests/diagnostics.rs::loop_out, crates/statur-compiler/tests/examples.rs::introductory_examples_pass_the_checks |
