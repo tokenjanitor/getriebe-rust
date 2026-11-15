@@ -3,11 +3,12 @@
 //!
 //! A bundle is what the compiler makes of a set of process models: their source files and, per process, the compiled
 //! result. That is the net as the parts `Net::new` takes, the initial counts (TRANS-008), the description of the net
-//! (the data schema, per transition its effect specs with the aliases of their variables, guard and data function),
-//! the capacity of every place (EXEC-010), the kind of every inbox place, and for every place and transition its name with the node, file and line it comes from (TRANS-001). A store keeps all
-//! of it in one transaction (`Store::deploy`): every process of the bundle becomes a new version of its name, numbered
-//! from 1, and a stored version never changes. The store does not compile; what it keeps is what it was given, and an
-//! instance runs on the net and the description of its process version for its whole life.
+//! (the data schema, per transition its effect specs with the aliases of their variables, guard and data function), the
+//! capacity of every place (EXEC-010), the kind of every inbox place, and for every place and transition its name with
+//! the node, file and line it comes from (TRANS-001). A store keeps all of it in one transaction (`Store::deploy`):
+//! every process of the bundle becomes a new version of its name, numbered from 1, and a stored version never changes.
+//! The store does not compile; what it keeps is what it was given, and an instance runs on the net and the description
+//! of its process version for its whole life.
 //!
 //! The glossary's description of a deployed process includes the capacities of its places and the kinds of its inbox
 //! places; here they sit beside `driver::Description` in `Process::capacities` and `Process::inbox`, since the firing
@@ -101,8 +102,8 @@ pub struct Process {
 impl Process {
     /// A process made directly from a net, for tests and for nets not written in the notation: its source is the file
     /// `<name>.statur`, places and transitions are named `p<i>` and `t<i>` from line 1 of it, every place has capacity
-    /// 1, the description gets a transition spec for every transition, and every inbox place takes its kind from the first request that answers
-    /// into it, or `Result` if none does.
+    /// 1, the description gets a transition spec for every transition, and every inbox place takes its kind from the
+    /// first request that answers into it, or `Result` if none does.
     pub fn from_net(name: &str, net: &Net, counts: &[usize], description: Description) -> Process {
         let file = format!("{name}.statur");
         let origin = |prefix: &str, i: usize| Origin {
@@ -322,13 +323,13 @@ impl Bundle {
     /// Checks that the bundle can be stored as it is: it has a process; its sources have distinct, non-empty paths; its
     /// processes have distinct, non-empty names; and every process is consistent. That is, its net is well formed with
     /// the inbox places in increasing order; it has one initial count and one capacity per place, every capacity at
-    /// least 1 and that of a message place 1 (EXEC-010); every inbox place has a kind, and the
-    /// requests of every transition answer into places of the fitting kind; message names are distinct and declare
-    /// only declared variables; the description is valid (`Description::validate`) and has one spec per transition with
-    /// one effect spec per effect request, each with a handler, at least one attempt, declared variables and well formed
-    /// aliases (`EffectSpec::aliases_valid`, DATA-009); every
-    /// place and transition has an origin with a name of its own, a node, a line and a file of the bundle; and every
-    /// number fits the range of the store (`MAX_STORED`). Returns the first failure.
+    /// least 1 and that of a message place 1 (EXEC-010); every inbox place has a kind, and the requests of every
+    /// transition answer into places of the fitting kind; message names are distinct and declare only declared
+    /// variables; the description is valid (`Description::validate`) and has one spec per transition with one effect
+    /// spec per effect request, each with a handler, at least one attempt, declared variables and well formed aliases
+    /// (`EffectSpec::aliases_valid`, DATA-009); every place and transition has an origin with a name of its own, a
+    /// node, a line and a file of the bundle; and every number fits the range of the store (`MAX_STORED`). Returns the
+    /// first failure.
     pub fn validate(&self) -> Result<(), String> {
         if self.processes.is_empty() {
             return Err("the bundle has no process".to_string());

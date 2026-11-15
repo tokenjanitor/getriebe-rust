@@ -70,8 +70,8 @@ impl Default for Config {
 }
 
 /// The inputs of an effect: per input variable, under its alias, its value, or `None` if it was unset (FIRE-010,
-/// DATA-009). The handler sees the names of the model, not those of the net: in a copy of a multi-instance node, `index`
-/// rather than `review.2.index`.
+/// DATA-009). The handler sees the names of the model, not those of the net: in a copy of a multi-instance node,
+/// `index` rather than `review.2.index`.
 pub type Inputs = BTreeMap<String, Option<Value>>;
 
 /// An attempt as it is handed to its handler.

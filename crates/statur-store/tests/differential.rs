@@ -1236,10 +1236,11 @@ fn random_fire(
                 }
             }
             3 => {
-                // DATA-009: two variables under one alias.
-                if let Some(e) = effects.first_mut() {
-                    e.inputs.insert("first".to_string(), "same".to_string());
-                    e.results.insert("second".to_string(), "same".to_string());
+                // DATA-009: two declared variables under one alias, so that only the check of the aliases refuses.
+                let declared: Vec<&String> = description.schema.variables.keys().take(2).collect();
+                if let (Some(e), [first, second]) = (effects.first_mut(), declared.as_slice()) {
+                    e.inputs.insert(first.to_string(), "same".to_string());
+                    e.results.insert(second.to_string(), "same".to_string());
                 }
             }
             _ => {

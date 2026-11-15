@@ -209,20 +209,6 @@ pub struct Effect {
     pub results: BTreeMap<String, String>,
 }
 
-impl Effect {
-    /// The writes of a result with `values` under aliases: each value written into the variable behind its alias, or
-    /// `NotResult` with the first name that is no alias of a result variable (DATA-009, FIRE-011).
-    pub fn result_writes(&self, values: &Data) -> Result<Writes, DataError> {
-        values
-            .iter()
-            .map(|(alias, v)| match self.results.get(alias) {
-                Some(variable) => Ok((variable.clone(), Some(v.clone()))),
-                None => Err(DataError::NotResult(alias.clone())),
-            })
-            .collect()
-    }
-}
-
 /// A token that answers an outbox entry (STORE-010).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -419,25 +405,26 @@ pub trait Store {
 
     /// Fires transition `fire.transition` of instance `id` with `fire.binding`, if the instance still has
     /// `fire.version` (FIRE-001, FIRE-002, STORE-003). On success the consumed tokens are gone, the produced tokens are
-    /// stored, the written variables hold the values of `fire.writes`, the variables of its unset writes are unset,
-    /// and the other variables keep theirs, one outbox entry per request is stored with the id
-    /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit,
-    /// lease duration and result variables of its spec, by their aliases, and the copy of its input variables after
-    /// the writes, under their aliases (FIRE-010, DATA-009); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
-    /// version `version + 1`. The tokens of the places that the transition resets are gone (NET-010), and every outbox
-    /// entry of the instance that was open before and answers into one of them is closed with the outcome `withdrawn`
-    /// (FIRE-002, FIRE-012). If the instance is complete then, the same transaction completes it: the completion
-    /// record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008, STORE-011).
+    /// stored, the written variables hold the values of `fire.writes`, the variables of its unset writes are unset, and
+    /// the other variables keep theirs, one outbox entry per request is stored with the id `(id, version + 1, index)`
+    /// (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit, lease duration and result
+    /// variables of its spec, by their aliases, and the copy of its input variables after the writes, under their
+    /// aliases (FIRE-010, DATA-009); the journal has the record with `seq = version + 1` and the writes (DATA-004), and
+    /// the instance has version `version + 1`. The tokens of the places that the transition resets are gone (NET-010),
+    /// and every outbox entry of the instance that was open before and answers into one of them is closed with the
+    /// outcome `withdrawn` (FIRE-002, FIRE-012). If the instance is complete then, the same transaction completes it:
+    /// the completion record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008,
+    /// STORE-011).
     ///
     /// The writes and effect specs are the caller's: the store checks the writes against the schema, but it does not
     /// evaluate the guard or the data function of the transition.
     ///
     /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
-    /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, a spec names a
-    /// variable that the schema does not declare, or its aliases are not well formed (`EffectSpec::aliases_valid`); `OutOfRange` if a deadline, a lease duration or the new version is
-    /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002); `OutOfRange` if the version of the
-    /// completion is above `MAX_STORED`.
+    /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, a spec names a variable
+    /// that the schema does not declare, or its aliases are not well formed (`EffectSpec::aliases_valid`); `OutOfRange`
+    /// if a deadline, a lease duration or the new version is above `MAX_STORED`; `Data` if the writes fail the check
+    /// (DATA-002); `OutOfRange` if the version of the completion is above `MAX_STORED`.
     fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError>;
 
     /// Writes the lease of the next attempt of the effect in entry `entry` (STORE-009): moves the entry from attempt

@@ -496,8 +496,8 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
     }
 }
 
-// STORE-003, DATA-002: a firing checks in the order the store interface promises: the version first, the effect specs
-// before the range of their lease durations, and the writes last. Both stores agree.
+// STORE-003, DATA-002, DATA-009: a firing checks in the order the store interface promises: the version first, the
+// effect specs (with their aliases) before the range of their lease durations, and the writes last. Both stores agree.
 #[test]
 fn a_firing_checks_in_the_promised_order() {
     let scratch = Scratch::new("fire_order");
@@ -540,7 +540,17 @@ fn a_firing_checks_in_the_promised_order() {
             store.fire(id, &fire(1, vec![], &bad)),
             Err(StoreError::Stale { .. })
         ));
-        for wrong in [spec(0, above, "count"), spec(1, above, "missing")] {
+        // DATA-009: aliases that are not well formed: an input and a result under one alias, an empty alias.
+        let mut shared = spec(1, above, "count");
+        shared.results = [("reply".to_string(), "count".to_string())].into();
+        let mut empty = spec(1, above, "count");
+        empty.inputs = [("count".to_string(), String::new())].into();
+        for wrong in [
+            spec(0, above, "count"),
+            spec(1, above, "missing"),
+            shared,
+            empty,
+        ] {
             assert!(matches!(
                 store.fire(id, &fire(0, vec![wrong], &bad)),
                 Err(StoreError::WrongEffects)

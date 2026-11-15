@@ -309,9 +309,9 @@ fn bound(v: u64) -> Result<u64, Refusal> {
 }
 
 /// The instance data after `writes`, if they pass the check (DATA-002): each write in name order must be one of
-/// `allowed` if given (the variables of a message name, DATA-007; `NotResult`) and be declared by `schema`; a value must have its declared type, lie in its
-/// domain and fit the limit of a value; an unset write checks only the declaration. Then, if anything is written, the
-/// values of the instance must fit the limit of an instance.
+/// `allowed` if given (the variables of a message name, DATA-007; `NotResult`) and be declared by `schema`; a value
+/// must have its declared type, lie in its domain and fit the limit of a value; an unset write checks only the
+/// declaration. Then, if anything is written, the values of the instance must fit the limit of an instance.
 pub fn check_writes(
     schema: &DataSchema,
     data: &Data,

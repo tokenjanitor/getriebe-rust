@@ -41,8 +41,8 @@ const SCHEMA_VERSION: i64 = 9;
 ///   name (`UNIQUE`), the path of its source file, its place and transition counts, and the limits of its instance
 ///   data (DATA-002).
 /// - `place`: per place of the net its initial count, its capacity (EXEC-010), its name with node, file and line
-///   (TRANS-001), and for an inbox place its kind (`result`, `failure`, `timer` or `message` with the message name); `message_variable` holds the
-///   variables a message of that name may write (DATA-007).
+///   (TRANS-001), and for an inbox place its kind (`result`, `failure`, `timer` or `message` with the message name);
+///   `message_variable` holds the variables a message of that name may write (DATA-007).
 /// - `transition`: per transition its name with node, file and line, and its guard in the stored form of `expr`
 ///   (DATA-005). `arc` holds the non-zero input (`pre`) and output (`post`) weights per transition and place,
 ///   `withdraw` the places a transition resets, in order (NET-010), and `assignment` its data function in order
@@ -2968,19 +2968,19 @@ fn answered_by(
     }
 }
 
-/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for a message, `results` are
-/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes; an unset write takes the
-/// size of the old value off it.
+/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for a message, `allowed` are the
+/// variables its message name writes (DATA-007), and a write of another one is `NotResult`. Keeps the sum of the sizes
+/// as it goes; an unset write takes the size of the old value off it.
 fn check_writes(
     schema: &DataSchema,
     data: &Data,
     writes: &Writes,
-    results: Option<&BTreeSet<String>>,
+    allowed: Option<&BTreeSet<String>>,
 ) -> Result<(), DataError> {
     let mut total: usize = data.values().map(Value::size).sum();
     for (name, value) in writes {
-        if let Some(results) = results
-            && !results.contains(name)
+        if let Some(allowed) = allowed
+            && !allowed.contains(name)
         {
             return Err(DataError::NotResult(name.clone()));
         }
