@@ -1,11 +1,10 @@
-// Draft. Main example 3: multi-approval. A large order is released after two approvals. The number of reviewers is
+// Main example 3: multi-approval. A large order is released after two approvals. The number of reviewers is
 // known only when the order is started (two to five); each reviewer gets a user task, and a partial join lets the
 // order go on as soon as two of them have approved. The others are not cancelled: they finish their review, their
 // token is consumed and the order completes after the last one. A review only approves (the result `approved` of
 // copy k is stored as `review.k.approved`; the join counts arrivals and reads no result); a reviewer who could also
 // reject is a flawed variant that the model check finds (it hangs when too many reject). The lower bound of the range
-// is the number of approvals the join waits for, so the compiler rejects a range that starts below it. The
-// count from a variable is not translated yet, so the compiler rejects the file with E-NOT-YET until it is.
+// is the number of approvals the join waits for, so the compiler rejects a range that starts below it.
 process order_multi_approval
 
 data total: int                        // start data

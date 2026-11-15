@@ -50,6 +50,7 @@ pub enum Code {
     JoinCycle,
     MultiOut,
     MultiSize,
+    MultiUnbounded,
 }
 
 impl Code {
@@ -100,6 +101,7 @@ impl Code {
             Code::JoinCycle => "E-JOIN-CYCLE",
             Code::MultiOut => "E-MULTI-OUT",
             Code::MultiSize => "E-MULTI-SIZE",
+            Code::MultiUnbounded => "E-MULTI-UNBOUNDED",
         }
     }
 }
