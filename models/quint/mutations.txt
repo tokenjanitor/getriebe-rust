@@ -37,3 +37,4 @@ busy_answered_as_already  MessageAnswersTrue          gateway
 lease_after_withdraw      NoAttemptAfterWithdraw      withdraw
 complete_before_already   MessageAnswersTrue          gateway
 ids_per_name              MessageAcceptedOnce         names
+complete_before_duplicate AcceptedNeverUndeliverable messages

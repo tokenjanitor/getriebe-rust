@@ -1301,3 +1301,27 @@ module names_ids_per_name {
     BUGS = Set("ids_per_name")
   ).* from "./protocol"
 }
+
+module messages_complete_before_duplicate {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set("a", "b"),
+    SENDERS = Set("a", "b"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 2,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set("complete_before_duplicate")
+  ).* from "./protocol"
+}

@@ -350,11 +350,15 @@ module protocol {
     })
   }
 
-  /// The entries that a committed firing `r` of instance `i` closes as
-  /// withdrawn, with their attempt at the closing (ghost state).
+  /// The entries that a committed firing `r` of instance `i` must close as
+  /// withdrawn by FIRE-012, with their attempt at the closing (ghost state).
+  /// Taken from the rule, not from what the step closes, so that it does not
+  /// follow the defects withdraw_keeps_entries and withdraw_closes_all.
   def withdrawnNow(i: str, r: JournalRecord): Set[(Id, int)] =
-    if (r.kind == "withdraw" and not(bug("withdraw_keeps_entries")))
-      withdrawnBy(i, r.place).map(id => (id, db.outbox.get(id).attempt))
+    if (r.kind == "withdraw")
+      db.outbox.keys()
+        .filter(id => { val e = db.outbox.get(id); e.owner == i and e.open and answerPlace(e) == r.place })
+        .map(id => (id, db.outbox.get(id).attempt))
     else Set()
 
   /// Whether the shell may write a lease for entry `e`: only for an open one
@@ -365,14 +369,19 @@ module protocol {
   def nReports(k: (Id, int)): int =
     if (env.reports.keys().contains(k)) env.reports.get(k) else 0
 
-  /// What the receiver does with message entry `id`.
+  /// What the receiver does with message entry `id` (STORE-016): a message it
+  /// accepted before is delivered, also when it has completed since; any other
+  /// message to a complete instance is undeliverable. Defect
+  /// complete_before_duplicate: completion is checked first.
   def receiveStatus(id: Id): str = {
     val e = entryOf(id)
     val r = instOf(e.target)
     val expected = if (r.m.seqIn.keys().contains(e.owner)) r.m.seqIn.get(e.owner) else -1
     if (e.kind != "message" or not(INSTANCES.contains(e.target))) "wait"
+    else if (r.m.done and bug("complete_before_duplicate")) "undeliverable"
+    else if (e.seq < expected and not(bug("no_dedup"))) "duplicate"
     else if (r.m.done) "undeliverable"
-    else if (e.seq < expected) (if (bug("no_dedup")) "accept" else "duplicate")
+    else if (e.seq < expected) "accept"
     else if (e.seq == expected) "accept"
     else if (bug("no_order_check")) "accept"
     else "wait"
@@ -1149,6 +1158,14 @@ module protocol {
   val NoAttemptAfterWithdraw: bool = ghost.withdrawn.forall(w =>
     entryOf(w._1).attempt == w._2 and env.issued.forall(k => k._1 == w._1 implies k._2 <= w._2))
 
+  /// STORE-016, CONC-006: a message entry closed as undeliverable was never
+  /// accepted: its receiver's journal holds no token of it.
+  val AcceptedNeverUndeliverable: bool = db.outbox.keys().forall(id => {
+    val e = db.outbox.get(id)
+    (e.kind == "message" and e.outcome == "undeliverable") implies
+      inboxRecs(e.target).select(r => r.token.kind == "message" and r.token.src == id).length() == 0
+  })
+
   /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
   /// ends in a final state and stays there. TLC checks this; it also rules
   /// out cycles that the deadlock check alone would miss.
@@ -1176,5 +1193,6 @@ module protocol {
     MessageKeptUntilConsumed,
     MessageAnswersTrue,
     NoAttemptAfterWithdraw,
+    AcceptedNeverUndeliverable,
   }
 }

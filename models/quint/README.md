@@ -73,7 +73,8 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   place makes no difference).
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
   duplicates and accepts only the next sequence number of the sender; the sender's entry is closed in a separate
-  transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable. The
+  transaction afterwards. A message the receiver accepted before counts as delivered, also after the receiver has
+  completed; any other message to a completed instance is rejected and its entry closed as undeliverable. The
   specification has moved on (CONC-006, CONC-007, STORE-016): order per sender, receiver and name, one message per name
   in a place, waiting while the place is taken; the model still numbers per receiver and follows with the next change.
 - **Completion** is a step of its own, computed and committed like a firing when an instance has no token outside its
@@ -118,7 +119,9 @@ is a crash or a store error between the lease of the last attempt and its hand-o
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances or to names
 without a message place and messages whose values fail the check (rejected before any write), message start, the
-archiving of instances (the model keeps every instance, and with it its message ids), guards and data functions
+archiving of instances (the model keeps every instance, and with it its message ids), the one id space that message
+  ids from outside share with the ids of message entries (STORE-012; in the model the two kinds cannot meet), guards
+  and data functions
 (EXEC-003; the abstract firings have none), and versions of deployed nets.
 
 ## Properties
@@ -146,7 +149,8 @@ Invariants, checked in every reachable state:
 | `OneMessageWaits` | At most one message of a name waits in its place. | EXEC-006, STORE-012 |
 | `MessageKeptUntilConsumed` | An accepted message stays in its place until a catch consumes it, also when the instance completes without it. | EXEC-006, EXEC-007, FIRE-008 |
 | `MessageAnswersTrue` | Accepted and already accepted are answered only for a message id the instance holds in its durable journal, complete only for a complete instance and an id it does not hold. | STORE-012 |
-| `NoAttemptAfterWithdraw` | An entry closed as withdrawn keeps the attempt it had at the closing, and no later attempt of it is handed out. | FIRE-012, STORE-009, CONC-010 |
+| `NoAttemptAfterWithdraw` | An entry closed as withdrawn keeps the attempt it had at the closing, and no later attempt of it is handed out. The entries come from the rule of FIRE-012, not from what the step closed. That the attempt leased before goes out at most once is not checked by an invariant; it follows from the shell, which hands an attempt out once and forgets it in a crash. | FIRE-012, STORE-009, CONC-010 |
+| `AcceptedNeverUndeliverable` | A message entry closed as undeliverable has no token in its receiver's journal: a message accepted before counts as delivered, also after the receiver has completed. | STORE-016, CONC-006 |
 
 `Safety` is their conjunction.
 
@@ -178,7 +182,7 @@ eventually consumed even after a lost ready hint, and that a firing that failed 
 **Coverage.** The exhaustive TLC runs use seven small configurations: `effects` (one instance, two shell workers, an
 effect and a timer, a store error), `messages` (two instances exchanging messages, one shell worker, a store error),
 `mixed` (one instance requests an effect and sends two messages, two shell workers), `withdraw` (one instance, an
-effect and a timer that firings may withdraw, one shell worker, a store error) and `gateway` (an event-based gateway:
+effect and a timer that firings may withdraw, one shell worker, a store error), `gateway` (an event-based gateway:
 one instance sets a timer and waits for a message from outside, may withdraw the timer, and receives two messages of
 one name, each sent up to twice; one shell worker, a store error), `timers` (two timers that firings may withdraw,
 two shell workers, a store error, so a timer is also set after a withdraw) and `names` (two message names with two
@@ -233,6 +237,7 @@ named property to fail.
 | `lease_after_withdraw` | the shell writes a lease for an entry closed as withdrawn, so a new attempt begins | `NoAttemptAfterWithdraw` |
 | `complete_before_already` | a complete instance answers complete to a message it had accepted | `MessageAnswersTrue` |
 | `ids_per_name` | message ids count per name, so an id accepted under one name is accepted again under another | `MessageAcceptedOnce` |
+| `complete_before_duplicate` | a message the receiver accepted before is closed as undeliverable once the receiver has completed | `AcceptedNeverUndeliverable` |
 
 ## Scenarios
 
@@ -284,20 +289,21 @@ table when the model changes.
 | scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios` | 22, 18 and 1 pass, all of them |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers`, `names` | no violation of `Safety` |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 47 min |
-| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 59 min |
-| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 75 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 39,119,069 distinct states, depth 44, 41 min |
+| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 66,118,124 distinct states, depth 47, 48 min |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,029,120 distinct states, depth 34, 7 min |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 996,442 distinct states, depth 27, 3 min |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 26, 32 s |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `names`: one instance with two catches, two message names, three messages from outside of which two share an id under different names, each sent up to twice, one shell worker, one crash, one store error | no error; 343,222 distinct states, depth 27, 56 s |
-| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 172 s for the three. `full` takes about 20 min for 4 steps and is not checked by default; 6 steps of `effects` take more than 10 min |
-| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 31 of 31 invariant mutants detected; the six terminal-state mutants need TLC |
-| mutants, TLC | as named in `mutations.txt` | 37 of 37 detected; counterexamples of 2 to 22 states; 6 min |
+| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 172 s for the three. `full` took about 20 min for 4 steps before its second message name and is not checked by default; 6 steps of `effects` take more than 10 min |
+| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 32 of 32 invariant mutants detected; the six terminal-state mutants need TLC |
+| mutants, TLC | as named in `mutations.txt` | 38 of 38 detected; counterexamples of 2 to 22 states; 7 min |
 | model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
 
-The times of this run were measured while other work kept all cores busy (load average 20 to 44 on 12 cores),
-and are 1.5 to 2.5 times those of an idle machine: there, with the same state counts, `effects` took 25 min, `messages`
-24 min and `mixed` 50 min.
+The times of this run were measured while other work kept all cores busy (load average 20 to 120 on 12 cores),
+and are 1.5 to 2.5 times those of an idle machine: there, with the same state count, `effects` took 25 min. `messages`
+and `mixed` have fewer states than before because a message the receiver accepted before no longer branches into
+`undeliverable`.
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.

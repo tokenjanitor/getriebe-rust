@@ -458,24 +458,6 @@ module workflowScenarios {
       .expect(env.now > db.outbox.get(a0).leaseUntil)
       .then(expire(a0).fail())
 
-  /// W7. The lease of an attempt commits before the withdraw: the attempt may
-  ///     still go to its handler once, also after its lease has run out, its
-  ///     result is dropped (STORE-010), and no further lease is written
-  ///     (FIRE-012).
-  run leasedBeforeWithdrawTest =
-    init
-      .then(fire("a", "effect", ""))
-      .then(issue(a0))
-      .then(tick).then(tick)
-      .then(fire("a", "withdraw", "results"))
-      .then(dispatch(a0, 1))
-      .expect(and { Safety, env.issued.contains((a0, 1)), db.outbox.get(a0).outcome == "withdrawn" })
-      .then(report(a0, 1))
-      .expect(and { Safety, answers(a0) == Set(), db.outbox.get(a0).attempt == 1 })
-      .then(fire("a", "complete", ""))
-      .expect(env.now > db.outbox.get(a0).leaseUntil)
-      .then(expire(a0).fail())
-
   /// W6. A timer set after a withdraw of its place answers as usual, and its
   ///     token is the next one consumed there.
   run timerAfterWithdrawTest =
@@ -494,6 +476,24 @@ module workflowScenarios {
         db.outbox.get(("a", 1)).outcome == "fired",
         journalOf("a").select(r => r.kind == "consume")[0].token.src == ("a", 1),
       })
+
+  /// W7. The lease of an attempt commits before the withdraw: the attempt may
+  ///     still go to its handler once, also after its lease has run out, its
+  ///     result is dropped (STORE-010), and no further lease is written
+  ///     (FIRE-012).
+  run leasedBeforeWithdrawTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick).then(tick)
+      .then(fire("a", "withdraw", "results"))
+      .then(dispatch(a0, 1))
+      .expect(and { Safety, env.issued.contains((a0, 1)), db.outbox.get(a0).outcome == "withdrawn" })
+      .then(report(a0, 1))
+      .expect(and { Safety, answers(a0) == Set(), db.outbox.get(a0).attempt == 1 })
+      .then(fire("a", "complete", ""))
+      .expect(env.now > db.outbox.get(a0).leaseUntil)
+      .then(expire(a0).fail())
 
   /// M1. A message that comes before its catch waits in its place until the
   ///     catch consumes it.
