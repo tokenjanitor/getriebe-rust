@@ -13,6 +13,10 @@
 //! logs `group` before a full group runs and `committed` after its commit returned, so the parent can count the kills
 //! that land while one is in flight.
 //!
+//! `crash_child_gateway` writes directly too, on the event-based gateway of `common::gateway` with the policy
+//! `gateway_step`: messages from outside, before and after the gateway, and firings that withdraw the requests of
+//! the other events.
+//!
 //! `crash_child_deploy` stores deployments of large bundles one after another; the parent checks that every
 //! deployment is there completely or not at all (STORE-013).
 
@@ -20,14 +24,16 @@
 
 mod common;
 
-use common::{Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, step};
+use common::{
+    Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, gateway, step,
+};
 use statur_core::net::{Net, Request, Transition};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
 use statur_store::{
-    Bundle, Config, Data, DataSchema, EffectSpec, EntryState, InboxKind, Instance, InstanceId,
-    ModelStore, OutboxEntry, Process, ProcessId, Profile, Record, Source, SqliteStore, Store,
-    StoreThread, Type,
+    Answer, Bundle, Config, Data, DataSchema, EffectSpec, EntryKind, EntryState, InboxKind,
+    Instance, InstanceId, ModelStore, OutboxEntry, Process, ProcessId, Profile, Record, Source,
+    SqliteStore, Store, StoreError, StoreThread, Type,
 };
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -63,9 +69,147 @@ fn ack(log: &Mutex<File>, line: &str) {
     log.sync_data().unwrap();
 }
 
-/// Carries instance `id` to its end, logging every step.
-fn drive<S: Store>(store: &mut S, id: InstanceId, log: &Mutex<File>) {
-    while step(store, id).unwrap() {
+/// The net and the policy of a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    /// The effects net with `common::step`.
+    Effects,
+    /// The event-based gateway with `gateway_step`.
+    Gateway,
+}
+
+impl Policy {
+    /// The policy of the child test `child`.
+    fn of(child: &str) -> Policy {
+        if child == "crash_child_gateway" {
+            Policy::Gateway
+        } else {
+            Policy::Effects
+        }
+    }
+
+    /// The process version of the net, deployed by the first child; a kill during that deployment leaves none, and the
+    /// next child deploys it again (STORE-013).
+    fn process<S: Store + ?Sized>(self, store: &mut S) -> ProcessId {
+        if let Some(v) = store.processes().unwrap().first() {
+            return v.id;
+        }
+        match self {
+            Policy::Effects => common::deploy(
+                store,
+                &ending_effects_net(),
+                &COUNTS,
+                &effects_description(),
+            ),
+            Policy::Gateway => gateway::deploy(store),
+        }
+    }
+
+    /// One step of the policy on instance `id`; false when nothing is left to do.
+    fn step<S: Store + ?Sized>(self, store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
+        match self {
+            Policy::Effects => step(store, id),
+            Policy::Gateway => gateway_step(store, id),
+        }
+    }
+}
+
+/// Asserts that a write was refused with an error whose variant is `why`.
+fn refused_as<T: std::fmt::Debug>(r: Result<T, StoreError>, why: &str) {
+    match r {
+        Err(e) if common::kind(&e).split(['(', ' ', '{']).next() == Some(why) => {}
+        other => panic!("expected {why}, got {other:?}"),
+    }
+}
+
+/// One step of a deterministic policy that carries instance `id` of the gateway to its end. Instances take four cases
+/// in turn by their id: the message comes before `open` (0), after `late` has taken the timer (1), not at all, so that
+/// the effect answers (2), or while the gateway waits (3). A step is the message, else a firing if anything is enabled,
+/// else the next write of an open entry: the timer token, or the lease and the result of the effect, the effect first
+/// in case 2. Every step is one committed write; on the way, the policy tries writes the store must refuse: the
+/// message again (`Duplicate`), a second one while it waits (`MessageWaiting`), the timer token or a lease of an entry
+/// that a firing has withdrawn (`EntryClosed`), and a message to the complete instance (`Completed`, or `Duplicate`
+/// for the one it accepted). Returns false when nothing is left to do.
+fn gateway_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
+    let instance = store.load(id)?;
+    let start = instance.marking.start_time();
+    let message = gateway::paid(&format!("m{id}"), start + 5, id as i64);
+    let held = |p: usize| instance.marking.token_slice().iter().any(|k| k.place == p);
+    let sent = store
+        .journal(id)?
+        .iter()
+        .any(|r| matches!(r, Record::Message { .. }));
+    if instance.completed {
+        let late = gateway::paid(&format!("late{id}"), start + 9, 0);
+        refused_as(store.message(id, &late), "Completed");
+        if sent {
+            refused_as(store.message(id, &message), "Duplicate");
+        }
+        return Ok(false);
+    }
+    let due = match id % 4 {
+        0 => held(gateway::START),
+        1 => held(gateway::DONE),
+        3 => held(gateway::GATE),
+        _ => false,
+    };
+    if !sent && due {
+        store.message(id, &message)?;
+        refused_as(store.message(id, &message), "Duplicate");
+        let other = gateway::paid(&format!("n{id}"), start + 6, 0);
+        refused_as(store.message(id, &other), "MessageWaiting");
+        return Ok(true);
+    }
+    if let Some(commit) = driver::fire_next(store, id)? {
+        // FIRE-012, STORE-010, STORE-009: what the firing withdrew takes no token and no lease any more.
+        for e in store.outbox(id)? {
+            if !commit.withdrawn.contains(&e.id) {
+                continue;
+            }
+            match e.kind {
+                EntryKind::Timer { .. } => {
+                    refused_as(store.answer(e.id, Answer::Timer), "EntryClosed")
+                }
+                EntryKind::Effect(effect) => {
+                    refused_as(store.lease(e.id, effect.attempt, start), "EntryClosed")
+                }
+            }
+        }
+        return Ok(true);
+    }
+    let mut open: Vec<OutboxEntry> = store
+        .outbox(id)?
+        .into_iter()
+        .filter(|e| e.state == EntryState::Open)
+        .collect();
+    if id % 4 == 2 {
+        open.reverse();
+    }
+    let Some(entry) = open.first() else {
+        return Ok(false);
+    };
+    match &entry.kind {
+        EntryKind::Timer { .. } => {
+            store.answer(entry.id, Answer::Timer)?;
+        }
+        EntryKind::Effect(e) if e.attempt == 0 => {
+            store.lease(entry.id, 0, start)?;
+        }
+        EntryKind::Effect(_) => {
+            let result = Answer::Result {
+                attempt: 1,
+                time: start + 2,
+                values: Data::new(),
+            };
+            store.answer(entry.id, result)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Carries instance `id` to its end with `policy`, logging every step.
+fn drive<S: Store>(policy: Policy, store: &mut S, id: InstanceId, log: &Mutex<File>) {
+    while policy.step(store, id).unwrap() {
         ack(log, &format!("step {id}"));
     }
 }
@@ -83,20 +227,6 @@ fn child() -> Option<(PathBuf, Mutex<File>)> {
     Some((Path::new(&dir).join("statur.db"), Mutex::new(log)))
 }
 
-/// The process version of the effects net, deployed by the first child; a kill during that deployment leaves none, and
-/// the next child deploys it again (STORE-013).
-fn effects_process<S: Store + ?Sized>(store: &mut S) -> ProcessId {
-    if let Some(v) = store.processes().unwrap().first() {
-        return v.id;
-    }
-    common::deploy(
-        store,
-        &ending_effects_net(),
-        &COUNTS,
-        &effects_description(),
-    )
-}
-
 /// Creates instance `next` and logs its first step; fails if the store issues another id.
 fn create_next<S: Store>(store: &mut S, process: ProcessId, next: InstanceId, log: &Mutex<File>) {
     let id = store.create(process, start_of(next), &Data::new()).unwrap();
@@ -109,15 +239,27 @@ fn create_next<S: Store>(store: &mut S, process: ProcessId, next: InstanceId, lo
 #[test]
 #[ignore = "child process of the crash tests"]
 fn crash_child() {
+    direct_child(Policy::Effects);
+}
+
+/// The child on the gateway, as `crash_child`.
+#[test]
+#[ignore = "child process of the crash tests"]
+fn crash_child_gateway() {
+    direct_child(Policy::Gateway);
+}
+
+/// A child that writes through the store directly, with `policy`.
+fn direct_child(policy: Policy) {
     let Some((db, log)) = child() else {
         return;
     };
     let mut store = SqliteStore::open(&db, Profile::Durable).unwrap();
-    let process = recover(&mut store, &log);
+    let process = recover(policy, &mut store, &log);
     for _ in 0..INSTANCES {
         let next = store.instances().unwrap().last().map_or(1, |l| l + 1);
         create_next(&mut store, process, next, &log);
-        drive(&mut store, next, &log);
+        drive(policy, &mut store, next, &log);
     }
 }
 
@@ -153,7 +295,7 @@ fn crash_child_thread() {
     };
     let thread = StoreThread::spawn(store, config).unwrap();
     let mut client = Client::new(thread.handle(), reader.another().unwrap());
-    let process = recover(&mut client, &log);
+    let process = recover(Policy::Effects, &mut client, &log);
     let next = Mutex::new(client.instances().unwrap().last().map_or(1, |l| l + 1));
     std::thread::scope(|s| {
         for _ in 0..WORKERS {
@@ -167,7 +309,7 @@ fn crash_child_thread() {
                         *next += 1;
                         *next - 1
                     };
-                    drive(&mut client, id, log);
+                    drive(Policy::Effects, &mut client, id, log);
                 }
             });
         }
@@ -175,10 +317,10 @@ fn crash_child_thread() {
 }
 
 /// Recovery: check every instance, then carry every instance to its end, logging every step. Returns the process
-/// version of the effects net, which it deploys if no child has done so.
-fn recover<S: Store>(store: &mut S, log: &Mutex<File>) -> ProcessId {
+/// version of the net of `policy`, which it deploys if no child has done so.
+fn recover<S: Store>(policy: Policy, store: &mut S, log: &Mutex<File>) -> ProcessId {
     ack(log, "recovering");
-    let process = effects_process(store);
+    let process = policy.process(store);
     let ids = store.instances().unwrap();
     for &id in &ids {
         driver::check(store, id).unwrap();
@@ -198,7 +340,7 @@ fn recover<S: Store>(store: &mut S, log: &Mutex<File>) -> ProcessId {
             .collect::<Vec<_>>(),
     );
     for id in order {
-        drive(store, id, log);
+        drive(policy, store, id, log);
     }
     ack(log, "recovered");
     process
@@ -285,10 +427,11 @@ fn state<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> State {
     )
 }
 
-/// The states of instance `id` in the model store: after 1 step (the creation), 2 steps, and so on to its end.
-fn model_states(id: InstanceId) -> Vec<State> {
+/// The states of instance `id` in the model store with `policy`: after 1 step (the creation), 2 steps, and so on to
+/// its end.
+fn model_states(policy: Policy, id: InstanceId) -> Vec<State> {
     let mut model = ModelStore::new();
-    let process = effects_process(&mut model);
+    let process = policy.process(&mut model);
     for _ in 1..id {
         model.create(process, 0, &Data::new()).unwrap();
     }
@@ -297,7 +440,7 @@ fn model_states(id: InstanceId) -> Vec<State> {
         id
     );
     let mut states = vec![state(&mut model, id)];
-    while step(&mut model, id).unwrap() {
+    while policy.step(&mut model, id).unwrap() {
         states.push(state(&mut model, id));
     }
     states
@@ -426,7 +569,11 @@ impl Run {
                     .cloned(),
             );
             let acked = self.acked.steps.get(&id).copied().unwrap_or(0);
-            let models = self.models.entry(id).or_insert_with(|| model_states(id));
+            let policy = Policy::of(self.child);
+            let models = self
+                .models
+                .entry(id)
+                .or_insert_with(|| model_states(policy, id));
             let steps = (acked.max(1)..=acked + crashes)
                 .find(|&k| models.get(k - 1) == Some(&stored))
                 .unwrap_or_else(|| {
@@ -471,14 +618,15 @@ struct Recoveries {
 /// child, then a kill of the next child shortly after it started recovery, then a check. With `must_cover`, some
 /// second kill must have landed after a recovery step and, with `thread`, some kill while a full group was in flight;
 /// checked here, while the generator is alive and names its seed if the check fails.
-fn crash(test: &str, thread: bool, single: usize, double: usize, must_cover: bool) {
+fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cover: bool) {
+    let thread = child == "crash_child_thread";
     // The workers of the store thread start one after another, since creations wait for each other; full groups
     // form only after that, so the kills of a running child come later; the store holds more instances then, and
     // recovery takes longer before its first step, so the second kills come later too.
     let (mut run, window, second) = if thread {
         (Run::new(test, "crash_child_thread", WORKERS), 300, 300)
     } else {
-        (Run::new(test, "crash_child", 1), 60, 20)
+        (Run::new(test, child, 1), 60, 20)
     };
     for _ in 0..single {
         let child = run.spawn();
@@ -550,7 +698,7 @@ fn crash(test: &str, thread: bool, single: usize, double: usize, must_cover: boo
 fn recovered_state_equals_the_model_after_kills() {
     crash(
         "recovered_state_equals_the_model_after_kills",
-        false,
+        "crash_child",
         3,
         2,
         false,
@@ -565,10 +713,39 @@ fn recovered_state_equals_the_model_after_kills() {
 fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
     crash(
         "recovered_state_equals_the_model_after_kills_of_the_store_thread",
-        true,
+        "crash_child_thread",
         3,
         2,
         false,
+    );
+}
+
+// STORE-012, FIRE-002, FIRE-012, NET-010, STORE-010, FIRE-008, FIRE-005, STORE-001, STORE-002: the same on the
+// event-based gateway: after a SIGKILL at a random point, and after a second SIGKILL during the recovery that follows,
+// the recovered store equals the model up to the last committed step: accepted messages with their tokens, values and
+// ids (a message whose acceptance committed is refused as a duplicate after the restart), firings that closed the
+// entries they withdrew in their own transaction, and completions with a message left.
+#[test]
+fn recovered_state_equals_the_model_after_kills_on_the_gateway() {
+    crash(
+        "recovered_state_equals_the_model_after_kills_on_the_gateway",
+        "crash_child_gateway",
+        3,
+        2,
+        false,
+    );
+}
+
+// The same on the gateway with many kills, outside the gates.
+#[test]
+#[ignore = "slow: many kills"]
+fn recovered_state_equals_the_model_after_many_kills_on_the_gateway() {
+    crash(
+        "recovered_state_equals_the_model_after_many_kills_on_the_gateway",
+        "crash_child_gateway",
+        100,
+        50,
+        true,
     );
 }
 
@@ -578,7 +755,7 @@ fn recovered_state_equals_the_model_after_kills_of_the_store_thread() {
 fn recovered_state_equals_the_model_after_many_kills() {
     crash(
         "recovered_state_equals_the_model_after_many_kills",
-        false,
+        "crash_child",
         100,
         50,
         true,
@@ -591,7 +768,7 @@ fn recovered_state_equals_the_model_after_many_kills() {
 fn recovered_state_equals_the_model_after_many_kills_of_the_store_thread() {
     crash(
         "recovered_state_equals_the_model_after_many_kills_of_the_store_thread",
-        true,
+        "crash_child_thread",
         100,
         50,
         true,

@@ -26,5 +26,5 @@ pub mod read;
 pub mod timers;
 
 pub use clock::{Clock, SystemClock, TestClock};
-pub use engine::{Config, Embedding, Engine};
+pub use engine::{Config, Delivery, Embedding, Engine, Rejection};
 pub use machine::{Command, Event, Machine, Notice};

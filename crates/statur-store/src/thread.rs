@@ -1,7 +1,7 @@
 //! The store thread (ADR 0006): it owns the only writing connection, takes every write from a bounded queue, and
 //! replies to a write only after the transaction that contains it has committed (STORE-004). The writes are those of
-//! the store interface: a deployment, the creation of an instance, a firing, a lease and an answer (a result, a
-//! failure or a timer token).
+//! the store interface: a deployment, the creation of an instance, a firing, a lease, an answer (a result, a
+//! failure or a timer token) and a message.
 //!
 //! With group commit, the thread takes the writes that wait in the queue when it starts a transaction, up to a
 //! limit, and runs them in that one transaction, each under its own savepoint, so that one sync commits them all.
@@ -21,7 +21,7 @@ use crate::data::Data;
 use crate::deploy::{Bundle, Deployment, ProcessId};
 use crate::model::ModelStore;
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, Store,
+    Accepted, Answer, Attempt, Commit, FireArgs, InstanceId, Message, OutboxEntry, OutboxId, Store,
     StoreError,
 };
 use statur_core::net::Timestamp;
@@ -53,6 +53,8 @@ pub enum Write {
     },
     /// `Store::answer`.
     Answer { entry: OutboxId, answer: Answer },
+    /// `Store::message`.
+    Message { id: InstanceId, message: Message },
 }
 
 /// The reply to an accepted write, of the kind of the write.
@@ -83,6 +85,7 @@ pub fn apply<S: Store + ?Sized>(store: &mut S, write: &Write) -> Result<Reply, S
         Write::Answer { entry, answer } => {
             store.answer(*entry, answer.clone()).map(Reply::Accepted)
         }
+        Write::Message { id, message } => store.message(*id, message).map(Reply::Accepted),
     }
 }
 

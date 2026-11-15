@@ -17,7 +17,7 @@ use crate::guard::{Abstract, Tri, Write};
 use crate::process::Process;
 use crate::report::{EndState, OpenRequest, Step, StepKind, Waiting};
 use statur_core::net::{Net, NetError, Request};
-use statur_store::exec::{Kind, Refusal, Reply, State};
+use statur_store::exec::{Inbox, Kind, Refusal, Reply, State};
 use statur_store::{Data, Domain, EntryState, Type, Value, Variable, Writes};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -293,9 +293,11 @@ impl<'a> Explorer<'a> {
             }
         }
         let data: Data = values.into_iter().collect();
+        // The check takes no process with message places, so no token lies in one.
         let mut state = State::create(
             &self.net,
             &self.process.description,
+            &Inbox::new(),
             0,
             &self.process.initial,
             START,
@@ -453,6 +455,7 @@ impl<'a> Explorer<'a> {
                 match next.fire(
                     &self.net,
                     description,
+                    &Inbox::new(),
                     t,
                     binding.clone(),
                     description.effects(t),

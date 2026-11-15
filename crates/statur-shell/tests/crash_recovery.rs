@@ -54,8 +54,8 @@ use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
-    FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Profile, Record, Reply,
-    SqliteStore, Store, StoreError, Type, Value, Write,
+    FireArgs, GroupStore, Instance, InstanceId, Message, OutboxEntry, OutboxId, Profile, Record,
+    Reply, SqliteStore, Store, StoreError, Type, Value, Write,
 };
 use statur_store::{
     Bundle, Deployed, Deployment, DeploymentId, Process, ProcessId, ProcessVersion, Source,
@@ -404,6 +404,7 @@ fn label(write: &Write) -> String {
         Write::Fire { fire, .. } => format!("fire {}", NAMES[fire.transition]),
         Write::Lease { entry, attempt, .. } => format!("lease {entry} attempt {}", attempt + 1),
         Write::Answer { entry, answer, .. } => answer_label(*entry, answer),
+        Write::Message { id, message } => format!("message {} to {id}", message.name),
     }
 }
 
@@ -471,6 +472,11 @@ impl Store for Gate {
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         let label = answer_label(entry, &answer);
         self.pass(label, |s| s.answer(entry, answer))
+    }
+
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        let label = format!("message {} to {id}", message.name);
+        self.pass(label, |s| s.message(id, message))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {

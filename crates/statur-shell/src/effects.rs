@@ -237,7 +237,8 @@ impl Effects {
         out
     }
 
-    /// Drops entry `id`, which a token has closed.
+    /// Drops entry `id`, which a token or a withdraw has closed (FIRE-012): no attempt of it is handed out any more,
+    /// and a lease or a report under way for it is dropped.
     pub fn close(&mut self, id: OutboxId) {
         self.open.remove(&id);
     }

@@ -3,12 +3,13 @@
 //! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
 //! transactions. It runs on the reference stepper (`exec`), which the SQLite store does not use: every instance is a
 //! state of the stepper, and every write that changes an instance is a step of it: a creation with its start data, a
-//! firing with the writes and effect specs of the caller, or an answer. The stepper gets the net and the full
-//! description of the instance's process version, so it decides completion with the guards and data functions
-//! (EXEC-003, EXEC-007). What the model store adds is its own reading of the rest of the store contract: deployments
-//! and process versions, instance ids, versions and their check, leases and attempts, the journal, the inbox tokens'
-//! entries and the outbox scan. A write checks everything first and then replaces entries of its maps, or changes
-//! nothing, which makes atomicity and the version check evident.
+//! firing with the writes and effect specs of the caller, an answer, or a message. The stepper gets the net, the full
+//! description and the inbox kinds of the instance's process version, so it decides completion with the guards and data
+//! functions and without the message places (EXEC-003, EXEC-007). What the model store adds is its own reading of the
+//! rest of the store contract: deployments and process versions, instance ids, versions and their check, leases and
+//! attempts, the journal, the entries and messages of the inbox tokens, and the outbox scan. A write checks everything
+//! first and then replaces entries of its maps, or changes nothing, which makes atomicity and the version check
+//! evident.
 
 use crate::data::Data;
 use crate::deploy::{
@@ -17,7 +18,7 @@ use crate::deploy::{
 use crate::exec::{self, Kind, Reply, State};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EntryKind, EntryState, FireArgs, Instance,
-    InstanceId, MAX_STORED, OutboxEntry, OutboxId, Record, Store, StoreError,
+    InstanceId, MAX_STORED, Message, OutboxEntry, OutboxId, Record, Store, StoreError,
 };
 use statur_core::net::{Id, Marking, Timestamp};
 use std::collections::BTreeMap;
@@ -59,6 +60,8 @@ struct InstanceState {
     journal: Vec<Record>,
     /// The entry each live inbox token answers.
     answers: BTreeMap<Id, OutboxId>,
+    /// The message id of each live message token.
+    messages: BTreeMap<Id, String>,
 }
 
 impl ModelStore {
@@ -201,6 +204,7 @@ impl Store for ModelStore {
         let state = State::create(
             &deployed.net,
             deployed.description(),
+            &deployed.process.inbox,
             id,
             &deployed.process.counts,
             start,
@@ -220,6 +224,7 @@ impl Store for ModelStore {
                 state,
                 journal,
                 answers: BTreeMap::new(),
+                messages: BTreeMap::new(),
             },
         );
         Ok(id)
@@ -239,6 +244,7 @@ impl Store for ModelStore {
             start: e.start.clone(),
             marking: e.marking()?,
             answers: e.answers.iter().map(|(&k, &a)| (k, a)).collect(),
+            messages: e.messages.iter().map(|(&k, m)| (k, m.clone())).collect(),
             data: e.state.data.clone(),
             completed: e.state.complete,
         })
@@ -263,6 +269,7 @@ impl Store for ModelStore {
         let fired = state.fire(
             &e.process.net,
             e.process.description(),
+            &e.process.process.inbox,
             fire.transition,
             fire.binding.clone(),
             &fire.effects,
@@ -277,8 +284,16 @@ impl Store for ModelStore {
             .instances
             .get_mut(&id)
             .ok_or(StoreError::NoInstance(id))?;
-        for k in fire.binding.consumed.iter().flatten() {
+        // The consumed tokens and those of the reset places (NET-010) are gone.
+        for k in fire
+            .binding
+            .consumed
+            .iter()
+            .flatten()
+            .chain(fired.firing.withdrawn.iter().map(|k| &k.id))
+        {
             e.answers.remove(k);
+            e.messages.remove(k);
         }
         e.journal.push(Record::Fire {
             transition: fire.transition,
@@ -293,6 +308,7 @@ impl Store for ModelStore {
             version: fired.position,
             firing: fired.firing,
             entries,
+            withdrawn: fired.withdrawn,
             completed: fired.completed,
         })
     }
@@ -382,6 +398,34 @@ impl Store for ModelStore {
         Ok(Accepted {
             version: answered.position,
             token: answered.token,
+        })
+    }
+
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        let e = self.instance(id)?;
+        let mut state = e.state.clone();
+        let messaged = state.message(
+            &e.process.net,
+            e.process.description(),
+            &e.process.process.inbox,
+            message,
+        )?;
+        let e = self
+            .instances
+            .get_mut(&id)
+            .ok_or(StoreError::NoInstance(id))?;
+        e.messages.insert(messaged.token.id, message.id.clone());
+        e.journal.push(Record::Message {
+            place: messaged.place,
+            time: message.time,
+            name: message.name.clone(),
+            message: message.id.clone(),
+            values: messaged.values,
+        });
+        e.state = state;
+        Ok(Accepted {
+            version: messaged.position,
+            token: messaged.token,
         })
     }
 

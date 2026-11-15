@@ -243,6 +243,8 @@ impl DataSchema {
 pub enum DataError {
     /// An effect result names a variable that is not one of the result variables of its request. FIRE-011
     NotResult(String),
+    /// A message names a variable that its message name does not write. DATA-007
+    NotMessage(String),
     /// The schema does not declare the variable.
     Undeclared(String),
     /// The value does not have the declared type.
@@ -259,6 +261,7 @@ impl fmt::Display for DataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DataError::NotResult(n) => write!(f, "{n:?} is not a result variable of the request"),
+            DataError::NotMessage(n) => write!(f, "{n:?} is not a variable of the message name"),
             DataError::Undeclared(n) => write!(f, "variable {n:?} is not declared"),
             DataError::WrongType(n) => {
                 write!(f, "the value of {n:?} does not have the declared type")

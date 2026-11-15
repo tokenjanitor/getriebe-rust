@@ -1333,6 +1333,10 @@ impl<S: Store> Driver<S> {
                         recs.push(rec("inbox", group, Some(tok), -1, None));
                     }
                     Record::Complete => {}
+                    // The configuration `shell` of the model sends no message from outside.
+                    Record::Message { .. } => {
+                        panic!("a message in a run of the configuration shell")
+                    }
                 }
             }
             // The inbox tokens of the marking, by the entries they answer, in token id order.
@@ -1370,6 +1374,7 @@ impl<S: Store> Driver<S> {
                     EntryState::Closed(Outcome::Result) => (false, "result"),
                     EntryState::Closed(Outcome::Failed) => (false, "failed"),
                     EntryState::Closed(Outcome::Fired) => (false, "fired"),
+                    EntryState::Closed(Outcome::Withdrawn) => (false, "withdrawn"),
                 };
                 outbox.insert(
                     (name.clone(), index(e.id)),
