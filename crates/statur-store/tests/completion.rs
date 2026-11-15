@@ -68,7 +68,7 @@ fn ending_description() -> Description {
                 inputs: Default::default(),
                 results: Default::default(),
             }],
-            data: None,
+            ..Default::default()
         }],
     }
 }
@@ -157,7 +157,7 @@ fn fire<S: Store + ?Sized>(
         transition,
         binding,
         effects: description.effects(transition).to_vec(),
-        writes: Data::new(),
+        writes: Default::default(),
     };
     store.fire(net, &description.schema, id, &args)
 }
@@ -336,7 +336,7 @@ fn a_complete_instance_accepts_no_write() {
                         consumed: vec![vec![]; 4],
                     },
                     effects: vec![],
-                    writes: Data::new(),
+                    writes: Default::default(),
                 };
                 match store.fire(&net, &d.schema, id, &args) {
                     Err(StoreError::Completed(c)) => assert_eq!(c, id),

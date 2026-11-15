@@ -11,11 +11,12 @@ use statur_core::example;
 use statur_core::net::{Binding, Marking, Net, Request, Transition};
 use statur_store::driver;
 use statur_store::driver::{Description, TransitionSpec};
+use statur_store::expr::{self, Assignment, Expr};
 use statur_store::fault::{self, Durability, Fault, Faulty};
 use statur_store::{
-    Answer, Config, Data, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, InstanceId,
-    Limits, ModelStore, OutboxEntry, OutboxId, Profile, SqliteStore, Store, StoreError,
-    StoreThread, Type, Value, Write,
+    Answer, Config, Data, DataSchema, Domain, EffectSpec, EntryKind, EntryState, FireArgs,
+    InstanceId, Limits, ModelStore, OutboxEntry, OutboxId, Profile, SqliteStore, Store, StoreError,
+    StoreThread, Type, Value, Variable, Write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
@@ -26,13 +27,41 @@ const ABOVE: [u64; 3] = [MAX_STORED, MAX_STORED + 1, u64::MAX];
 
 const TYPES: [Type; 4] = [Type::Bool, Type::Int, Type::Text, Type::Bytes];
 
+/// Short texts for the allowed values of a `text` variable, of at most 4 bytes.
+const WORDS: [&str; 5] = ["", "a", "zz", "ä", "aäz"];
+
 /// A random schema: up to 4 variables of random types, with small limits so that writes reach them: a value of 4 to
-/// 12 bytes, an instance of one to three such values.
+/// 12 bytes, an instance of one to three such values. An `int` has a small range now and then, a `text` a few allowed
+/// values, and a variable with a finite domain is marked `control` now and then (DATA-001).
 fn random_schema(rng: &mut Rng) -> DataSchema {
     let value = 4 + rng.index(9);
     DataSchema {
         variables: (0..rng.index(5))
-            .map(|i| (format!("v{i}"), TYPES[rng.index(4)]))
+            .map(|i| {
+                let ty = TYPES[rng.index(4)];
+                let domain = match ty {
+                    Type::Int if rng.chance(40) => {
+                        let lo = rng.below(7) as i64 - 3;
+                        Domain::Range {
+                            lo,
+                            hi: lo + rng.below(4) as i64,
+                        }
+                    }
+                    Type::Text if rng.chance(40) => Domain::Values(
+                        (0..1 + rng.index(3))
+                            .map(|_| WORDS[rng.index(WORDS.len())].to_string())
+                            .collect(),
+                    ),
+                    _ => Domain::Any,
+                };
+                let mut v = Variable {
+                    ty,
+                    domain,
+                    control: false,
+                };
+                v.control = v.is_finite() && rng.chance(50);
+                (format!("v{i}"), v)
+            })
             .collect(),
         limits: Limits {
             value,
@@ -77,37 +106,165 @@ fn random_value(rng: &mut Rng, ty: Type, limit: usize) -> Value {
     }
 }
 
-/// Random writes: mostly of variables among `names` (all declared variables if `None`) with values of their type,
-/// sometimes of other or undeclared variables or of the wrong type.
-fn some_writes(rng: &mut Rng, schema: &DataSchema, names: Option<&BTreeSet<String>>) -> Data {
-    let declared: Vec<(&String, &Type)> = schema.variables.iter().collect();
+/// A random value for `variable`: mostly one of its domain, sometimes one of its type outside it.
+fn value_for(rng: &mut Rng, variable: &Variable, limit: usize) -> Value {
+    match &variable.domain {
+        Domain::Range { lo, hi } if rng.chance(70) => {
+            Value::Int(lo + rng.below((hi - lo) as u64 + 1) as i64)
+        }
+        Domain::Range { lo, hi } if rng.chance(50) => {
+            Value::Int(if rng.chance(50) { lo - 1 } else { hi + 1 })
+        }
+        Domain::Values(values) if rng.chance(70) => {
+            let values: Vec<&String> = values.iter().collect();
+            Value::Text(values[rng.index(values.len())].clone())
+        }
+        _ => random_value(rng, variable.ty, limit),
+    }
+}
+
+/// Random values: mostly of variables among `names` (all declared variables if `None`) with values of their type,
+/// mostly in their domain, sometimes of other or undeclared variables, of the wrong type or outside the domain.
+fn some_values(rng: &mut Rng, schema: &DataSchema, names: Option<&BTreeSet<String>>) -> Data {
+    let declared: Vec<&String> = schema.variables.keys().collect();
     let wanted: Vec<&String> = match names {
         Some(n) => n.iter().collect(),
-        None => declared.iter().map(|(n, _)| *n).collect(),
+        None => declared.clone(),
     };
     let mut writes = Data::new();
     for _ in 0..rng.index(4) {
         let name = if !wanted.is_empty() && rng.chance(90) {
             wanted[rng.index(wanted.len())].clone()
         } else if !declared.is_empty() && rng.chance(70) {
-            declared[rng.index(declared.len())].0.clone()
+            declared[rng.index(declared.len())].clone()
         } else {
             "undeclared".to_string()
         };
-        let ty = match schema.variables.get(&name) {
-            Some(&ty) if rng.chance(92) => ty,
-            _ => TYPES[rng.index(4)],
+        let value = match schema.variables.get(&name) {
+            Some(v) if rng.chance(92) => value_for(rng, v, schema.limits.value),
+            _ => {
+                let ty = TYPES[rng.index(4)];
+                random_value(rng, ty, schema.limits.value)
+            }
         };
-        writes.insert(name, random_value(rng, ty, schema.limits.value));
+        writes.insert(name, value);
     }
     writes
 }
 
+/// Random writes of a firing: random values (see `some_values`), now and then an unset write instead.
+fn some_writes(rng: &mut Rng, schema: &DataSchema) -> statur_store::Writes {
+    some_values(rng, schema, None)
+        .into_iter()
+        .map(|(n, v)| (n, if rng.chance(15) { None } else { Some(v) }))
+        .collect()
+}
+
+/// A random literal of type `ty` for an expression: a value of `variable` if given, else of the type.
+fn literal(rng: &mut Rng, ty: Type, variable: Option<&Variable>, limit: usize) -> Expr {
+    let value = match variable {
+        Some(v) => value_for(rng, v, limit),
+        None => random_value(rng, ty, limit),
+    };
+    Expr::Lit(value)
+}
+
+/// A random well-typed `bool` expression over the variables of `schema` (DATA-006), of depth at most `depth`.
+fn random_guard(rng: &mut Rng, schema: &DataSchema, depth: usize) -> Expr {
+    let comparable: Vec<(&String, &Variable)> = schema
+        .variables
+        .iter()
+        .filter(|(_, v)| v.ty != Type::Bytes)
+        .collect();
+    match rng.index(if depth == 0 { 3 } else { 6 }) {
+        0 => expr::boolean(rng.chance(60)),
+        1 | 2 if !comparable.is_empty() => {
+            let (name, v) = comparable[rng.index(comparable.len())];
+            let other = match comparable.iter().find(|(n, w)| w.ty == v.ty && *n != name) {
+                Some((n, _)) if rng.chance(25) => expr::var(n),
+                _ => literal(rng, v.ty, Some(v), schema.limits.value),
+            };
+            let (l, r) = if rng.chance(50) {
+                (expr::var(name), other)
+            } else {
+                (other, expr::var(name))
+            };
+            match (v.ty, rng.index(6)) {
+                (Type::Int, 0) => expr::lt(l, r),
+                (Type::Int, 1) => expr::le(l, r),
+                (Type::Int, 2) => expr::gt(l, r),
+                (Type::Int, 3) => expr::ge(l, r),
+                (Type::Bool, 0) => l,
+                (_, 4) => expr::ne(l, r),
+                _ => expr::eq(l, r),
+            }
+        }
+        1 | 2 => expr::boolean(rng.chance(60)),
+        3 => expr::not(random_guard(rng, schema, depth - 1)),
+        4 => expr::and(
+            random_guard(rng, schema, depth - 1),
+            random_guard(rng, schema, depth - 1),
+        ),
+        _ => expr::or(
+            random_guard(rng, schema, depth - 1),
+            random_guard(rng, schema, depth - 1),
+        ),
+    }
+}
+
+/// A random data function (DATA-003): up to 3 assignments, each setting a variable to a literal, a variable or a guard
+/// expression, copying a variable or unsetting one; now and then of an undeclared variable or of the wrong type, so
+/// that its writes fail the check.
+fn random_data_function(rng: &mut Rng, schema: &DataSchema) -> Vec<Assignment> {
+    let declared: Vec<(&String, &Variable)> = schema.variables.iter().collect();
+    let mut out = Vec::new();
+    for _ in 0..rng.index(4) {
+        if declared.is_empty() || rng.chance(4) {
+            out.push(Assignment::set("undeclared", expr::int(1)));
+            continue;
+        }
+        let (target, v) = declared[rng.index(declared.len())];
+        let same: Vec<&String> = declared
+            .iter()
+            .filter(|(_, w)| w.ty == v.ty)
+            .map(|(n, _)| *n)
+            .collect();
+        let limit = schema.limits.value;
+        out.push(match rng.index(10) {
+            0 => Assignment::unset(target),
+            1 | 2 => Assignment::copy(target, same[rng.index(same.len())]),
+            4 if v.ty != Type::Bytes => {
+                Assignment::set(target, expr::var(same[rng.index(same.len())]))
+            }
+            5 if v.ty == Type::Bool => Assignment::set(target, random_guard(rng, schema, 1)),
+            // The wrong type now and then.
+            6 if rng.chance(30) => {
+                let ty = TYPES[rng.index(3)];
+                Assignment::set(target, literal(rng, ty, None, limit))
+            }
+            _ if v.ty == Type::Bytes => Assignment::copy(target, same[rng.index(same.len())]),
+            _ => Assignment::set(target, literal(rng, v.ty, Some(v), limit)),
+        });
+    }
+    out
+}
+
+/// Whether the firings on `description` are computed by it (EXEC-003): it has a guard or a data function. Otherwise
+/// the test gives every firing random writes, and the consistency check leaves out guards and data functions.
+fn described(description: &Description) -> bool {
+    description
+        .transitions
+        .iter()
+        .any(|s| s.guard.is_some() || !s.data.is_empty())
+}
+
 /// A random net with up to 6 places, some of them inbox places, and up to 6 transitions with arc weights up to 2 and
 /// up to 2 requests each; with a random schema and the effect specs of its transitions. Most nets have at least two
-/// inbox places, so that most requests can be effects.
+/// inbox places, so that most requests can be effects. In more than half of the nets the transitions have random
+/// guards and data functions (`described`), transition 0 at least a data function.
 fn random_net(rng: &mut Rng) -> (Net, Description) {
     let schema = random_schema(rng);
+    let with_functions = rng.chance(60);
     let places = 1 + rng.index(6);
     let mut inbox: Vec<usize> = (0..places).filter(|_| rng.chance(30)).collect();
     if places >= 3 && rng.chance(80) {
@@ -157,9 +314,23 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
                     });
                 }
             }
+            let (guard, data) = if with_functions {
+                let guard = rng.chance(60).then(|| random_guard(rng, &schema, 2));
+                let mut data = random_data_function(rng, &schema);
+                if specs.is_empty() && data.is_empty() && guard.is_none() {
+                    data.push(Assignment::set("undeclared", expr::int(1)));
+                    if let Some(name) = schema.variables.keys().next() {
+                        data[0] = Assignment::unset(name);
+                    }
+                }
+                (guard, data)
+            } else {
+                (None, Vec::new())
+            };
             specs.push(TransitionSpec {
                 effects,
-                data: None,
+                guard,
+                data,
             });
             let mut pre: Vec<usize> = (0..places)
                 .map(|_| if rng.chance(60) { 0 } else { 1 + rng.index(2) })
@@ -284,6 +455,13 @@ enum Call {
     },
     Outbox(InstanceId),
     Scan,
+    /// The firing step of the driver on a described net (`driver::fire_next`). `skips` says what the step passes over
+    /// before the transition it fires: a transition enabled in the net whose guard does not hold (`"guard"`), else one
+    /// that cannot be evaluated (`"unset"`), or nothing (`""`).
+    Step {
+        id: InstanceId,
+        skips: &'static str,
+    },
 }
 
 impl Call {
@@ -301,6 +479,9 @@ impl Call {
     /// What the call is, for the coverage counts.
     fn label(&self) -> &'static str {
         match self {
+            Call::Step { skips: "guard", .. } => "step:guard",
+            Call::Step { skips: "unset", .. } => "step:unset",
+            Call::Step { .. } => "step",
             Call::Answer {
                 answer: Answer::Result { .. },
                 ..
@@ -322,9 +503,10 @@ impl Call {
 fn apply<S: Store + ?Sized>(
     call: &Call,
     net: &Net,
-    schema: &DataSchema,
+    description: &Description,
     store: &mut S,
 ) -> Result<String, StoreError> {
+    let schema = &description.schema;
     fn text<T: std::fmt::Debug>(r: Result<T, StoreError>) -> Result<String, StoreError> {
         r.map(|v| format!("{v:?}"))
     }
@@ -352,6 +534,7 @@ fn apply<S: Store + ?Sized>(
         } => text(store.answer(pick(*wrong_net), schema, *entry, answer.clone())),
         Call::Outbox(id) => text(store.outbox(*id)),
         Call::Scan => text(store.open_entries()),
+        Call::Step { id, .. } => text(driver::fire_next(store, net, description, *id)),
     }
 }
 
@@ -367,9 +550,10 @@ fn outcome(r: &Result<String, StoreError>) -> String {
 /// or the error variant, for a data error with its kind, for example `Data:WrongType`.
 fn outcome_name(r: &Result<String, StoreError>) -> String {
     match r {
-        Ok(v) if v.starts_with("Commit {") && v.contains("completed: true") => {
+        Ok(v) if v.contains("Commit {") && v.contains("completed: true") => {
             "Ok:completed".to_string()
         }
+        Ok(v) if v == "None" => "Ok:none".to_string(),
         Ok(_) => "Ok".to_string(),
         Err(StoreError::Data(e)) => {
             let text = format!("{e:?}");
@@ -473,6 +657,10 @@ fn random_call(
         return Call::Create { counts, start };
     }
     if roll < 45 {
+        if described(description) && rng.chance(45) {
+            let id = some_instance(rng, &ids);
+            return random_step(net, description, model, id);
+        }
         return random_fire(rng, net, description, model, &ids);
     }
     if roll < 92 {
@@ -519,7 +707,7 @@ fn random_call(
             (true, _) | (false, 3) => Answer::Result {
                 attempt: near(rng, current),
                 time,
-                values: some_writes(rng, &description.schema, Some(&results)),
+                values: some_values(rng, &description.schema, Some(&results)),
             },
             (false, _) => Answer::Timer,
         };
@@ -538,8 +726,34 @@ fn random_call(
     }
 }
 
+/// The firing step of the driver on instance `id`, with what it passes over.
+fn random_step(
+    net: &Net,
+    description: &Description,
+    model: &mut ModelStore,
+    id: InstanceId,
+) -> Call {
+    let mut skips = "";
+    if let Ok(instance) = model.load(net, id) {
+        for t in 0..net.transition_count() {
+            if !instance.marking.is_enabled(net, t) {
+                continue;
+            }
+            match description.evaluate(t, &instance.data) {
+                Ok(Some(_)) => break,
+                Ok(None) => skips = "guard",
+                Err(_) if skips.is_empty() => skips = "unset",
+                Err(_) => {}
+            }
+        }
+    }
+    Call::Step { id, skips }
+}
+
 /// A random firing: mostly valid, sometimes with a stale version, an unknown transition, a spoiled binding or wrong
-/// effect specs.
+/// effect specs. On a described net its writes are those of the data function (EXEC-003); a transition whose guard
+/// does not hold or that cannot be evaluated is given a binding that enables nothing, so that only firings of the
+/// description commit, and the writes of a data function that cannot be evaluated are empty.
 fn random_fire(
     rng: &mut Rng,
     net: &Net,
@@ -552,14 +766,18 @@ fn random_fire(
         return Call::Load(id);
     };
     let m = &instance.marking;
+    let described = described(description);
+    // On a described net, enabled means also that the guard holds and the data function evaluates (EXEC-003).
+    let admissible =
+        |t: usize| !described || matches!(description.evaluate(t, &instance.data), Ok(Some(_)));
     let enabled: Vec<usize> = (0..net.transition_count())
-        .filter(|&t| m.is_enabled(net, t))
+        .filter(|&t| m.is_enabled(net, t) && admissible(t))
         .collect();
     let mut version = instance.version;
     let empty = || Binding {
         consumed: vec![vec![]; net.places()],
     };
-    let (transition, binding) = match rng.index(10) {
+    let (transition, mut binding) = match rng.index(10) {
         // A stale version. STORE-003
         0 => {
             version = if version > 0 && rng.chance(50) {
@@ -587,6 +805,31 @@ fn random_fire(
             }
         },
     };
+    let mut writes = if described {
+        if !admissible(transition) {
+            binding = Binding { consumed: vec![] };
+        }
+        description
+            .writes(transition, &instance.data)
+            .unwrap_or_default()
+    } else {
+        some_writes(rng, &description.schema)
+    };
+    // Now and then random writes on a described net too, but only writes that the model store refuses with a data
+    // error, so that the refusals of the check stay as frequent as on the other nets.
+    if described && rng.chance(25) {
+        let random = some_writes(rng, &description.schema);
+        let fire = FireArgs {
+            version,
+            transition,
+            binding: binding.clone(),
+            effects: description.effects(transition).to_vec(),
+            writes: random.clone(),
+        };
+        if let Err(StoreError::Data(_)) = model.clone().fire(net, &description.schema, id, &fire) {
+            writes = random;
+        }
+    }
     let mut effects = description.effects(transition).to_vec();
     if rng.chance(6) {
         match rng.index(4) {
@@ -624,7 +867,7 @@ fn random_fire(
             transition,
             binding,
             effects,
-            writes: some_writes(rng, &description.schema, None),
+            writes,
         },
         wrong_net: rng.chance(3),
     }
@@ -657,8 +900,13 @@ fn assert_same_state(
             model.outbox(id).unwrap(),
             "{context}: outbox of {id}"
         );
-        // FIRE-004, FIRE-007, FIRE-009, FIRE-010, STORE-010, DATA-004
-        driver::check(sqlite, net, description, id).unwrap();
+        // FIRE-004, FIRE-007, FIRE-009, FIRE-010, STORE-010, DATA-004; on a described net also EXEC-003, DATA-003 and
+        // DATA-005: every firing had its guard and the writes of its data function.
+        if described(description) {
+            driver::check(sqlite, net, description, id).unwrap();
+        } else {
+            driver::check_stored(sqlite, net, description, id).unwrap();
+        }
     }
     // FIRE-006: the outbox scan finds the open entries.
     assert_eq!(
@@ -675,6 +923,12 @@ struct Coverage(BTreeMap<(&'static str, String), usize>);
 impl Coverage {
     fn add(&mut self, call: &Call, r: &Result<String, StoreError>) {
         *self.0.entry((call.label(), outcome_name(r))).or_insert(0) += 1;
+        // An accepted firing with an unset write. DATA-003
+        if let Call::Fire { fire, .. } = call
+            && fire.writes.values().any(Option::is_none)
+        {
+            *self.0.entry(("unset", outcome_name(r))).or_insert(0) += 1;
+        }
     }
 
     /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer, and the
@@ -702,9 +956,10 @@ impl Coverage {
 }
 
 /// What a run of the gate must have exercised: every accepted write, and the refusals of each write in the order the
-/// store interface promises them. Rarer outcomes (a deadline or a value out of range in a firing, a stale failure)
-/// occur too, but are not required.
-const MUST_COVER: [(&str, &str); 36] = [
+/// store interface promises them; accepted unset writes; and firing steps of the driver that pass over a transition
+/// whose guard does not hold or cannot be evaluated, or find nothing to fire. Rarer outcomes (a deadline or a value out
+/// of range in a firing, a stale failure, a result outside the domain) occur too, but are not required.
+const MUST_COVER: [(&str, &str); 42] = [
     ("fire", "Ok"),
     ("fire", "Ok:completed"),
     ("fire", "Completed"),
@@ -714,6 +969,7 @@ const MUST_COVER: [(&str, &str); 36] = [
     ("fire", "WrongEffects"),
     ("fire", "Data:Undeclared"),
     ("fire", "Data:WrongType"),
+    ("fire", "Data:OutOfDomain"),
     ("fire", "Data:TooLarge"),
     ("fire", "Data:InstanceTooLarge"),
     ("lease", "Ok"),
@@ -741,6 +997,11 @@ const MUST_COVER: [(&str, &str); 36] = [
     ("timer", "WrongKind"),
     ("timer", "EntryClosed"),
     ("answer", "WrongNet"),
+    ("unset", "Ok"),
+    ("step", "Ok"),
+    ("step", "Ok:none"),
+    ("step:guard", "Ok"),
+    ("step:unset", "Ok"),
 ];
 
 /// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets.
@@ -771,7 +1032,6 @@ fn differential(
     let mut n = 0;
     while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing().is_empty()) {
         let (net, description) = net_of_run(&mut rng, n, profile == Profile::Dev);
-        let schema = &description.schema;
         let scratch = Scratch::new(test);
         let mut model = ModelStore::new();
         let mut sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
@@ -782,8 +1042,8 @@ fn differential(
                 sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
             }
             let call = random_call(&mut rng, &net, &description, &mut model);
-            let expected = apply(&call, &net, schema, &mut model);
-            let actual = apply(&call, &net, schema, &mut sqlite);
+            let expected = apply(&call, &net, &description, &mut model);
+            let actual = apply(&call, &net, &description, &mut sqlite);
             let context = format!("net {n} call {c} ({call:?})");
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
@@ -803,10 +1063,13 @@ fn differential(
 }
 
 // FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-008, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009,
-// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004: on random nets with effects, timers and random
-// schemas the SQLite store behaves exactly like the model store: firings with their writes and outbox entries with
-// their inputs, completions, leases, answers with their values and the outbox scan, including failed writes (also
-// those to complete instances), which change nothing. The run must exercise every outcome in `MUST_COVER`.
+// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004, DATA-005, DATA-006, EXEC-003: on random nets
+// with effects, timers and random schemas with domains the SQLite store behaves exactly like the model store: firings
+// with their writes (unset writes included) and outbox entries with their inputs, completions, leases, answers with
+// their values and the outbox scan, including failed writes (also those to complete instances), which change nothing.
+// On nets with random guards and data functions the firings are those of the description, and the firing step of the
+// driver passes over guards that do not hold or cannot be evaluated alike on both stores. The run must exercise every
+// outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
     let test = "sqlite_store_agrees_with_the_model_store";
@@ -828,10 +1091,10 @@ fn sqlite_store_agrees_with_the_model_store_long() {
     differential(test, Rng::from_env(test), Profile::Dev, 300, 200, true);
 }
 
-// A seed whose first 40 nets miss an outcome of `MUST_COVER` (with this generator a result with a data error); the run
-// goes on until it has them. A change to the generator changes what a seed does: then run
-// `sqlite_store_agrees_with_the_model_store` with `--nocapture` over a range of `STATUR_SEED` values and take a seed
-// whose run prints more than 40 nets (about one in fifty does).
+// A seed whose first 40 nets miss an outcome of `MUST_COVER` (with this generator most often a firing step that
+// passes over a guard that does not hold); the run goes on until it has them. A change to the generator changes what a
+// seed does: then run `sqlite_store_agrees_with_the_model_store` with `--nocapture` over a range of `STATUR_SEED`
+// values and take a seed whose run prints more than 40 nets (about half do).
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
@@ -871,7 +1134,6 @@ const WRITES: [&str; 4] = ["create", "fire", "lease", "answer"];
 /// such a write came up.
 fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &str) -> bool {
     let (net, description) = random_net(rng);
-    let schema = &description.schema;
     let scratch = Scratch::new(test);
     let mut model = ModelStore::new();
     let mut store = Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
@@ -879,10 +1141,10 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
     for _ in 0..400 {
         let call = random_call(rng, &net, &description, &mut model);
         let mut after = model.clone();
-        let accepted = apply(&call, &net, schema, &mut after).is_ok();
+        let accepted = apply(&call, &net, &description, &mut after).is_ok();
         if call.write() == Some(target) && accepted && skip == 0 {
             store.fail_next(fault);
-            let actual = apply(&call, &net, schema, &mut store);
+            let actual = apply(&call, &net, &description, &mut store);
             assert!(
                 matches!(actual, Err(StoreError::CommitFailed(_))),
                 "{context}: {actual:?}"
@@ -897,7 +1159,7 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
                 let call = random_call(rng, &net, &description, &mut model);
                 assert!(
                     matches!(
-                        apply(&call, &net, schema, &mut store),
+                        apply(&call, &net, &description, &mut store),
                         Err(StoreError::Stopped)
                     ),
                     "{context}: {call:?} after the fault"
@@ -912,10 +1174,10 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
         if call.write() == Some(target) && accepted {
             skip -= 1;
         }
-        let actual = apply(&call, &net, schema, &mut store);
+        let actual = apply(&call, &net, &description, &mut store);
         assert_eq!(
             outcome(&actual),
-            outcome(&apply(&call, &net, schema, &mut model)),
+            outcome(&apply(&call, &net, &description, &mut model)),
             "{context}: {call:?}"
         );
     }
@@ -1025,7 +1287,7 @@ impl Shared {
 
 /// `count` random writes on the net of run `n`, with the model store after each of them (`models[k]` after `k`
 /// writes) and the outcome of each in the model store.
-struct Writes {
+struct Run {
     description: Description,
     shared: Shared,
     calls: Vec<Call>,
@@ -1034,11 +1296,11 @@ struct Writes {
     models: Vec<ModelStore>,
 }
 
-impl Writes {
-    fn new(rng: &mut Rng, n: usize, count: usize) -> Writes {
+impl Run {
+    fn new(rng: &mut Rng, n: usize, count: usize) -> Run {
         let (net, description) = net_of_run(rng, n, true);
         let mut model = ModelStore::new();
-        let mut w = Writes {
+        let mut w = Run {
             shared: Shared::new(net, &description.schema),
             description,
             calls: Vec::new(),
@@ -1051,7 +1313,7 @@ impl Writes {
             let Some(write) = w.shared.write(&call) else {
                 continue;
             };
-            let r = apply(&call, &w.shared.net, &w.description.schema, &mut model);
+            let r = apply(&call, &w.shared.net, &w.description, &mut model);
             w.outcomes.push(outcome(&r));
             w.calls.push(call);
             w.writes.push(write);
@@ -1106,7 +1368,7 @@ fn thread_differential(test: &str, nets: usize, count: usize, group_commit: bool
     let mut rng = Rng::from_env(test);
     let mut refused = 0;
     for n in 0..nets {
-        let w = Writes::new(&mut rng, n, count);
+        let w = Run::new(&mut rng, n, count);
         let max_group = 2 + rng.index(10);
         let scratch = Scratch::new(test);
         let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
@@ -1185,7 +1447,7 @@ fn a_failed_group_commit_stops_the_replies_and_either_outcome_recovers() {
                 for _ in 0..2 {
                     let context = format!("group commit {group_commit}, {kind:?}, {durability:?}");
                     let count = 24;
-                    let w = Writes::new(&mut rng, n, count);
+                    let w = Run::new(&mut rng, n, count);
                     n += 1;
                     let max_group = 2 + rng.index(10);
                     let scratch = Scratch::new(test);

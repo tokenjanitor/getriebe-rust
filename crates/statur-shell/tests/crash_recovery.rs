@@ -51,6 +51,7 @@ use statur_shell::handler::{Behaviour, Fake, Handlers};
 use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
 use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::expr::{self, Assignment};
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
     FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Profile, Record, Reply,
@@ -208,17 +209,16 @@ fn order_description() -> Description {
         transitions: vec![
             TransitionSpec {
                 effects: vec![effect(PAYMENT, &["item", "total"], &["payment"])],
-                data: Some(|_| {
-                    data(&[
-                        ("item", Value::Text("book".to_string())),
-                        ("total", Value::Int(4200)),
-                    ])
-                }),
+                data: vec![
+                    Assignment::set("item", expr::text("book")),
+                    Assignment::set("total", expr::int(4200)),
+                ],
+                ..none()
             },
             none(),
             TransitionSpec {
                 effects: vec![effect(SHIPMENT, &["item", "payment"], &["parcel"])],
-                data: None,
+                ..none()
             },
             none(),
         ],

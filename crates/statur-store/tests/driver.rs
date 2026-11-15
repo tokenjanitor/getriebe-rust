@@ -5,7 +5,7 @@ mod common;
 
 use common::{
     ATTEMPT_LIMIT, DONE, FAILURE, RESULT, Scratch, TIMER, TIMER_DURATION, data,
-    effects_description, effects_net, effects_schema, names, result_values, step,
+    effects_description, effects_net, effects_schema, names, result_values, sets, step,
 };
 use statur_core::example;
 use statur_core::net::Binding;
@@ -13,6 +13,7 @@ use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::{
     Answer, Data, DataError, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, Limits,
     ModelStore, OutboxId, Outcome, Profile, Record, SqliteStore, Store, StoreError, Type, Value,
+    Writes,
 };
 
 const SPLIT: usize = 0;
@@ -24,7 +25,7 @@ fn fire_args(version: u64, transition: usize, binding: Binding) -> FireArgs {
         transition,
         binding,
         effects: vec![],
-        writes: Data::new(),
+        writes: Writes::new(),
     }
 }
 
@@ -489,7 +490,7 @@ fn a_firing_checks_in_the_promised_order() {
             transition: 0,
             binding: binding.clone(),
             effects,
-            writes: writes.clone(),
+            writes: sets(writes),
         };
         let above = i64::MAX as u64 + 1;
         assert!(matches!(
@@ -560,7 +561,7 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
     let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
     assert_eq!(store.load(&net, id).unwrap().data, requested());
     match &store.journal(id).unwrap()[0] {
-        Record::Fire { writes, .. } => assert_eq!(writes, &requested()),
+        Record::Fire { writes, .. } => assert_eq!(writes, &sets(&requested())),
         other => panic!("expected a firing, got {other:?}"),
     }
     let inputs = |store: &mut SqliteStore| match &store.outbox(id).unwrap()[0].kind {
@@ -644,7 +645,7 @@ fn values_come_back_as_written() {
             schema: schema.clone(),
             transitions: vec![TransitionSpec {
                 effects: vec![spec.clone()],
-                data: None,
+                ..TransitionSpec::default()
             }],
         };
         let fire = FireArgs {
@@ -652,11 +653,11 @@ fn values_come_back_as_written() {
             transition: 0,
             binding,
             effects: vec![spec],
-            writes: values.clone(),
+            writes: sets(&values),
         };
         store.fire(&net, &schema, id, &fire).unwrap();
         assert_eq!(store.load(&net, id).unwrap().data, values);
-        driver::check(store, &net, &description, id).unwrap();
+        driver::check_stored(store, &net, &description, id).unwrap();
         match &store.outbox(id).unwrap()[0].kind {
             EntryKind::Effect(e) => assert_eq!(
                 e.inputs,
@@ -682,10 +683,10 @@ fn writes_are_checked() {
     let net = loop_net();
     let schema = DataSchema {
         variables: [
-            ("flag".to_string(), Type::Bool),
-            ("n".to_string(), Type::Int),
-            ("text".to_string(), Type::Text),
-            ("blob".to_string(), Type::Bytes),
+            ("flag".to_string(), Type::Bool.into()),
+            ("n".to_string(), Type::Int.into()),
+            ("text".to_string(), Type::Text.into()),
+            ("blob".to_string(), Type::Bytes.into()),
         ]
         .into_iter()
         .collect(),
@@ -752,7 +753,7 @@ fn writes_are_checked() {
                 transition: 0,
                 binding: before.marking.lowest_binding(&net, 0).unwrap(),
                 effects: vec![],
-                writes: writes.clone(),
+                writes: sets(writes),
             };
             match (store.fire(&net, &schema, id, &fire), error) {
                 (Err(StoreError::Data(e)), Some(error)) => {
@@ -767,7 +768,7 @@ fn writes_are_checked() {
                 schema: schema.clone(),
                 transitions: vec![],
             };
-            driver::check(store, &net, &description, id).unwrap();
+            driver::check_stored(store, &net, &description, id).unwrap();
         }
         // An empty write is not held to the limit of the instance, which the caller lowered after the fact.
         let tight = DataSchema {
@@ -783,7 +784,7 @@ fn writes_are_checked() {
             transition: 0,
             binding: before.marking.lowest_binding(&net, 0).unwrap(),
             effects: vec![],
-            writes: Data::new(),
+            writes: Writes::new(),
         };
         store.fire(&net, &tight, id, &fire).unwrap();
     }
@@ -868,11 +869,11 @@ fn a_result_writes_its_values() {
                 values,
             }
         );
-        // The firing that takes the result reads it: its data function writes the length of the reply.
+        // The firing that takes the result reads it: its data function copies the reply.
         driver::fire_next(store, &net, &effects_description(), id).unwrap();
         assert_eq!(
-            store.load(&net, id).unwrap().data.get("note"),
-            Some(&Value::Text("reply of 3 bytes".to_string()))
+            store.load(&net, id).unwrap().data.get("echo"),
+            Some(&Value::Bytes(vec![1, 2, 3]))
         );
         // The timer token carries no values.
         store

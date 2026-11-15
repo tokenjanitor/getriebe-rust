@@ -9,14 +9,21 @@
 //! that fired last is part of the journal, so the choice depends only on durable state, and a restart chooses as an
 //! uninterrupted run would; only transitions refused at the current version (DATA-003) are forgotten at a restart and
 //! tried again.
+//!
+//! For a deployed process, enabled means that the guard of the transition holds and its data function evaluates too,
+//! on the instance data at the version that the firing checks (EXEC-003). The round still reaches every transition
+//! that stays enabled in this sense, so the choice stays weakly fair. A guard or data function that cannot be
+//! evaluated (it reads an unset variable) enables nothing; the machine reports it and does not evaluate it again at
+//! that version (DATA-003, DATA-005).
 
 use statur_core::net::{Binding, Marking, Net};
 use statur_store::driver::Description;
+use statur_store::expr::EvalError;
 use statur_store::{FireArgs, Instance, Record, Version};
 use std::collections::BTreeSet;
 
-/// Transitions that were refused at a version of an instance and are not tried again until the instance changes
-/// (DATA-003).
+/// Transitions that were refused at a version of an instance, by the store or because their guard or data function
+/// could not be evaluated, and are not tried again until the instance changes (DATA-003, DATA-005).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refused {
     pub version: Version,
@@ -32,38 +39,77 @@ impl Refused {
 
 /// The first enabled transition of `net` in `m` in cyclic order after `last` (from 0 if `last` is `None`), with the
 /// binding of the lowest token ids, skipping the transitions in `skip`. `None` if no other transition is enabled.
-/// CONC-003, CONC-004
+/// Enabled here means enabled in the net; `prepare` adds the guards and data functions. CONC-003, CONC-004
 pub fn choose(
     net: &Net,
     m: &Marking,
     last: Option<usize>,
     skip: impl Fn(usize) -> bool,
 ) -> Option<(usize, Binding)> {
-    let n = net.transition_count();
-    let start = last.map_or(0, |t| t.wrapping_add(1) % n.max(1));
-    (0..n)
-        .map(|k| (start + k) % n)
+    cyclic(net, last)
         .filter(|&t| !skip(t))
         .find_map(|t| m.lowest_binding(net, t).map(|b| (t, b)))
 }
 
-/// The firing of instance `instance` that the shell asks the store thread to commit, or `None` if no transition is
-/// enabled that `refused` does not exclude. The writes are those of the data function of the chosen transition,
-/// computed on the instance data at the version that the firing checks (DATA-003).
+/// The transitions of `net` in cyclic order after `last`, from 0 if `last` is `None`.
+fn cyclic(net: &Net, last: Option<usize>) -> impl Iterator<Item = usize> {
+    let n = net.transition_count();
+    let start = last.map_or(0, |t| t.wrapping_add(1) % n.max(1));
+    (0..n).map(move |k| (start + k) % n)
+}
+
+/// What the choice found for an instance: the firing to commit, if any, and the transitions it passed over because
+/// their guard or data function could not be evaluated (DATA-003, DATA-005).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub fire: Option<FireArgs>,
+    pub failed: Vec<(usize, EvalError)>,
+}
+
+/// The firing of instance `instance` that the shell asks the store thread to commit, if a transition is enabled that
+/// `refused` does not exclude. Enabled means as EXEC-003 says: enabled in the net, with a guard that holds and a data
+/// function that evaluates, both on the instance data at the version that the firing checks (DATA-003, DATA-005).
+/// The transitions are tried in the cyclic order of `choose`; one whose guard does not hold is passed over, and so is
+/// one whose guard or data function cannot be evaluated, which `Choice::failed` names. The writes of the data function
+/// are checked by the store; writes that fail the check are refused there (DATA-002).
 pub fn prepare(
     net: &Net,
     description: &Description,
     instance: &Instance,
     last: Option<usize>,
     refused: Option<&Refused>,
-) -> Option<FireArgs> {
-    let skip = |t| refused.is_some_and(|r| r.contains(instance.version, t));
-    choose(net, &instance.marking, last, skip).map(|(transition, binding)| FireArgs {
-        version: instance.version,
-        transition,
-        binding,
-        effects: description.effects(transition).to_vec(),
-        writes: description.writes(transition, &instance.data),
+) -> Choice {
+    let mut choice = Choice::default();
+    for t in cyclic(net, last) {
+        if refused.is_some_and(|r| r.contains(instance.version, t)) {
+            continue;
+        }
+        let Some(binding) = instance.marking.lowest_binding(net, t) else {
+            continue;
+        };
+        match description.evaluate(t, &instance.data) {
+            Ok(None) => {}
+            Ok(Some(writes)) => {
+                choice.fire = Some(FireArgs {
+                    version: instance.version,
+                    transition: t,
+                    binding,
+                    effects: description.effects(t).to_vec(),
+                    writes,
+                });
+                break;
+            }
+            Err(error) => choice.failed.push((t, error)),
+        }
+    }
+    choice
+}
+
+/// Whether instance `instance` may have a firing: a transition enabled in the net whose guard holds or cannot be
+/// evaluated, so that a read reports it. Used by the scans (CONC-009).
+pub fn may_fire(net: &Net, description: &Description, instance: &Instance) -> bool {
+    (0..net.transition_count()).any(|t| {
+        instance.marking.is_enabled(net, t) && description.guard(t, &instance.data) != Ok(false)
     })
 }
 

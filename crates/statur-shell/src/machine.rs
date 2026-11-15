@@ -9,7 +9,9 @@
 //! firings of an instance form a sequence (CONC-001); the version check stays the safety net. A firing that fails the
 //! version check is retried on the new version, never dropped (CONC-002). A firing that the store refuses for another
 //! reason (its writes fail the check of the instance data, for example) is reported and not tried again until the
-//! instance changes or the engine restarts; the other enabled transitions are tried meanwhile (DATA-003).
+//! instance changes or the engine restarts; the other enabled transitions are tried meanwhile (DATA-003). The same
+//! holds for a transition whose guard or data function the worker could not evaluate (DATA-005): the read names it,
+//! and the machine reports it.
 //!
 //! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by
 //! every change that can enable one (`Event::Created` for a creation, `Event::Closed` for an inbox token, which in the
@@ -38,6 +40,7 @@ use crate::choice::Refused;
 use crate::effects::{self, Effects};
 use crate::outbox::{self, Outbox};
 use crate::timers;
+use statur_store::expr::EvalError;
 use statur_store::{Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, StoreError, Version};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -90,6 +93,8 @@ pub struct Prepared {
     /// The transition that fired last.
     pub last: Option<usize>,
     pub plan: Plan,
+    /// The transitions whose guard or data function could not be evaluated at `version` (DATA-003, DATA-005).
+    pub failed: Vec<(usize, EvalError)>,
 }
 
 /// The result of a scan: the instances that have an enabled transition, and the open outbox entries (only in the
@@ -116,6 +121,14 @@ pub enum Notice {
         version: Version,
         transition: usize,
         error: StoreError,
+    },
+    /// The guard or the data function of `transition` could not be evaluated at `version`, with `error`; it is not
+    /// evaluated again until the instance changes or the engine restarts (DATA-003, DATA-005).
+    EvalFailed {
+        id: InstanceId,
+        version: Version,
+        transition: usize,
+        error: EvalError,
     },
     /// A read failed: of instance `id`, or of a scan if `id` is `None`. The instance is not read again until it gets
     /// a hint.
@@ -466,6 +479,16 @@ impl Machine {
         {
             self.refused.remove(&id);
         }
+        // DATA-003, DATA-005: what could not be evaluated is reported once and skipped at this version.
+        for (transition, error) in prepared.failed {
+            self.refuse(id, prepared.version, transition);
+            out.push(Command::Notify(Notice::EvalFailed {
+                id,
+                version: prepared.version,
+                transition,
+                error,
+            }));
+        }
         match prepared.plan {
             Plan::Fire(fire) if self.state == State::Running => {
                 if let Some(turn) = self.busy.get_mut(&id) {
@@ -530,14 +553,7 @@ impl Machine {
             // CONC-002: the instance changed since the read; read it again and fire on the new version.
             Err(StoreError::Stale { .. }) => self.end_turn(id, true),
             Err(error) => {
-                let refused = self.refused.entry(id).or_default();
-                if refused.version != version {
-                    *refused = Refused {
-                        version,
-                        transitions: BTreeSet::new(),
-                    };
-                }
-                refused.transitions.insert(transition);
+                self.refuse(id, version, transition);
                 out.push(Command::Notify(Notice::Refused {
                     id,
                     version,
@@ -548,5 +564,17 @@ impl Machine {
                 self.end_turn(id, true);
             }
         }
+    }
+
+    /// Records that `transition` of `id` is refused at `version`; a refusal at another version is forgotten.
+    fn refuse(&mut self, id: InstanceId, version: Version, transition: usize) {
+        let refused = self.refused.entry(id).or_default();
+        if refused.version != version {
+            *refused = Refused {
+                version,
+                transitions: BTreeSet::new(),
+            };
+        }
+        refused.transitions.insert(transition);
     }
 }

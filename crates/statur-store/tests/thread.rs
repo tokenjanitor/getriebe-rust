@@ -423,7 +423,7 @@ fn a_firing_in_a_group_sees_the_firing_before_it() {
             transition,
             binding,
             effects: vec![],
-            writes: statur_store::Data::new(),
+            writes: statur_store::Writes::new(),
         },
     };
     let (hold, held, release) = hold_first();

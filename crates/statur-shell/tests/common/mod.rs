@@ -135,7 +135,7 @@ pub fn waiting_description() -> Description {
                 inputs: Default::default(),
                 results: Default::default(),
             }],
-            data: None,
+            ..TransitionSpec::default()
         }],
     }
 }
@@ -145,10 +145,8 @@ pub fn waiting_description() -> Description {
 /// milliseconds.
 pub fn effect_description(limit: statur_store::Attempt, lease: u64) -> Description {
     use statur_store::driver::TransitionSpec;
-    use statur_store::{Data, DataSchema, EffectSpec, Type, Value};
-    fn order(_: &Data) -> Data {
-        Data::from([("order".to_string(), Value::Text("o-1".to_string()))])
-    }
+    use statur_store::expr::{self, Assignment};
+    use statur_store::{DataSchema, EffectSpec, Type};
     Description {
         schema: DataSchema::new([
             ("order".to_string(), Type::Text),
@@ -162,7 +160,8 @@ pub fn effect_description(limit: statur_store::Attempt, lease: u64) -> Descripti
                 inputs: ["order".to_string()].into(),
                 results: ["receipt".to_string()].into(),
             }],
-            data: Some(order),
+            data: vec![Assignment::set("order", expr::text("o-1"))],
+            ..TransitionSpec::default()
         }],
     }
 }
@@ -330,7 +329,7 @@ impl Harness {
         description: Description,
         config: machine::Config,
     ) -> Harness {
-        let scan = read::scan(&mut store, &net, true).unwrap();
+        let scan = read::scan(&mut store, &net, &description, true).unwrap();
         Harness::start_with(store, net, description, config, scan)
     }
 
@@ -364,7 +363,7 @@ impl Harness {
     /// A crash and a restart: the machine and everything not carried out yet are lost, the store keeps what it has
     /// committed, and a new machine starts from the scan at start. The clock goes on.
     pub fn restart(&mut self) {
-        let scan = read::scan(&mut self.store, &self.net, true).unwrap();
+        let scan = read::scan(&mut self.store, &self.net, &self.description, true).unwrap();
         let (machine, commands) = Machine::start(self.config, scan);
         self.machine = machine;
         self.pending.clear();
@@ -551,7 +550,12 @@ impl Harness {
                     .store
                     .fire(&self.net, &self.description.schema, *id, fire),
             },
-            Command::Scan => Event::Scanned(read::scan(&mut self.store, &self.net, false)),
+            Command::Scan => Event::Scanned(read::scan(
+                &mut self.store,
+                &self.net,
+                &self.description,
+                false,
+            )),
             // As the engine does: an accepted token closes the entry in the machine, a refused one drops it.
             Command::Outbox(outbox::Command::Timers(timers::Command::Answer(entry))) => {
                 match self

@@ -9,7 +9,7 @@
 //! check what the stores add: persistence, encoding, the version check, the conditions of leases and answers, and
 //! atomicity, not the firing rule itself.
 
-use crate::data::{Data, DataError, DataSchema, Value};
+use crate::data::{Data, DataError, DataSchema, Value, Writes, apply_writes};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
     Instance, InstanceId, MAX_STORED, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
@@ -94,35 +94,48 @@ impl InstanceState {
     }
 }
 
-/// The instance data after `writes` (DATA-002): each written value in name order must be declared by `schema` (and,
-/// for an effect result, be one of `results`), have its declared type and fit the limit of a value; then, if anything
-/// is written, the values of the instance must fit the limit of an instance.
+/// The instance data after `writes` (DATA-002): each write in name order must be declared by `schema` (and, for an
+/// effect result, be one of `results`); a value must have its declared type, lie in its domain and fit the limit of a
+/// value. Then, if anything is written, the values of the instance must fit the limit of an instance.
 fn after_writes(
     schema: &DataSchema,
     data: &Data,
-    writes: &Data,
+    writes: &Writes,
     results: Option<&BTreeSet<String>>,
 ) -> Result<Data, DataError> {
-    let mut after = data.clone();
     for (name, value) in writes {
         if results.is_some_and(|r| !r.contains(name)) {
             return Err(DataError::NotResult(name.clone()));
         }
-        match schema.variables.get(name) {
-            None => return Err(DataError::Undeclared(name.clone())),
-            Some(&ty) if ty != value.ty() => return Err(DataError::WrongType(name.clone())),
-            Some(_) if value.size() > schema.limits.value => {
-                return Err(DataError::TooLarge(name.clone()));
-            }
-            Some(_) => {}
+        let Some(variable) = schema.variables.get(name) else {
+            return Err(DataError::Undeclared(name.clone()));
+        };
+        let Some(value) = value else { continue };
+        if variable.ty != value.ty() {
+            return Err(DataError::WrongType(name.clone()));
         }
-        after.insert(name.clone(), value.clone());
+        if !variable.contains(value) {
+            return Err(DataError::OutOfDomain(name.clone()));
+        }
+        if value.size() > schema.limits.value {
+            return Err(DataError::TooLarge(name.clone()));
+        }
     }
+    let mut after = data.clone();
+    apply_writes(&mut after, writes);
     if !writes.is_empty() && after.values().map(Value::size).sum::<usize>() > schema.limits.instance
     {
         return Err(DataError::InstanceTooLarge);
     }
     Ok(after)
+}
+
+/// The values of an effect result as writes; a result sets values only.
+fn as_writes(values: &Data) -> Writes {
+    values
+        .iter()
+        .map(|(n, v)| (n.clone(), Some(v.clone())))
+        .collect()
 }
 
 /// Checks that `v` (an id bound, a version, a duration or a timestamp) fits the range of the embedded store, so that
@@ -230,7 +243,7 @@ impl Store for ModelStore {
         }
         // The inputs are copied after the writes (FIRE-010); the writes are checked last.
         let mut written = e.data.clone();
-        written.extend(fire.writes.clone());
+        apply_writes(&mut written, &fire.writes);
         let mut specs: std::slice::Iter<'_, EffectSpec> = fire.effects.iter();
         let mut created = Vec::new();
         for output in &firing.outputs {
@@ -412,9 +425,9 @@ impl Store for ModelStore {
         // FIRE-011: only a result has values, and they go into result variables of the request.
         let data = match &current.kind {
             EntryKind::Effect(effect) => {
-                after_writes(schema, &e.data, values, Some(&effect.results))
+                after_writes(schema, &e.data, &as_writes(values), Some(&effect.results))
             }
-            EntryKind::Timer { .. } => after_writes(schema, &e.data, values, None),
+            EntryKind::Timer { .. } => after_writes(schema, &e.data, &as_writes(values), None),
         }
         .map_err(StoreError::Data)?;
         let mut closed = current.clone();
@@ -485,7 +498,7 @@ mod tests {
             transition: 0,
             binding: m.lowest_binding(&net, 0).unwrap(),
             effects: vec![],
-            writes: Data::new(),
+            writes: Writes::new(),
         };
         assert!(matches!(
             store.fire(&net, &DataSchema::default(), id, &fire),

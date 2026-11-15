@@ -1,7 +1,7 @@
 //! The SQLite store: one database file in WAL mode, one writing connection, one transaction per write or one per
 //! group of writes (group commit), and reading connections for scans and tools (ADR 0006).
 
-use crate::data::{Data, DataError, DataSchema, Type, Value};
+use crate::data::{Data, DataError, DataSchema, Value, Writes};
 use crate::profile::{self, Profile};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
@@ -36,8 +36,8 @@ const SCHEMA_VERSION: i64 = 5;
 ///   failure place, attempt limit, lease duration, current attempt (0 before the first lease) and the expiry of the
 ///   current lease. The partial index `outbox_open` serves the outbox scan.
 /// - `variable`: the instance data, one row per set variable with its type and value (DATA-001).
-/// - `journal_value`: the values a journal record wrote: the writes of a firing or the values of an effect result
-///   (DATA-004).
+/// - `journal_value`: the values a journal record wrote: the writes of a firing, an unset write with type and value
+///   both NULL, or the values of an effect result (DATA-004).
 /// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) with the copy of their values, type
 ///   and value both NULL for an unset variable (FIRE-010), and its result variables (`role = 'result'`, FIRE-011).
 ///
@@ -131,11 +131,12 @@ CREATE TABLE journal_value (
     instance INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     name TEXT NOT NULL,
-    type TEXT NOT NULL,
-    value ANY NOT NULL,
+    type TEXT,
+    value ANY,
     PRIMARY KEY (instance, seq, name),
     FOREIGN KEY (instance, seq) REFERENCES journal (instance, seq),
-    CHECK (CASE type
+    CHECK ((type IS NULL) = (value IS NULL)),
+    CHECK (type IS NULL OR CASE type
         WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
         WHEN 'int' THEN typeof(value) = 'integer'
         WHEN 'text' THEN typeof(value) = 'text'
@@ -593,6 +594,7 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
             )));
         }
         let written = values.remove(&seq).unwrap_or_default();
+        let unset = written.values().any(Option::is_none);
         let record = match (kind.as_str(), transition, binding, place, time) {
             ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
                 transition: index_of(transition, "transition")?,
@@ -604,7 +606,7 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
             {
                 Record::Complete
             }
-            ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
+            ("inbox", None, None, Some(place), Some(time)) if !unset => Record::Inbox {
                 place: index_of(place, "place")?,
                 time: unsigned(time, "journal time")?,
                 answers: answered(id, position, index)?.ok_or_else(|| {
@@ -612,7 +614,15 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
                         "journal record {seq} of instance {id} answers no entry"
                     ))
                 })?,
-                values: written,
+                values: written
+                    .into_iter()
+                    .map(|(n, v)| v.map(|v| (n, v)))
+                    .collect::<Option<Data>>()
+                    .ok_or_else(|| {
+                        StoreError::Corrupt(format!(
+                            "journal record {seq} of instance {id} unsets a variable"
+                        ))
+                    })?,
             },
             _ => {
                 return Err(StoreError::Corrupt(format!(
@@ -881,15 +891,18 @@ fn answer_in(
     let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
     let stored_version = to_stored(new_version)?;
     let key = entry_key(entry)?;
-    let no_values = Data::new();
-    let (values, results) = match (answer, &current.kind) {
-        (Answer::Result { values, .. }, EntryKind::Effect(effect)) => {
-            (values, Some(&effect.results))
-        }
-        _ => (&no_values, None),
+    let (values, results): (Writes, _) = match (answer, &current.kind) {
+        (Answer::Result { values, .. }, EntryKind::Effect(effect)) => (
+            values
+                .iter()
+                .map(|(n, v)| (n.clone(), Some(v.clone())))
+                .collect(),
+            Some(&effect.results),
+        ),
+        _ => (Writes::new(), None),
     };
     let data = read_data(tx, row.stored_id)?;
-    check_writes(schema, &data, values, results).map_err(StoreError::Data)?;
+    check_writes(schema, &data, &values, results).map_err(StoreError::Data)?;
     // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
     tx.execute(
         "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
@@ -915,7 +928,7 @@ fn answer_in(
             key.2
         ],
     )?;
-    write_values(tx, row.stored_id, stored_version, values)?;
+    write_values(tx, row.stored_id, stored_version, &values)?;
     set_version(tx, &row, stored_version, marking.next_id())?;
     // The conditional close: `answered_by` has checked the same conditions on the row read above.
     let attempt = match (&current.kind, answer) {
@@ -1341,11 +1354,11 @@ fn read_data(conn: &Connection, instance: i64) -> Result<Data, StoreError> {
         .collect()
 }
 
-/// The values of the journal records of the instance stored as `instance`, by stored `seq`.
+/// The writes of the journal records of the instance stored as `instance`, by stored `seq`.
 fn read_journal_values(
     conn: &Connection,
     instance: i64,
-) -> Result<BTreeMap<i64, Data>, StoreError> {
+) -> Result<BTreeMap<i64, Writes>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT seq, name, type, value FROM journal_value WHERE instance = ?1 ORDER BY seq, name",
     )?;
@@ -1354,40 +1367,55 @@ fn read_journal_values(
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(2)?,
                 r.get::<_, SqlValue>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut values: BTreeMap<i64, Data> = BTreeMap::new();
+    let mut values: BTreeMap<i64, Writes> = BTreeMap::new();
     for (seq, name, ty, value) in rows {
-        values
-            .entry(seq)
-            .or_default()
-            .insert(name, decode_value(&ty, value)?);
+        let value = match (ty, value) {
+            (None, SqlValue::Null) => None,
+            (Some(ty), value) => Some(decode_value(&ty, value)?),
+            (None, value) => {
+                return Err(StoreError::Corrupt(format!(
+                    "value {value:?} without a type"
+                )));
+            }
+        };
+        values.entry(seq).or_default().insert(name, value);
     }
     Ok(values)
 }
 
-/// Writes `values` into the instance data of the instance stored as `instance` and records them with its journal
-/// record `seq`, which must exist already.
+/// Writes `values` into the instance data of the instance stored as `instance`, deleting the variables of unset writes,
+/// and records them with its journal record `seq`, which must exist already.
 fn write_values(
     conn: &Connection,
     instance: i64,
     seq: i64,
-    values: &Data,
+    values: &Writes,
 ) -> Result<(), StoreError> {
     let mut upsert = conn.prepare(
         "INSERT INTO variable (instance, name, type, value) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (instance, name) DO UPDATE SET type = excluded.type, value = excluded.value",
     )?;
+    let mut delete = conn.prepare("DELETE FROM variable WHERE instance = ?1 AND name = ?2")?;
     let mut record = conn.prepare(
         "INSERT INTO journal_value (instance, seq, name, type, value) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     for (name, value) in values {
-        let (ty, value) = encode_value(value);
-        upsert.execute(params![instance, name, ty, value])?;
-        record.execute(params![instance, seq, name, ty, value])?;
+        match value {
+            Some(value) => {
+                let (ty, value) = encode_value(value);
+                upsert.execute(params![instance, name, ty, value])?;
+                record.execute(params![instance, seq, name, ty, value])?;
+            }
+            None => {
+                delete.execute(params![instance, name])?;
+                record.execute(params![instance, seq, name, SqlValue::Null, SqlValue::Null])?;
+            }
+        }
     }
     Ok(())
 }
@@ -1460,16 +1488,19 @@ fn attempt_of(v: i64) -> Result<Attempt, StoreError> {
 // conditional updates above enforce the same conditions once more. The model store has its own version of these
 // rules, so that the differential tests compare two independent implementations.
 
-/// The instance data as a firing's effects see them: `above` (the writes of the firing) over `below` (the data the
-/// firing read).
+/// The instance data as a firing's effects see them: `above` (the writes of the firing, an unset write hiding the
+/// value below) over `below` (the data the firing read).
 struct Overlay<'a> {
     below: &'a Data,
-    above: &'a Data,
+    above: &'a Writes,
 }
 
 impl Overlay<'_> {
     fn get(&self, name: &str) -> Option<&Value> {
-        self.above.get(name).or_else(|| self.below.get(name))
+        match self.above.get(name) {
+            Some(written) => written.as_ref(),
+            None => self.below.get(name),
+        }
     }
 }
 
@@ -1629,11 +1660,12 @@ fn answered_by(
 }
 
 /// Whether `writes` pass the check of DATA-002 against the instance data `data`; for an effect result, `results` are
-/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes.
+/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes; an unset write takes the
+/// size of the old value off it.
 fn check_writes(
     schema: &DataSchema,
     data: &Data,
-    writes: &Data,
+    writes: &Writes,
     results: Option<&BTreeSet<String>>,
 ) -> Result<(), DataError> {
     let mut total: usize = data.values().map(Value::size).sum();
@@ -1643,17 +1675,24 @@ fn check_writes(
         {
             return Err(DataError::NotResult(name.clone()));
         }
-        let declared: Type = *schema
+        let declared = schema
             .variables
             .get(name)
             .ok_or_else(|| DataError::Undeclared(name.clone()))?;
-        if declared != value.ty() {
-            return Err(DataError::WrongType(name.clone()));
-        }
-        if value.size() > schema.limits.value {
-            return Err(DataError::TooLarge(name.clone()));
-        }
-        total = total - data.get(name).map_or(0, Value::size) + value.size();
+        let size = match value {
+            None => 0,
+            Some(value) if declared.ty != value.ty() => {
+                return Err(DataError::WrongType(name.clone()));
+            }
+            Some(value) if !declared.contains(value) => {
+                return Err(DataError::OutOfDomain(name.clone()));
+            }
+            Some(value) if value.size() > schema.limits.value => {
+                return Err(DataError::TooLarge(name.clone()));
+            }
+            Some(value) => value.size(),
+        };
+        total = total - data.get(name).map_or(0, Value::size) + size;
     }
     if !writes.is_empty() && total > schema.limits.instance {
         return Err(DataError::InstanceTooLarge);
@@ -1783,7 +1822,7 @@ mod tests {
                 transition,
                 binding,
                 effects: vec![],
-                writes: Data::new(),
+                writes: Writes::new(),
             },
         };
         let calls = Cell::new(0);
