@@ -1,4 +1,4 @@
-//! Boundary events (TRANS-017, TRANS-019, TRANS-021): what the boundary events of a host add to its places and
+//! Boundary events (TRANS-017 to TRANS-019, TRANS-021): what the boundary events of a host add to its places and
 //! transitions, and the transitions of the events themselves.
 //!
 //! A host is built in two steps. [`Builder::host`] creates the places of its boundary events: a timer place per timer
@@ -6,11 +6,14 @@
 //! requests and the armed tokens ([`Host::requests`], [`Host::armed`]) to the transition that starts a run, and builds
 //! every transition that ends a run once per [`Settle`] of [`Host::settles`], so that it settles the host. The
 //! transitions of the boundary events depend on what holds the host: [`Builder::task_boundaries`] builds them for a
-//! task, whose run is its busy token (TRANS-017).
+//! task, whose run is its busy token (TRANS-017), and [`Builder::scope_boundaries`] for a sub-process or call activity,
+//! whose run is the token in its active place (TRANS-018). The error catchers of a sub-process or call activity have
+//! no transition of their own: the error ends and failures inside are their triggers (`scope`).
 //!
-//! Settling a host withdraws the timer places of its boundary events and takes away the armed or the done token of
-//! each non-interrupting one by consuming it (TRANS-017), so a host with *k* non-interrupting boundary events has
-//! 2^*k* variants of every transition that ends its run. The variant in which none has fired keeps the name of the
+//! Settling a task withdraws the timer places of its boundary events and takes away the armed or the done token of
+//! each non-interrupting one by consuming it (TRANS-017), so a task with *k* non-interrupting boundary events has
+//! 2^*k* variants of every transition that ends its run. A sub-process or call activity resets those places instead
+//! (TRANS-018) and needs no variants. The variant in which none has fired keeps the name of the
 //! transition; the others add the ids of the events that have fired, in file order (`t.done.remind`). A message is
 //! never withdrawn (TRANS-023), and a failure is no request.
 
@@ -21,14 +24,17 @@ use super::{Builder, Layout, Scope};
 use crate::graph::{Event, Node, duration_millis};
 
 /// What sets a boundary event off.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Trigger {
     /// A token of its own timer place, requested for the given milliseconds when the run of the host starts.
     Timer(usize, u64),
     /// A token of the message place of its name.
     Message(usize),
-    /// An error without a code: at a task, the failure token of its effect (TRANS-021).
+    /// An error without a code: at a task, the failure token of its effect (TRANS-021); at a sub-process or call
+    /// activity, also every error thrown inside that no nearer catcher takes (TRANS-006).
     CatchAll,
+    /// An error with a code, thrown by an error end inside a sub-process or call activity (TRANS-006).
+    Code(String),
 }
 
 /// One boundary event of a host.
@@ -71,6 +77,40 @@ pub(super) struct Task {
 }
 
 impl Host<'_> {
+    /// Whether the host has no boundary events.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// The outgoing edges of the catch-all, if there is one.
+    pub fn catch_all(&self) -> Option<Vec<usize>> {
+        self.events
+            .iter()
+            .find(|e| matches!(e.trigger, Trigger::CatchAll))
+            .map(|e| e.outs.clone())
+    }
+
+    /// The error catchers with a code, with their outgoing edges.
+    pub fn codes(&self) -> Vec<(String, Vec<usize>)> {
+        self.events
+            .iter()
+            .filter_map(|e| match &e.trigger {
+                Trigger::Code(c) => Some((c.clone(), e.outs.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The places that settling a sub-process or call activity resets (TRANS-018): the timer places, and the armed
+    /// and done places of the non-interrupting events.
+    pub fn settle_places(&self) -> Vec<usize> {
+        let mut out = self.timers();
+        for e in &self.events {
+            out.extend(e.nonint.iter().flat_map(|&(armed, done)| [armed, done]));
+        }
+        out
+    }
+
     /// The timer requests of the start of a run, one per timer event.
     pub fn requests(&self) -> Vec<Request> {
         self.events
@@ -153,7 +193,8 @@ impl<'a> Builder<'a> {
                 }
                 Some(Event::Message(_)) => Trigger::Message(self.message(sc, node)),
                 Some(Event::Error(None)) => Trigger::CatchAll,
-                _ => unreachable!("the checks admit timer, message and catch-all events at tasks"),
+                Some(Event::Error(Some(c))) => Trigger::Code(c.clone()),
+                _ => unreachable!("a boundary event has a timer, a message or an error"),
             };
             let nonint = node.attr("nonint").is_some().then(|| {
                 let armed = self.node_place(sc, node, "armed", None);
@@ -179,6 +220,9 @@ impl<'a> Builder<'a> {
             let trigger = match e.trigger {
                 Trigger::Timer(place, _) | Trigger::Message(place) => place,
                 Trigger::CatchAll => task.failure,
+                Trigger::Code(_) => {
+                    unreachable!("the checks reject an error with a code at a task")
+                }
             };
             if let Some((armed, done)) = e.nonint {
                 let mut post = vec![task.busy, done];
@@ -195,6 +239,38 @@ impl<'a> Builder<'a> {
                 let t = self.transition(sc, e.node, &s.name(&[]), pre, e.outs.clone());
                 t.withdraw = withdraw;
             }
+        }
+    }
+
+    /// The transitions of the timer and message events of sub-process or call activity `host`, whose scope has the
+    /// active place `active` and the place set `set` (TRANS-018). An interrupting event consumes the active token and
+    /// its trigger, cancels the scope (resets `set`), settles the host and produces a token on its outgoing edges. A
+    /// non-interrupting event consumes the active token, its armed token and its trigger, and produces the active token
+    /// again, its done token and a token on its outgoing edges.
+    pub(super) fn scope_boundaries(
+        &mut self,
+        sc: &Scope,
+        host: &Host,
+        active: usize,
+        set: &[usize],
+    ) {
+        let settle = host.settle_places();
+        for e in &host.events {
+            let trigger = match e.trigger {
+                Trigger::Timer(place, _) | Trigger::Message(place) => place,
+                Trigger::CatchAll | Trigger::Code(_) => continue,
+            };
+            if let Some((armed, done)) = e.nonint {
+                let mut post = vec![active, done];
+                post.extend(&e.outs);
+                self.transition(sc, e.node, &[], vec![active, armed, trigger], post);
+                continue;
+            }
+            // The active place and the place of the trigger are reset places that the event also consumes (NET-010).
+            let mut withdraw = set.to_vec();
+            withdraw.extend(&settle);
+            let t = self.transition(sc, e.node, &[], vec![active, trigger], e.outs.clone());
+            t.withdraw = withdraw;
         }
     }
 }

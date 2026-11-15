@@ -17,7 +17,7 @@ scheme that the compiler implements.
 | Boundary events at tasks (timer, message, error), interrupting and non-interrupting | the boundary event takes the busy token and withdraws the requests of the task; no reset of ordinary places | TRANS-017, TRANS-019 |
 | Scope cancel (interrupting boundary events at a sub-process or call activity, terminate end event) | resets the places of one properly nested scope in one firing | TRANS-005, TRANS-018, TRANS-019, TRANS-020 |
 | Event sub-process, interrupting and non-interrupting | handler net on top of scope cancel; a non-interrupting one fires at most once per run of its scope | TRANS-022 |
-| Error end event, error catching | the catcher is resolved statically; a catch-all also catches the failure of a task | TRANS-006, TRANS-021 |
+| Error end event, error catching | the catcher is resolved statically, inside the process that throws the error; a catch-all also catches the failure of a task, also one in a called process | TRANS-006, TRANS-021 |
 | Multi-instance: parallel and sequential, fixed count, count known at run time up to a bound | up to 16 copies of the body, each under its own names; the copies of a count read at run time beyond the number that runs are skipped; no list, no completion condition | TRANS-028, TRANS-029, TRANS-030 |
 | Partial join (n out of m) in acyclic blocks | counter places and a gate; later arrivals are consumed, not cancelled | TRANS-031 |
 | Intermediate timer and message catch | time and messages as tokens in inbox places | TRANS-013 |
@@ -44,6 +44,8 @@ its capacity. A construct that needs a new step becomes part of the check with t
 | Multi-instance over a list, with an unbounded number of copies, with data per instance | Needs a list type and instances or tokens that carry an identity; the net core would change (ADR 0008) |
 | Inclusive gateway with anything but tasks, `and` blocks and nested `or` blocks in its branches (`xor`, event-based gateways, loops, call activities, sub-processes, events, multi-instance nodes, partial joins, boundary events) | The skipping of such a branch is not defined yet; a compile error for now |
 | Non-interrupting boundary events in a sub-process, an event sub-process or a called process, at a host on a cycle or with `loop`, and with a branch that merges with the rest of the process or shares its end nodes | The branch of the event may never start, so nothing may wait for it, and a host that runs again could start it twice; a compile error for now. At the top level of a process the branch runs to end nodes of its own (LANG-013) |
+| An error that leaves its process, to a catcher at the call activity that calls it | Every process of a deployment is also translated on its own, and there nothing would catch the error, so an error end needs a catcher inside its own process (`E-ERROR-NOCATCH`), and an error catcher with a code at a call activity is rejected. A failure of a task does go to a catch-all at the call activity (TRANS-021) |
+| A terminate or error end in one of several parallel branches of a sub-process or called process, cancelling the others | The branches of a block join before every end node of the block (LANG-012), terminate and error ends included; at the top level of a process a terminate does end the branches that still run |
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |
@@ -60,7 +62,7 @@ its capacity. A construct that needs a new step becomes part of the check with t
   the task or an enclosing scope, or an error event sub-process without code) leaves the instance stuck and visible
   (TRANS-010) instead of raising an error that could end it. A handler reports only a result or a failure, so an error
   with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
-  a task never fires: it is rejected.
+  a task never fires: it is rejected, as at a call activity, since an error does not leave its process.
 - **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
   their entries are closed, a late answer is rejected, and no new attempt begins (FIRE-012); an attempt leased before
   may still reach its handler once, and the handler may have carried the effect out or still does. There is no
@@ -119,7 +121,8 @@ join) and recursion (needs dynamic instantiation of nets).
 The pictures show the net that the compiler makes of a small model of each construct, with the names it gives
 (TRANS-001). Circles are places, double circles inbox places, boxes transitions with their guard; a dotted arrow is a
 request (an effect or a timer), whose answer arrives in the inbox place from outside, and `withdraw` in a box names
-the inbox places that its firing empties (NET-010). A place with `•` holds a token in the initial marking. Where a
+the inbox places that its firing empties (NET-010); `reset` names places of either kind, and `scope b` stands for the
+place set of the scope of `b` (TRANS-005). A place with `•` holds a token in the initial marking. Where a
 construct has several inputs (incoming edges, or the loop of the node), it has one consuming transition per input,
 named after the node the edge comes from or `loop` (`m.a` and `m.b`, `t.start.s` and `t.start.loop`); several
 outgoing edges get a token each. The names of a called process carry the id of the call as a first part; its origins
@@ -134,10 +137,13 @@ keep the node ids and lines of its own file.
 | exclusive gateway `x` | | `x.<target>` per edge of a split, `x` for a merge with one input |
 | parallel gateway `a`, end `e` | | `a`, `e` |
 | event-based gateway `g` | `g.waiting` | `g` |
-| sub-process `b` | | `b.entry` |
-| call `c` | `c.exit`, and the names of the called process under `c.` | `c.entry`, `c.return` |
+| sub-process `b` | `b.active` (with boundary events) | `b.entry` |
+| call `c` | `c.exit`, `c.active` (with boundary events), and the names of the called process under `c.` | `c.entry`, `c.return` |
 | `[loop while=(…)]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 | boundary event `b` at task `t` | `b.timer` (timer), the message place of its name (message), `b.armed` and `b.done` (`nonint`) | `b`; the variants `b.<ids>` and `t.done.<ids>` with the ids of the non-interrupting events of `t` that have fired |
+| boundary event `b` at sub-process or call | as at a task | `b` for a timer or message; an error catcher has no transition of its own: the error ends and failures inside are its triggers |
+| terminate or error end `e` | | `e` |
+| task `t` whose failure a catch-all further out catches | | `t.caught` |
 | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), and the places of the body under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | `[multi=sequential …]` on `m` | `m.1.in`, `m.k.out` for every copy but the last, and the places of the body under `m.k.` | `m.entry`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, an arrival `q.<source>` per incoming edge |
@@ -424,3 +430,53 @@ flowchart LR
   f1 --> out(("k->j"))
   skip --> none["k.none<br/>2 x skip"] --> outs(("k->j.skip"))
 ```
+
+**Boundary event at a sub-process** (TRANS-005, TRANS-018, FIRE-012): `subprocess pay` with the block
+`ps -> w -> pe` and `boundary late timer "PT1H" on pay`. The entry puts a token in `pay.active` and requests the
+timer; the end of the block takes the active token and withdraws the timer. The event takes the active token with its
+trigger and resets the place set of the scope, `scope pay`: the edges, busy, result and failure places of the block,
+of nested blocks and of inlined calls, with `pay.active`, but no message place, and not `late.timer`, which lies
+outside and is reset as the settling of the host. Every token in the block goes in that one firing, however many there
+are, and every open entry of the block is closed as `withdrawn`. A call activity is the same, with its exit place in
+its place set and its return as the end that takes the active token: `c.return` consumes `c.exit` and `c.active`.
+
+```mermaid
+flowchart LR
+  in(("s->pay")) --> entry["pay.entry"] --> pw(("ps->w")) --> w(["w, as a task"]) --> we(("w->pe"))
+  entry --> active(("pay.active"))
+  entry -.->|"timer PT1H"| timer((("late.timer")))
+  we & active --> pe["pe<br/>reset late.timer"] --> out(("pay->e"))
+  active & timer --> late["late<br/>reset scope pay, late.timer"] --> lo(("late->x"))
+```
+
+A non-interrupting event at a sub-process (top level only, LANG-013) takes `pay.active`, `nudge.armed` and its trigger
+and gives the active token back with `nudge.done`, as at a task. The ends of the scope reset `nudge.armed`,
+`nudge.done` and `nudge.timer` instead of consuming them, so a sub-process needs no variants of its ends.
+
+**Terminate end** (TRANS-020): in a sub-process, `end quit terminate` resets the place set of the scope, settles its
+node and produces the token behind the sub-process; at the top level of a process it resets every place except the
+message places and produces nothing, and the instance completes. In a called process it produces the token behind the
+call, past its return, so that no `out` variable is copied.
+
+```mermaid
+flowchart LR
+  xq(("x->quit")) --> quit["quit<br/>reset scope b, late.timer"] --> out(("b->after"))
+  fs(("fast->stop")) --> stop["stop (top level)<br/>reset every place but the message places"]
+```
+
+**Error end and failure** (TRANS-006, TRANS-021): `end bad error "rejected"` in the block of `inner`, which lies in the
+block of `outer`, with `boundary rejected error "rejected" on outer` and the catch-all `boundary any error on outer`.
+The catcher is resolved when the model is translated, from the inside out: `inner` has no catcher, so the catcher with
+the code at `outer` takes the error, before the catch-all of the same level. The end node consumes its token and the
+active token of `outer`, resets its scope and produces the token of the catcher. A task `check` in the block without a
+catch-all of its own gets one transition `check.caught` for the nearest catch-all further out; it consumes the failure
+token in the same way.
+
+```mermaid
+flowchart LR
+  xb(("x->bad")) --> bad["bad<br/>reset scope outer"] --> rh(("rejected->handle"))
+  active(("outer.active")) --> bad
+  fail((("check.failure"))) --> caught["check.caught<br/>reset scope outer"] --> ao(("any->other"))
+  active --> caught
+```
+
