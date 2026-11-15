@@ -68,8 +68,8 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   default branch are both possible. Where a data function or an effect result or message writes a control variable from
   values that are not known, the environment chooses any value of its domain, and each choice is a move; it may also
   choose unset where a run can produce that: a copy of a variable that may be unset (DATA-003), and an effect result
-  that does not write the variable and so leaves it as it was (FIRE-011). The abstraction is an over-approximation: every run of the transition system, with the environment
-  of SOUND-003, is a run of the abstract one.
+  that does not write the variable and so leaves it as it was (FIRE-011). The abstraction is an over-approximation:
+  every run of the transition system, with the environment of SOUND-003, is a run of the abstract one.
 
 ## Properties
 
@@ -100,6 +100,13 @@ hold two tokens in the abstraction cannot in reality; a transition dead in the a
 `P-COMPLETE` is a statement about the model under free choice of the conditions that are not control data: a stuck state
 may be unreachable for the real data, or an order of timers may be fixed by their durations. The counterexample shows
 the choices it relies on, so that a person can judge it.
+
+One consequence deserves a note. An effect result may leave a result variable unset (FIRE-011), and a guard that reads
+an unset control variable enables nothing (DATA-005). A task that writes a control variable, followed by a branch on
+it, therefore has a run in which the instance hangs in front of the branch, however reliably the handler writes the
+variable in practice. The check reports that run as a stuck state. It is a finding about an assumption the model
+makes, that the handler returns the variable, and the check neither changes the description nor asks the store for
+more; a person reads the counterexample, whose answer step shows the result that writes nothing, and decides.
 
 ## Verdicts, budget and profiles
 

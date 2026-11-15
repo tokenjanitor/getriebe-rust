@@ -132,7 +132,9 @@ fn complete(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>
     let finding = Finding::Stuck {
         counterexample: counterexample(explorer, graph, target as u32)?,
         stuck_states: stuck.len(),
-        first_stuck: graph.nodes[first].depth as usize,
+        first_stuck: graph
+            .exhaustive()
+            .then_some(graph.nodes[first].depth as usize),
     };
     Ok((Verdict::Violated, vec![finding]))
 }

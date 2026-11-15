@@ -172,13 +172,15 @@ pub enum Finding {
     ///
     /// The counterexample is the shortest run to a stuck state in which the instance hangs, a state with no move; if
     /// there is none, the shortest run to a stuck state. `first_stuck` is the length of the shortest run to any stuck
-    /// state: the first point from which completion is no longer possible.
+    /// state: the first point from which completion is no longer possible; it is known only when the search was
+    /// exhaustive.
     Stuck {
         counterexample: Counterexample,
-        /// The number of stuck states found; with an exhaustive search all of them, otherwise at least those that
-        /// have no move.
+        /// The number of stuck states found; with an exhaustive search all of them, otherwise those that have no move
+        /// (at least that many).
         stuck_states: usize,
-        first_stuck: usize,
+        /// The length of the shortest run to any stuck state, if the whole graph was explored.
+        first_stuck: Option<usize>,
     },
     /// `E-SOUND-UNSAFE` (`P-SAFE`): a reachable state in which a place holds more tokens than the bound.
     Unsafe {
@@ -301,10 +303,16 @@ impl Report {
                         stuck_states,
                         first_stuck,
                     } => {
-                        writeln!(
-                            f,
-                            ": {stuck_states} stuck states, completion is lost after {first_stuck} steps"
-                        )?;
+                        let at_least = if first_stuck.is_some() {
+                            ""
+                        } else {
+                            "at least "
+                        };
+                        write!(f, ": {at_least}{stuck_states} stuck states")?;
+                        match first_stuck {
+                            Some(n) => writeln!(f, ", completion is lost after {n} steps")?,
+                            None => writeln!(f)?,
+                        }
                         write_run(f, counterexample, names)?;
                     }
                     Finding::Unsafe {

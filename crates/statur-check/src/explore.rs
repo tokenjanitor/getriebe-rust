@@ -25,6 +25,9 @@ use std::fmt;
 /// The start time of every explored instance; the check reads no clock and keeps no time.
 const START: u64 = 0;
 
+/// The most alternatives of the environment that one move builds at once.
+const MAX_ALTERNATIVES: usize = 1 << 16;
+
 /// The largest domain of a control variable the explorer enumerates.
 const MAX_DOMAIN: u64 = 1 << 16;
 
@@ -41,6 +44,8 @@ pub enum CheckError {
     Unsupported(&'static str),
     /// A control variable has a domain that is too large to enumerate.
     Domain(String),
+    /// One move would have more alternatives of the environment than the explorer builds at once.
+    TooManyChoices,
     /// The reference stepper refused a move that the explorer found possible: the description does not fit the net, or
     /// the explorer is wrong.
     Refused { what: String, refusal: Refusal },
@@ -58,6 +63,10 @@ impl fmt::Display for CheckError {
             CheckError::Domain(name) => {
                 write!(f, "the domain of control variable {name:?} is too large")
             }
+            CheckError::TooManyChoices => write!(
+                f,
+                "a move leaves the environment too many choices of control variables"
+            ),
             CheckError::Refused { what, refusal } => {
                 write!(f, "the stepper refused {what}: {refusal}")
             }
@@ -199,6 +208,31 @@ impl<'a> Explorer<'a> {
             ));
         }
         let net = process.net()?;
+        // Every inbox place is answered by exactly one request: a place that no request answers into would be a
+        // message place, which the explorer does not cover yet, and two requests that share a place would not be told
+        // apart by the abstract state.
+        let mut answers = vec![0usize; process.places];
+        for request in process.transitions.iter().flat_map(|t| &t.requests) {
+            match *request {
+                Request::Effect { result, failure } => {
+                    answers[result] += 1;
+                    answers[failure] += 1;
+                }
+                Request::Timer { place, .. } => answers[place] += 1,
+            }
+        }
+        for &p in &process.inbox {
+            if answers[p] == 0 {
+                return Err(CheckError::Unsupported(
+                    "an inbox place that no request answers into (a message place)",
+                ));
+            }
+            if answers[p] > 1 {
+                return Err(CheckError::Unsupported(
+                    "an inbox place that several requests answer into",
+                ));
+            }
+        }
         let mut controls = Vec::new();
         for (name, v) in &description.schema.variables {
             if v.control {
@@ -226,7 +260,7 @@ impl<'a> Explorer<'a> {
             process,
             net,
             controls,
-            budget: configuration.budget().max(1),
+            budget: configuration.budget(),
             bound: configuration.bound,
             effects,
             timers,
@@ -329,7 +363,7 @@ impl<'a> Explorer<'a> {
     /// What the environment may choose for the control variables `targets`: the product of the options of every
     /// target, the first target varying slowest. Returns the writes of every choice, and the choices that the model
     /// leaves open, for the counterexample.
-    fn choices(&self, targets: &[(&str, Choice)]) -> Vec<Alternative> {
+    fn choices(&self, targets: &[(&str, Choice)]) -> Result<Vec<Alternative>, CheckError> {
         let mut out: Vec<Alternative> = vec![(Writes::new(), Vec::new())];
         for (name, choice) in targets {
             let domain = self
@@ -348,6 +382,9 @@ impl<'a> Explorer<'a> {
                 Choice::ValuesOrLeave => options.push((None, true)),
                 _ => {}
             }
+            if out.len().saturating_mul(options.len()) > MAX_ALTERNATIVES {
+                return Err(CheckError::TooManyChoices);
+            }
             let mut next = Vec::with_capacity(out.len() * options.len());
             for (writes, chosen) in &out {
                 for (value, open) in &options {
@@ -362,7 +399,7 @@ impl<'a> Explorer<'a> {
             }
             out = next;
         }
-        out
+        Ok(out)
     }
 
     /// Every move from `s`, in a fixed order: the firings by transition, then the moves of the environment by outbox
@@ -411,7 +448,7 @@ impl<'a> Explorer<'a> {
                     (n.as_str(), choice)
                 })
                 .collect();
-            for (writes, chosen) in self.choices(&targets) {
+            for (writes, chosen) in self.choices(&targets)? {
                 let mut next = s.clone();
                 match next.fire(
                     &self.net,
@@ -466,7 +503,7 @@ impl<'a> Explorer<'a> {
                         .map(|n| (n, Choice::ValuesOrLeave))
                         .collect();
                     let replies = self
-                        .choices(&targets)
+                        .choices(&targets)?
                         .into_iter()
                         .map(|(writes, chosen)| {
                             let values: Data = writes

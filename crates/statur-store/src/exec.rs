@@ -11,7 +11,7 @@
 //! [`State::fire`] and [`State::answer`], with the writes and effect specs its caller computed; it adds what the
 //! stepper leaves out: versions and their check, leases and attempts, the journal and the instance ids.
 //! `driver::check` replays the journal of a stored instance through the stepper and compares. The model check of a
-//! process (planned) explores the states this module reaches.
+//! process (`statur-check`) explores the states this module reaches.
 //!
 //! The stepper names outbox entries as the stores do (FIRE-009), so it counts the records of the run
 //! ([`State::position`]: one per firing, per accepted token and the completion), and it keeps numbers in the range

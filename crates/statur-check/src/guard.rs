@@ -4,7 +4,8 @@
 //! (`Expr::eval`, the one the stepper and the shell use); a comparison that reads a variable that is not a control
 //! variable is *unknown*; `and`, `or` and `not` combine the three values as Kleene's strong logic does. As in the
 //! store, `and` and `or` evaluate both sides, and an expression that reads an unset control variable fails with the
-//! same error (DATA-005, DATA-006), which the caller takes as "not enabled" like the stepper does (EXEC-003).
+//! same error (DATA-005, DATA-006), which the caller takes as "not enabled" like the stepper does (EXEC-003). The
+//! control variables of the notation are exact here (LANG-002).
 
 use statur_store::expr::{Assignment, EvalError, Expr, Op};
 use statur_store::{Data, DataSchema, Value};

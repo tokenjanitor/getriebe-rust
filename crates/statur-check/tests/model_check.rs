@@ -9,7 +9,7 @@ use statur_check::{
     Reason, Report, StepKind, Verdict, check,
 };
 use statur_store::expr::{self, Assignment};
-use statur_store::{Type, Variable};
+use statur_store::{Type, Value, Variable};
 
 fn run(process: &Process) -> Report {
     check(process, &Configuration::default()).expect("the process can be checked")
@@ -23,7 +23,7 @@ fn verdicts(report: &Report) -> [Verdict; 3] {
     ]
 }
 
-fn stuck(report: &Report) -> (&statur_check::Counterexample, usize, usize) {
+fn stuck(report: &Report) -> (&statur_check::Counterexample, usize, Option<usize>) {
     match report.property(Property::Complete).findings.as_slice() {
         [
             Finding::Stuck {
@@ -163,7 +163,7 @@ fn an_xor_split_into_an_and_join_is_stuck() {
         [Verdict::Violated, Verdict::Holds, Verdict::Violated]
     );
     let (run, stuck_states, first_stuck) = stuck(&report);
-    assert_eq!((stuck_states, first_stuck), (6, 0));
+    assert_eq!((stuck_states, first_stuck), (6, Some(0)));
     let steps: Vec<(StepKind, usize)> = run.steps.iter().map(|s| (s.kind, s.transition)).collect();
     assert_eq!(
         steps,
@@ -202,6 +202,11 @@ fn an_xor_split_into_an_and_join_is_stuck() {
 // SOUND-004, SOUND-005, SOUND-011, FIRE-011: the task may leave its result variable `large` unset (a result may leave
 // some of its variables unset), and a guard on an unset control variable enables nothing: the instance hangs after
 // the task, before it has chosen a branch. The run shows the result that does not write the variable.
+//
+// This is a finding about the assumption of the model, that the handler returns the variable, and stays a hint of
+// the explorer (see "One consequence deserves a note" in the specification): the description has no way to say that
+// a result variable is always written, and the check does not ask for one. A model that must not hang here has to
+// give `large` a value at the start, or branch on a variable that is not a control variable.
 #[test]
 fn a_result_may_leave_a_control_variable_unset() {
     let (process, [check_t, finish, ..]) = xor_and_error(true);
@@ -211,7 +216,7 @@ fn a_result_may_leave_a_control_variable_unset() {
         [Verdict::Violated, Verdict::Holds, Verdict::Violated]
     );
     let (run, _, first_stuck) = stuck(&report);
-    assert_eq!(first_stuck, 0);
+    assert_eq!(first_stuck, Some(0));
     let steps: Vec<(StepKind, usize)> = run.steps.iter().map(|s| (s.kind, s.transition)).collect();
     assert_eq!(
         steps,
@@ -389,7 +394,7 @@ fn a_guard_on_an_unset_control_variable_is_not_enabled() {
     let (run, stuck_states, first_stuck) = stuck(&report);
     // Unset and false hang; true completes.
     assert!(run.steps.is_empty());
-    assert_eq!((stuck_states, first_stuck), (2, 0));
+    assert_eq!((stuck_states, first_stuck), (2, Some(0)));
     assert_eq!(run.end.tokens, [(0, 1)]);
     assert_eq!(run.end.control, [("large".to_string(), None)]);
 }
@@ -408,7 +413,7 @@ fn a_loop_without_exit_is_stuck() {
     );
     let (run, stuck_states, first_stuck) = stuck(&report);
     assert!(run.steps.is_empty());
-    assert_eq!((stuck_states, first_stuck), (1, 0));
+    assert_eq!((stuck_states, first_stuck), (1, Some(0)));
     assert_eq!(run.end.tokens, [(0, 1)]);
     assert_eq!(report.exploration.states, 1);
 }
@@ -439,7 +444,7 @@ fn the_counterexample_is_the_shortest_run_to_a_hang() {
     assert!(run.steps[0].open_guard);
     assert_eq!(run.end.tokens, [(dead_end, 1)]);
     // `bad`, `mid` and `sink` are stuck; the way into the trap starts with `oops`.
-    assert_eq!((stuck_states, first_stuck), (3, 1));
+    assert_eq!((stuck_states, first_stuck), (3, Some(1)));
 }
 
 // SOUND-006, SOUND-011: and-split, then two edges that merge into one place without synchronising (and-xor error): a
@@ -569,9 +574,11 @@ fn the_budget_makes_verdicts_unknown_and_keeps_certain_findings() {
     assert!(e.budget_reached && !e.exhaustive);
     // The hang is found at depth 1, before the budget runs out.
     assert_eq!(report.verdict(Property::Complete), Verdict::Violated);
-    let (run, _, _) = stuck(&report);
+    let (run, stuck_states, first_stuck) = stuck(&report);
     assert_eq!(run.steps.len(), 1);
     assert_eq!(run.steps[0].transition, 0);
+    // Only the states without a move are certain; the shortest run to any stuck state is not known.
+    assert_eq!((stuck_states, first_stuck), (1, None));
     for p in [Property::Safe, Property::Live] {
         assert_eq!(report.verdict(p), Verdict::Unknown);
         assert_eq!(
@@ -644,7 +651,8 @@ fn the_environment_answers_effects_and_expires_timers_in_any_order() {
         verdicts(&report),
         [Verdict::Holds, Verdict::Holds, Verdict::Violated]
     );
-    // The failure is caught here, but a failure is not a move: `fail` never fires.
+    // The failure is caught here, but a failure is not a move (SOUND-003): `fail` never fires, and so counts as dead
+    // until error events bring failures into the explored system.
     assert_eq!(dead(&report), [2]);
     assert!(report.hints.is_empty());
     // The timer and the answer commute: ready; busy with the effect open or answered and the timer open, expired or
@@ -674,6 +682,121 @@ fn open_timers_expire_in_any_order() {
     assert_eq!(verdicts(&report), [Verdict::Holds; 3]);
     // ready; then each timer is open, expired or taken (3 x 3). The longer timer may expire first.
     assert_eq!(report.exploration.states, 1 + 9);
+}
+
+// SOUND-006, SOUND-008: a state over the bound does not hide a flaw that is certain by itself: a state without a move
+// that is not complete makes `P-COMPLETE` violated although the graph is not whole; `P-LIVE` stays unknown.
+#[test]
+fn an_unsafe_state_and_a_hang_are_both_findings() {
+    let mut m = Model::new();
+    m.variable("total", Variable::new(Type::Int));
+    let s = m.place("start", 1);
+    let (sink, q) = (m.place("sink", 0), m.place("q", 0));
+    let hang = m.transition("hang", &[s], &[sink]);
+    m.guard(hang, expr::gt(expr::var("total"), expr::int(0)));
+    let double = m.transition("double", &[s], &[q, q]);
+    m.guard(
+        double,
+        expr::not(expr::gt(expr::var("total"), expr::int(0))),
+    );
+    m.transition("eat", &[q], &[]);
+    let report = run(&m.build());
+    assert_eq!(
+        verdicts(&report),
+        [Verdict::Violated, Verdict::Violated, Verdict::Unknown]
+    );
+    let (run, stuck_states, first_stuck) = stuck(&report);
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!((stuck_states, first_stuck), (1, None));
+    // A bound of two accepts the two tokens, and the net is sound.
+    let relaxed = check(&fan_out_free(), &Configuration::default().with_bound(2)).unwrap();
+    assert_eq!(verdicts(&relaxed), [Verdict::Holds; 3]);
+}
+
+/// A transition that puts two tokens into one place, which another takes one by one.
+fn fan_out_free() -> Process {
+    let mut m = Model::new();
+    let s = m.place("start", 1);
+    let q = m.place("q", 0);
+    m.transition("double", &[s], &[q, q]);
+    m.transition("eat", &[q], &[]);
+    m.build()
+}
+
+// SOUND-004, SOUND-011: the counterexample records the start data of the initial state it runs from: here the hang
+// exists only where the start data set `x` to true.
+#[test]
+fn a_counterexample_records_its_start_data() {
+    let mut m = Model::new();
+    m.variable("x", Variable::new(Type::Bool).control());
+    let s = m.place("start", 1);
+    let sink = m.place("sink", 0);
+    let t = m.transition("trap", &[s], &[sink]);
+    m.guard(t, expr::var("x"));
+    m.transition("way_out", &[s], &[]);
+    let report = run(&m.build());
+    assert_eq!(report.verdict(Property::Complete), Verdict::Violated);
+    let (run, _, _) = stuck(&report);
+    assert_eq!(run.start, [("x".to_string(), Value::Bool(true))]);
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!(run.steps[0].transition, t);
+    assert!(
+        report
+            .text(&Default::default())
+            .contains("start with x=Bool(true)")
+    );
+}
+
+// SOUND-004, EXEC-003: a write of a known value outside the domain of its variable fails the check of the schema, so
+// the firing is not enabled, as in the stepper.
+#[test]
+fn a_known_write_outside_the_domain_is_not_enabled() {
+    let mut m = Model::new();
+    m.variable("level", Variable::range(0, 2).control());
+    let s = m.place("start", 1);
+    let t = m.transition("raise", &[s], &[]);
+    m.data(t, vec![Assignment::set("level", expr::int(5))]);
+    let report = run(&m.build());
+    assert_eq!(report.verdict(Property::Complete), Verdict::Violated);
+    assert_eq!(dead(&report), [0]);
+}
+
+// SOUND-008: a budget of zero creates no state, and a budget below the number of initial states cuts them off; both
+// leave every verdict unknown.
+#[test]
+fn a_small_budget_decides_nothing() {
+    let none = check(&sequence(), &Configuration::default().with_budget(0)).unwrap();
+    assert_eq!(none.exploration.states, 0);
+    assert!(none.exploration.budget_reached && !none.exploration.exhaustive);
+    assert_eq!(verdicts(&none), [Verdict::Unknown; 3]);
+
+    let mut m = Model::new();
+    m.variable("a", Variable::range(0, 4).control());
+    m.place("start", 1);
+    let many = check(&m.build(), &Configuration::default().with_budget(3)).unwrap();
+    // Six initial states (unset or 0 to 4); three are created. Each has no move and a token: a hang, which is certain.
+    assert_eq!(many.exploration.states, 3);
+    assert_eq!(
+        verdicts(&many),
+        [Verdict::Violated, Verdict::Unknown, Verdict::Unknown]
+    );
+
+    let one = check(&sequence(), &Configuration::default().with_budget(1)).unwrap();
+    assert_eq!(one.exploration.states, 1);
+    assert_eq!(verdicts(&one), [Verdict::Unknown; 3]);
+    assert_eq!(Configuration::new(Profile::Quick).budget(), 20_000);
+    assert_eq!(Configuration::new(Profile::Thorough).budget(), 2_000_000);
+}
+
+// SOUND-002, SOUND-006: the bound counts arcs of any weight: a transition that takes two tokens needs both.
+#[test]
+fn weighted_arcs_count_towards_the_bound() {
+    let mut m = Model::new();
+    let s = m.place("start", 2);
+    m.transition("both", &[s, s], &[]);
+    let report = check(&m.build(), &Configuration::default().with_bound(2)).unwrap();
+    assert_eq!(verdicts(&report), [Verdict::Holds; 3]);
+    assert_eq!(report.exploration.states, 2);
 }
 
 // SOUND-010: a property under the policy `Skip` has the verdict `NotChecked`; the others are decided as before. If
@@ -710,6 +833,28 @@ fn input_the_check_cannot_take_is_an_error() {
     let t = m.transition("t", &[s], &[]);
     m.withdraw(t, a);
     m.withdraw(t, b);
+    assert!(matches!(
+        check(&m.build(), &Configuration::default()),
+        Err(CheckError::Unsupported(_))
+    ));
+
+    // A message place (an inbox place that no request answers into) is not covered yet, and neither is an inbox place
+    // that two requests answer into.
+    let mut m = Model::new();
+    let s = m.place("start", 1);
+    let msg = m.inbox("msg");
+    m.transition("catch", &[s, msg], &[]);
+    assert!(matches!(
+        check(&m.build(), &Configuration::default()),
+        Err(CheckError::Unsupported(_))
+    ));
+    let mut m = Model::new();
+    let s = m.place("start", 2);
+    let (r, f) = (m.inbox("result"), m.inbox("failure"));
+    let a = m.transition("a", &[s], &[]);
+    m.effect(a, r, f, &[]);
+    let b = m.transition("b", &[s], &[]);
+    m.effect(b, r, f, &[]);
     assert!(matches!(
         check(&m.build(), &Configuration::default()),
         Err(CheckError::Unsupported(_))
