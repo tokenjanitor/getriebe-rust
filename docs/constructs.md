@@ -43,7 +43,7 @@ its capacity. A construct that needs a new step becomes part of the check with t
 | Completion condition of multi-instance | Rare; needs cancellation of the remaining instances |
 | Multi-instance over a list, with an unbounded number of copies, with data per instance | Needs a list type and instances or tokens that carry an identity; the net core would change (ADR 0008) |
 | Inclusive gateway with anything but tasks, `and` blocks and nested `or` blocks in its branches (`xor`, event-based gateways, loops, call activities, sub-processes, events, multi-instance nodes, partial joins, boundary events) | The skipping of such a branch is not defined yet; a compile error for now |
-| Non-interrupting boundary events in a sub-process, an event sub-process or a called process | The end of the block would have to wait for the branch of the event, which may never start; a compile error for now. At the top level of a process the branch runs to end nodes of its own |
+| Non-interrupting boundary events in a sub-process, an event sub-process or a called process, at a host on a cycle or with `loop`, and with a branch that merges with the rest of the process or shares its end nodes | The branch of the event may never start, so nothing may wait for it, and a host that runs again could start it twice; a compile error for now. At the top level of a process the branch runs to end nodes of its own (LANG-013) |
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |

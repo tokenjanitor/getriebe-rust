@@ -88,7 +88,7 @@ done token of each of its non-interrupting boundary events: at a task by consumi
 task needs no reset of ordinary places, and at a sub-process or call activity by resetting those places. Every
 transition that ends a run of the host settles it. A host holds at most one token at a time, since its timer places and
 its armed, done and active places are shared by all tokens that reach it (as for an event-based gateway, TRANS-014);
-LANG-012 rejects a host that could hold two.
+LANG-012 and LANG-013 reject a host that could hold two.
 
 - **TRANS-005** A scope is the block of an embedded sub-process, of an event sub-process or of the called process of a
   call activity (TRANS-015, TRANS-016, TRANS-022), or the process itself. The *place set* of a scope holds every place

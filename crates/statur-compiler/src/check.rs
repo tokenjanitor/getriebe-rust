@@ -1036,7 +1036,9 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let mut seen = vec![false; b.nodes.len()];
-            let mut stack = next(i);
+            // The tokens of a split leave along its own edges; a boundary event of the node is an alternative to
+            // them (interrupting) or a branch of its own (LANG-013), not one of them.
+            let mut stack: Vec<usize> = outs[i].iter().map(|e| local[e.to.as_str()]).collect();
             let (mut end, mut gateway, mut host) = (false, false, false);
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut seen[j], true) {

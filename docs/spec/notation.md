@@ -166,18 +166,18 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Independently of the model check, which a caller may skip, the compiler approximates on the graph that
-  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017, TRANS-018). A node with
-  several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any
-  other node) produces a token on each of them and opens parallel branches. Every path from such a node to an end node
-  of a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
-  sub-process, without passing an `and` join first. The paths of a node with boundary events go on along their edges.
-  The branch of a non-interrupting boundary event is not joined: it follows LANG-013. Further: a process and every block
-  have exactly one start node, every node except an end node and an event sub-process has an outgoing edge, a start node
-  and a boundary event have no incoming edge and an end node no outgoing edge, every node except a start node, a
-  boundary event and an event sub-process has an incoming edge, and a node with `loop` or `multi` has exactly one
-  outgoing edge. A multi-instance node counts as one token in and one token out: its copies join inside it, or at the
-  partial join that follows (LANG-019, LANG-020).
+  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017 to TRANS-019). A node
+  with several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task,
+  any other node) produces a token on each of them and opens parallel branches. Every path from such a node to an end
+  node of a sub-process block or a called process passes through an `and` join, and no path from it reaches an
+  event-based gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an
+  event sub-process, without passing an `and` join first. The paths of a node with boundary events go on along their
+  edges. The branch of a non-interrupting boundary event must not be joined: it follows LANG-013. Further: a process and
+  every block have exactly one start node, every node except an end node and an event sub-process has an outgoing edge,
+  a start node and a boundary event have no incoming edge and an end node no outgoing edge, every node except a start
+  node, a boundary event and an event sub-process has an incoming edge, and a node with `loop` or `multi` has exactly
+  one outgoing edge. A multi-instance node counts as one token in and one token out: its copies join inside it, or at
+  the partial join that follows (LANG-019, LANG-020).
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than a `receive` task
   and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
   with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it

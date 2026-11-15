@@ -30,7 +30,11 @@ impl Checker<'_> {
         owner_of: &HashMap<&str, usize>,
         nested: bool,
     ) {
-        let edges = Edges::of(b);
+        let edges = b
+            .nodes
+            .iter()
+            .any(|n| n.attr("nonint").is_some())
+            .then(|| Edges::of(b));
         let mut local: HashMap<&str, &Node> = HashMap::new();
         for n in &b.nodes {
             local.entry(n.id.as_str()).or_insert(n);
@@ -93,10 +97,10 @@ impl Checker<'_> {
                 self.not_yet(
                     p,
                     n.line,
-                    "A non-interrupting boundary event in a sub-process or in a called process",
+                    "A non-interrupting boundary event in a sub-process, an event sub-process or a called process",
                 );
-            } else if nonint {
-                self.nonint_branch(p, b, &edges, n);
+            } else if nonint && let Some(edges) = &edges {
+                self.nonint_branch(p, b, edges, n);
             }
             let Some(Event::Error(code)) = &n.event else {
                 continue;
