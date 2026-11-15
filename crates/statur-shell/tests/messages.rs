@@ -716,8 +716,9 @@ fn interrupted_process(counts: &[usize]) -> statur_store::Process {
 
 // CONC-010, FIRE-012, STORE-010, TIME-001: in the engine, on its threads, with a test clock and a handler that keeps
 // its reply. The instance requests its effect, the handler gets the call, then a message cancels the task. The
-// instance completes at once, the entry is withdrawn, and the handler's result, reported afterwards, changes nothing; the
-// lease runs out with the clock and no second attempt is made.
+// instance completes at once, the entry is withdrawn, and the handler's result, reported afterwards, is dropped by the
+// effect worker, which no longer holds the entry, and changes nothing; the lease runs out with the clock and no second
+// attempt is made.
 #[test]
 fn a_result_after_the_cancel_changes_nothing_in_the_engine() {
     use statur_shell::handler::Fake;
@@ -751,13 +752,19 @@ fn a_result_after_the_cancel_changes_nothing_in_the_engine() {
         panic!("not accepted");
     };
     engine.wait_idle().unwrap();
-    // The handler answers late; the store rejects the result.
+    // The handler answers late. `wait_idle` does not wait for handlers: wait for the notice that the report is dropped.
     calls[0].1.result(Data::new());
+    let mut notices: Vec<Notice> = Vec::new();
+    while !notices.iter().any(|n| {
+        matches!(n, Notice::Effect(effects::Notice::Dropped { entry, .. }) if *entry == calls[0].0.entry)
+    }) {
+        notices.push(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the report is dropped"));
+    }
     clock.set(1_000 + 10_000);
     engine.wait_idle().unwrap();
     assert_eq!(fake.calls().len(), 1, "no second attempt");
     let mut store = engine.stop().store;
-    let notices: Vec<Notice> = rx.try_iter().collect();
+    notices.extend(rx.try_iter());
     assert!(
         notices
             .iter()

@@ -9,13 +9,16 @@
 //! transitions refused at the current version (DATA-003) are forgotten at a restart and tried again.
 //!
 //! **Races** (CONC-004, CONC-011). If other enabled transitions compete with `r` (some place holds too few tokens
-//! for both), the one whose firing time (NET-008) is the earliest fires instead of `r`, and among equals the one with
-//! the lowest number: the event that happened first wins. The preference is allowed only if it does not break the
-//! fairness: the winner `w` may pass over the transitions from `r` up to it in cyclic order only if its firing takes
-//! away what each enabled one among them needs. Then no transition that stays enabled is skipped, the start of the
-//! next round (after `w`) is never past one, and the distance of the start to it shrinks with every firing, so it
-//! fires within one round. Otherwise `r` fires, which any choice may do. An unrelated enabled transition between two
-//! competitors is the usual case of that: it fires first, and the race is decided at the next choice.
+//! for both), the one whose firing time (NET-008, of its lowest binding) is the earliest fires instead of `r`, and
+//! among equals the one with the lowest number: the event that happened first wins. The preference is allowed only if
+//! it does not break the fairness: the winner `w` may pass over the transitions from `r` up to it in cyclic order only
+//! if its firing takes away what each one among them needs that is enabled in the net (guards are not looked at,
+//! which is conservative).
+//! Then no transition that stays enabled is skipped, the start of the next round (after `w`) is never past one, and the
+//! distance of the start to it shrinks with every firing, so it fires within one round. Otherwise `r` fires, which any
+//! choice may do. So an unrelated enabled transition that lies between two competitors in cyclic order lets `r` fire,
+//! and then the race is decided by the order, not by the time. Competition is counted on the tokens a transition
+//! consumes, as CONC-011 defines it; a reset that takes away what another transition needs is no competition.
 //!
 //! For a deployed process, enabled means that the guard of the transition holds and its data function evaluates too,
 //! on the instance data at the version that the firing checks (EXEC-003). The round still reaches every transition

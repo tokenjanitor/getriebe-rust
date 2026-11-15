@@ -9,13 +9,14 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
 - **CONC-004** The default scheduler is deterministic and weakly fair: a transition that stays enabled fires eventually.
   It walks the transitions in a cyclic order that starts after the transition that fired last, so it reaches every
   transition within one round. When it reaches an enabled transition that competes with other enabled transitions
-  (CONC-011), it fires the one among them whose firing time (NET-008) is the earliest, and among equals the first in
-  the order of the net's transitions, but only if that does not skip a transition that stays enabled: the winner may
-  pass over the transitions between the one reached and itself in the cyclic order only if its firing leaves none of
-  those that are enabled still enabled; otherwise the one reached fires. So the event that happened first wins a race
-  whenever the race is the only thing going on (an unrelated enabled transition between the competitors fires first and
-  the race is decided at the next choice), the start of each round moves towards every transition that stays enabled, and
-  a choice remains a refinement of CONC-003: any other choice would be allowed too.
+  (CONC-011), it fires the one among them whose firing time (NET-008, for the binding with the lowest token ids) is the
+  earliest, and among equals the first in the order of the net's transitions, but only if that does not skip a
+  transition that stays enabled: the winner may pass over the transitions between the one reached and itself in the
+  cyclic order only if its firing leaves none of those that are enabled in the net still enabled; otherwise the one
+  reached fires. So the event that happened first wins a race unless an unrelated enabled transition lies between the
+  competitors in the cyclic order, where the order decides; the start of each round moves towards every transition that
+  stays enabled; and a choice remains a refinement of CONC-003: any other choice would be allowed too. A reset that
+  takes away what another transition needs is no competition in the sense of CONC-011, and time does not decide it.
 - **CONC-005** At most a configured number of consecutive firings of one instance runs per turn; instances take turns.
 - **CONC-006** Instances communicate only through outbox and inbox. A message is an outbox entry of the sender,
   created by a firing (NET-012, STORE-015); the sender does not wait for it: its token goes on, and only the

@@ -1,7 +1,7 @@
-//! The default scheduler (CONC-003, CONC-004, CONC-011): among transitions that compete for tokens, the one whose firing
-//! time is the earliest fires, every other choice would be allowed too, and a transition that stays enabled still
-//! fires within one round, whichever races go on around it. The choice itself on small nets, then the races of an
-//! event-based gateway in the state machine over the model store.
+//! The default scheduler (CONC-003, CONC-004, CONC-011): among transitions that compete for tokens, the one whose
+//! firing time is the earliest fires, every other choice would be allowed too, and a transition that stays enabled
+//! still fires within one round, whichever races go on around it. The choice itself on small nets, then the races of
+//! an event-based gateway in the state machine over the model store.
 
 mod common;
 
@@ -241,11 +241,21 @@ fn random_net(rng: &mut Rng, places: usize, n: usize) -> Net {
         row
     };
     let transitions = (0..n)
-        .map(|_| Transition {
-            pre: row(rng, 1),
-            post: row(rng, 0),
-            requests: vec![],
-            withdraw: vec![],
+        .map(|_| {
+            let (pre, post) = (row(rng, 1), row(rng, 0));
+            // A third of the transitions reset a place that they put nothing into (NET-010).
+            let free: Vec<usize> = (0..places).filter(|&p| post[p] == 0).collect();
+            let withdraw = if !free.is_empty() && rng.next(3) == 0 {
+                vec![free[rng.next(free.len())]]
+            } else {
+                vec![]
+            };
+            Transition {
+                pre,
+                post,
+                requests: vec![],
+                withdraw,
+            }
         })
         .collect();
     Net::new(places, vec![], transitions).unwrap()
@@ -379,8 +389,9 @@ fn fired_in(h: &Harness, id: InstanceId) -> Vec<usize> {
         .collect()
 }
 
-// CONC-004, CONC-011, FIRE-012, TIME-002: a message that was sent before the deadline wins against the timer token,
-// whichever of the two the instance had last; its firing withdraws the timer entry, which is closed already, and
+// CONC-004, CONC-011, FIRE-012, TIME-002: a message that was sent before the deadline wins against the timer token
+// (the plain cyclic choice takes `pay` here as well; only the test after this one separates the two schedulers); its
+// firing withdraws the timer entry, which is closed already, and
 // takes the timer token with it.
 #[test]
 fn a_message_before_the_deadline_wins_the_race() {
