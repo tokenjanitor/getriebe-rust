@@ -25,7 +25,7 @@ use crate::deploy::InboxKind;
 use crate::driver::Description;
 use crate::expr::EvalError;
 use crate::store::{
-    Attempt, EffectSpec, EntryState, InstanceId, MAX_STORED, Message, OutboxId, Outcome,
+    Aliases, Attempt, EffectSpec, EntryState, InstanceId, MAX_STORED, Message, OutboxId, Outcome,
     StoreError, Version,
 };
 use statur_core::net::{
@@ -83,8 +83,9 @@ pub enum Kind {
     },
 }
 
-/// The effect of an outbox entry: its spec in the description (EXEC-001), its places, and the copy of its input
-/// variables after the writes of the firing that requested it (FIRE-010).
+/// The effect of an outbox entry: its spec in the description (EXEC-001), its places, the copy of its input variables
+/// after the writes of the firing that requested it, under their aliases (FIRE-010, DATA-009), and its result
+/// variables by their aliases: per alias the variable behind it (FIRE-011).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Effect {
     pub handler: String,
@@ -93,7 +94,7 @@ pub struct Effect {
     pub attempt_limit: Attempt,
     pub lease_duration: u64,
     pub inputs: BTreeMap<String, Option<Value>>,
-    pub results: BTreeSet<String>,
+    pub results: BTreeMap<String, String>,
 }
 
 /// A step of an instance that exists: a firing of a transition with a binding (EXEC-004), an answer to one of its
@@ -307,18 +308,18 @@ fn bound(v: u64) -> Result<u64, Refusal> {
     }
 }
 
-/// The instance data after `writes`, if they pass the check (DATA-002): each write in name order must be declared by
-/// `schema` and, for an effect result, be one of `results` (FIRE-011); a value must have its declared type, lie in its
-/// domain and fit the limit of a value; an unset write checks only the declaration. Then, if anything is written, the
-/// values of the instance must fit the limit of an instance.
+/// The instance data after `writes`, if they pass the check (DATA-002): each write in name order must be one of
+/// `allowed` if given (the variables of a message name, DATA-007; `NotResult`) and be declared by `schema`; a value
+/// must have its declared type, lie in its domain and fit the limit of a value; an unset write checks only the
+/// declaration. Then, if anything is written, the values of the instance must fit the limit of an instance.
 pub fn check_writes(
     schema: &DataSchema,
     data: &Data,
     writes: &Writes,
-    results: Option<&BTreeSet<String>>,
+    allowed: Option<&BTreeSet<String>>,
 ) -> Result<Data, DataError> {
     for (name, value) in writes {
-        if results.is_some_and(|r| !r.contains(name)) {
+        if allowed.is_some_and(|r| !r.contains(name)) {
             return Err(DataError::NotResult(name.clone()));
         }
         let Some(variable) = schema.variables.get(name) else {
@@ -576,17 +577,19 @@ impl State {
         let writes = writes(&self.data)?;
         let position = self.position.checked_add(1).ok_or(Refusal::OutOfRange)?;
         // One spec per effect output, in order, each with at least one attempt and with declared variables only.
-        let declared =
-            |names: &BTreeSet<String>| names.iter().all(|n| schema.variables.contains_key(n));
+        let declared = |names: &Aliases| names.keys().all(|n| schema.variables.contains_key(n));
         let effect_outputs = firing
             .outputs
             .iter()
             .filter(|o| matches!(o, Output::Effect { .. }))
             .count();
         if effect_outputs != effects.len()
-            || effects
-                .iter()
-                .any(|s| s.attempt_limit < 1 || !declared(&s.inputs) || !declared(&s.results))
+            || effects.iter().any(|s| {
+                s.attempt_limit < 1
+                    || !declared(&s.inputs)
+                    || !declared(&s.results)
+                    || !s.aliases_valid()
+            })
         {
             return Err(Refusal::WrongEffects);
         }
@@ -625,9 +628,13 @@ impl State {
                             inputs: spec
                                 .inputs
                                 .iter()
-                                .map(|n| (n.clone(), written.get(n).cloned()))
+                                .map(|(n, alias)| (alias.clone(), written.get(n).cloned()))
                                 .collect(),
-                            results: spec.results.clone(),
+                            results: spec
+                                .results
+                                .iter()
+                                .map(|(n, alias)| (alias.clone(), n.clone()))
+                                .collect(),
                         }),
                     )
                 }
@@ -733,7 +740,7 @@ impl State {
                 (e.result_place, *time, Outcome::Result, Some(&e.results))
             }
             (Kind::Effect(e), Reply::Failure { time }) => {
-                (e.failure_place, *time, Outcome::Failed, Some(&e.results))
+                (e.failure_place, *time, Outcome::Failed, None)
             }
             _ => return Err(Refusal::WrongKind(entry)),
         };
@@ -744,17 +751,26 @@ impl State {
         let write = marking.write_inbox(net, place, time)?;
         bound(marking.next_id())?;
         let position = bound(self.position.checked_add(1).ok_or(Refusal::OutOfRange)?)?;
-        let values = match reply {
-            Reply::Result { values, .. } => values.clone(),
-            _ => Data::new(),
+        // DATA-009: a result comes under aliases and is written into the variables behind them.
+        let writes = match (reply, results) {
+            (Reply::Result { values, .. }, Some(results)) => {
+                let mut writes = Writes::new();
+                for (alias, v) in values {
+                    let variable = results
+                        .get(alias)
+                        .ok_or_else(|| Refusal::Data(DataError::NotResult(alias.clone())))?;
+                    writes.insert(variable.clone(), Some(v.clone()));
+                }
+                writes
+            }
+            _ => Writes::new(),
         };
-        let data = check_writes(
-            &description.schema,
-            &self.data,
-            &as_writes(&values),
-            results,
-        )
-        .map_err(Refusal::Data)?;
+        let data =
+            check_writes(&description.schema, &self.data, &writes, None).map_err(Refusal::Data)?;
+        let values: Data = writes
+            .into_iter()
+            .filter_map(|(n, v)| v.map(|v| (n, v)))
+            .collect();
         self.tokens = marking.token_slice().to_vec();
         self.next = marking.next_id();
         self.data = data;

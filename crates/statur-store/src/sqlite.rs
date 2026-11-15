@@ -12,9 +12,9 @@ use crate::driver::{Description, TransitionSpec};
 use crate::expr::{self, Assignment};
 use crate::profile::{self, Profile};
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
-    Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
-    Version, canonical, check_stored, is_complete, to_stored,
+    Accepted, Aliases, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState,
+    FireArgs, Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store,
+    StoreError, Version, canonical, check_stored, is_complete, to_stored,
 };
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::types::Value as SqlValue;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// The schema.
 ///
@@ -40,16 +40,17 @@ const SCHEMA_VERSION: i64 = 8;
 /// - `process`: one row per process version: its deployment and position in the bundle, its name and version of that
 ///   name (`UNIQUE`), the path of its source file, its place and transition counts, and the limits of its instance
 ///   data (DATA-002).
-/// - `place`: per place of the net its initial count, its name with node, file and line (TRANS-001), and for an inbox
-///   place its kind (`result`, `failure`, `timer` or `message` with the message name); `message_variable` holds the
-///   variables a message of that name may write (DATA-007).
+/// - `place`: per place of the net its initial count, its capacity (EXEC-010), its name with node, file and line
+///   (TRANS-001), and for an inbox place its kind (`result`, `failure`, `timer` or `message` with the message name);
+///   `message_variable` holds the variables a message of that name may write (DATA-007).
 /// - `transition`: per transition its name with node, file and line, and its guard in the stored form of `expr`
 ///   (DATA-005). `arc` holds the non-zero input (`pre`) and output (`post`) weights per transition and place,
 ///   `withdraw` the places a transition resets, in order (NET-010), and `assignment` its data function in order
 ///   (DATA-003): a `set` with the stored form of its value, a `copy` with its source, or an `unset`.
 /// - `request`: the requests of a transition in order (NET-007): a timer with its place and duration, or an effect
 ///   with its result and failure place and its effect spec (handler, attempt limit, lease duration, CONC-008);
-///   `request_variable` holds the input and result variables of an effect spec (FIRE-010, FIRE-011).
+///   `request_variable` holds the input and result variables of an effect spec with their aliases (FIRE-010,
+///   FIRE-011, DATA-009); the aliases of one role are distinct.
 /// - `declaration`: the data schema (DATA-001): per variable its type, its domain (`any`, a `range` from `lo` to `hi`,
 ///   or `values` listed in `declaration_value`) and whether it is a control variable.
 ///
@@ -74,8 +75,9 @@ const SCHEMA_VERSION: i64 = 8;
 /// - `variable`: the instance data, one row per set variable with its type and value (DATA-001).
 /// - `journal_value`: the values a journal record wrote: the writes of a firing, an unset write with type and value
 ///   both NULL, or the values of an effect result (DATA-004).
-/// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) with the copy of their values, type
-///   and value both NULL for an unset variable (FIRE-010), and its result variables (`role = 'result'`, FIRE-011).
+/// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) under their aliases with the copy of
+///   their values, type and value both NULL for an unset variable (FIRE-010), and its result variables (`role =
+///   'result'`, FIRE-011) by their aliases, with the variable behind each (DATA-009).
 ///
 /// A value is stored in an `ANY` column as an integer (`bool` as 0 or 1, `int`), as text or as a blob (`bytes`); its
 /// `type` column names its type, and a CHECK keeps both in agreement.
@@ -108,6 +110,7 @@ CREATE TABLE place (
     process INTEGER NOT NULL REFERENCES process (id),
     idx INTEGER NOT NULL CHECK (idx >= 0),
     count INTEGER NOT NULL CHECK (count >= 0),
+    capacity INTEGER NOT NULL CHECK (capacity >= 1),
     name TEXT NOT NULL CHECK (name <> ''),
     node TEXT NOT NULL CHECK (node <> ''),
     file TEXT NOT NULL,
@@ -184,7 +187,9 @@ CREATE TABLE request_variable (
     request INTEGER NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('input', 'result')),
     name TEXT NOT NULL,
+    alias TEXT NOT NULL CHECK (alias <> ''),
     PRIMARY KEY (process, transition, request, role, name),
+    UNIQUE (process, transition, request, role, alias),
     FOREIGN KEY (process, transition, request) REFERENCES request (process, transition, idx)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE assignment (
@@ -349,13 +354,14 @@ CREATE TABLE outbox_variable (
     idx INTEGER NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('input', 'result')),
     name TEXT NOT NULL,
+    variable TEXT,
     type TEXT,
     value ANY,
     PRIMARY KEY (instance, position, idx, role, name),
     FOREIGN KEY (instance, position, idx) REFERENCES outbox (instance, position, idx),
     CHECK (CASE role
-        WHEN 'result' THEN type IS NULL AND value IS NULL
-        ELSE (type IS NULL) = (value IS NULL)
+        WHEN 'result' THEN variable IS NOT NULL AND type IS NULL AND value IS NULL
+        ELSE variable IS NULL AND (type IS NULL) = (value IS NULL)
     END),
     CHECK (type IS NULL OR CASE type
         WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
@@ -1391,18 +1397,18 @@ fn answer_in(
     let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
     let stored_version = to_stored(new_version)?;
     let key = entry_key(entry)?;
-    let (values, results): (Writes, _) = match (answer, &current.kind) {
-        (Answer::Result { values, .. }, EntryKind::Effect(effect)) => (
-            values
-                .iter()
-                .map(|(n, v)| (n.clone(), Some(v.clone())))
-                .collect(),
-            Some(&effect.results),
-        ),
-        _ => (Writes::new(), None),
-    };
+    // DATA-009: the values come under the aliases of the result variables and are written into the variables.
+    let mut values = Writes::new();
+    if let (Answer::Result { values: v, .. }, EntryKind::Effect(effect)) = (answer, &current.kind) {
+        for (alias, value) in v {
+            let Some(variable) = effect.results.get(alias) else {
+                return Err(StoreError::Data(DataError::NotResult(alias.clone())));
+            };
+            values.insert(variable.clone(), Some(value.clone()));
+        }
+    }
     let data = read_data(tx, row.stored_id)?;
-    check_writes(schema, &data, &values, results).map_err(StoreError::Data)?;
+    check_writes(schema, &data, &values, None).map_err(StoreError::Data)?;
     // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
     tx.execute(
         "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
@@ -1729,7 +1735,7 @@ fn read_entry_variables(
 ) -> Result<(), StoreError> {
     let key = entry_key(id)?;
     let mut stmt = conn.prepare(
-        "SELECT role, name, type, value FROM outbox_variable
+        "SELECT role, name, variable, type, value FROM outbox_variable
          WHERE instance = ?1 AND position = ?2 AND idx = ?3 ORDER BY role, name",
     )?;
     let rows = stmt
@@ -1738,20 +1744,21 @@ fn read_entry_variables(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
-                r.get::<_, SqlValue>(3)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, SqlValue>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (role, name, ty, value) in rows {
-        match (role.as_str(), ty, value) {
-            ("input", None, SqlValue::Null) => {
+    for (role, name, variable, ty, value) in rows {
+        match (role.as_str(), variable, ty, value) {
+            ("input", None, None, SqlValue::Null) => {
                 effect.inputs.insert(name, None);
             }
-            ("input", Some(ty), value) => {
+            ("input", None, Some(ty), value) => {
                 effect.inputs.insert(name, Some(decode_value(&ty, value)?));
             }
-            ("result", None, SqlValue::Null) => {
-                effect.results.insert(name);
+            ("result", Some(variable), None, SqlValue::Null) => {
+                effect.results.insert(name, variable);
             }
             _ => {
                 return Err(StoreError::Corrupt(format!(
@@ -1855,7 +1862,7 @@ impl EntryRow {
                     expiry,
                     // Read separately, from `outbox_variable`.
                     inputs: BTreeMap::new(),
-                    results: BTreeSet::new(),
+                    results: BTreeMap::new(),
                 })
             }
             _ => return Err(corrupt()),
@@ -1903,8 +1910,8 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                 ],
             )?;
             let mut insert = conn.prepare(
-                "INSERT INTO outbox_variable (instance, position, idx, role, name, type, value)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO outbox_variable (instance, position, idx, role, name, variable, type, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (name, value) in &e.inputs {
                 let (ty, value) = match value {
@@ -1914,15 +1921,25 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                     }
                     None => (None, SqlValue::Null),
                 };
-                insert.execute(params![key.0, key.1, key.2, "input", name, ty, value])?;
+                insert.execute(params![
+                    key.0,
+                    key.1,
+                    key.2,
+                    "input",
+                    name,
+                    None::<&str>,
+                    ty,
+                    value
+                ])?;
             }
-            for name in &e.results {
+            for (alias, variable) in &e.results {
                 insert.execute(params![
                     key.0,
                     key.1,
                     key.2,
                     "result",
-                    name,
+                    alias,
+                    variable,
                     None::<&str>,
                     SqlValue::Null
                 ])?;
@@ -2008,8 +2025,8 @@ fn insert_process(
         ],
     )?;
     let mut place = conn.prepare(
-        "INSERT INTO place (process, idx, count, name, node, file, line, inbox, message)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO place (process, idx, count, capacity, name, node, file, line, inbox, message)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?;
     let mut message_variable =
         conn.prepare("INSERT INTO message_variable (process, place, name) VALUES (?1, ?2, ?3)")?;
@@ -2025,6 +2042,7 @@ fn insert_process(
             id,
             stored(p)?,
             stored(process.counts[p])?,
+            stored(process.capacities[p])?,
             origin.name,
             origin.node,
             origin.file,
@@ -2056,7 +2074,8 @@ fn insert_process(
          VALUES (?1, ?2, ?3, 'effect', ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut request_variable = conn.prepare(
-        "INSERT INTO request_variable (process, transition, request, role, name) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO request_variable (process, transition, request, role, name, alias)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut assignment = conn.prepare(
         "INSERT INTO assignment (process, transition, idx, kind, target, source, value)
@@ -2109,11 +2128,11 @@ fn insert_process(
                         i64::from(spec.attempt_limit),
                         to_stored(spec.lease_duration)?
                     ])?;
-                    for v in &spec.inputs {
-                        request_variable.execute(params![id, t, i, "input", v])?;
+                    for (v, alias) in &spec.inputs {
+                        request_variable.execute(params![id, t, i, "input", v, alias])?;
                     }
-                    for v in &spec.results {
-                        request_variable.execute(params![id, t, i, "result", v])?;
+                    for (v, alias) in &spec.results {
+                        request_variable.execute(params![id, t, i, "result", v, alias])?;
                     }
                 }
             }
@@ -2199,23 +2218,24 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
         head;
     let places = index_of(places, "place count")?;
     let transition_count = index_of(transition_count, "transition count")?;
-    // Places: initial counts, origins and inbox kinds.
+    // Places: initial counts, capacities, origins and inbox kinds.
     let place_rows = rows(
         conn,
-        "SELECT idx, count, name, node, file, line, inbox, message FROM place WHERE process = ?1 ORDER BY idx",
+        "SELECT idx, count, capacity, name, node, file, line, inbox, message FROM place
+         WHERE process = ?1 ORDER BY idx",
         [pid],
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
+                (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
                 Origin {
-                    name: r.get(2)?,
-                    node: r.get(3)?,
-                    file: r.get(4)?,
-                    line: r.get(5)?,
+                    name: r.get(3)?,
+                    node: r.get(4)?,
+                    file: r.get(5)?,
+                    line: r.get(6)?,
                 },
-                r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         },
     )?;
@@ -2232,13 +2252,15 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
             .insert(v);
     }
     let mut counts = Vec::with_capacity(places);
+    let mut capacities = Vec::with_capacity(places);
     let mut place_origins = Vec::with_capacity(places);
     let mut inbox = BTreeMap::new();
-    for (i, (idx, count, origin, kind, message)) in place_rows.into_iter().enumerate() {
+    for (i, (idx, (count, capacity), origin, kind, message)) in place_rows.into_iter().enumerate() {
         if index_of(idx, "place")? != i {
             return Err(corrupt("its places are not numbered from 0"));
         }
         counts.push(index_of(count, "initial count")?);
+        capacities.push(index_of(capacity, "capacity")?);
         place_origins.push(origin);
         let writes = message_writes.remove(&i);
         let kind = match (kind.as_deref(), message, writes) {
@@ -2356,11 +2378,10 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
         }
         transitions[t].withdraw.push(place_of(p)?);
     }
-    let mut variables: BTreeMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
-    for (t, request, role, v) in rows(
+    let mut variables: BTreeMap<(usize, usize), (Aliases, Aliases)> = BTreeMap::new();
+    for (t, request, role, v, alias) in rows(
         conn,
-        "SELECT transition, request, role, name FROM request_variable WHERE process = ?1",
+        "SELECT transition, request, role, name, alias FROM request_variable WHERE process = ?1",
         [pid],
         |r| {
             Ok((
@@ -2368,14 +2389,15 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         },
     )? {
         let key = (transition_of(t)?, index_of(request, "request")?);
         let (inputs, results) = variables.entry(key).or_default();
         match role.as_str() {
-            "input" => inputs.insert(v),
-            "result" => results.insert(v),
+            "input" => inputs.insert(v, alias),
+            "result" => results.insert(v, alias),
             _ => return Err(corrupt("a request variable has a malformed role")),
         };
     }
@@ -2560,6 +2582,7 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
             transitions,
         },
         counts,
+        capacities,
         description: Description {
             schema: DataSchema {
                 variables: declared,
@@ -2802,14 +2825,14 @@ fn new_entries(
         .count();
     let undeclared = |s: &EffectSpec| {
         s.inputs
-            .iter()
-            .chain(&s.results)
+            .keys()
+            .chain(s.results.keys())
             .any(|n| !schema.variables.contains_key(n))
     };
     if wanted != effects.len()
         || effects
             .iter()
-            .any(|s| s.attempt_limit == 0 || undeclared(s))
+            .any(|s| s.attempt_limit == 0 || undeclared(s) || !s.aliases_valid())
     {
         return Err(StoreError::WrongEffects);
     }
@@ -2832,12 +2855,17 @@ fn new_entries(
                     lease_duration: spec.lease_duration,
                     attempt: 0,
                     expiry: None,
+                    // DATA-009: the entry keeps its variables under their aliases.
                     inputs: spec
                         .inputs
                         .iter()
-                        .map(|n| (n.clone(), data.get(n).cloned()))
+                        .map(|(n, alias)| (alias.clone(), data.get(n).cloned()))
                         .collect(),
-                    results: spec.results.clone(),
+                    results: spec
+                        .results
+                        .iter()
+                        .map(|(n, alias)| (alias.clone(), n.clone()))
+                        .collect(),
                 };
                 (index, EntryKind::Effect(effect))
             }
@@ -2940,19 +2968,19 @@ fn answered_by(
     }
 }
 
-/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for an effect result, `results` are
-/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes; an unset write takes the
-/// size of the old value off it.
+/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for a message, `allowed` are the
+/// variables its message name writes (DATA-007), and a write of another one is `NotResult`. Keeps the sum of the sizes
+/// as it goes; an unset write takes the size of the old value off it.
 fn check_writes(
     schema: &DataSchema,
     data: &Data,
     writes: &Writes,
-    results: Option<&BTreeSet<String>>,
+    allowed: Option<&BTreeSet<String>>,
 ) -> Result<(), DataError> {
     let mut total: usize = data.values().map(Value::size).sum();
     for (name, value) in writes {
-        if let Some(results) = results
-            && !results.contains(name)
+        if let Some(allowed) = allowed
+            && !allowed.contains(name)
         {
             return Err(DataError::NotResult(name.clone()));
         }

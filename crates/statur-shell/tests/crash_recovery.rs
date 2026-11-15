@@ -52,6 +52,7 @@ use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
+use statur_store::own_names;
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
     FireArgs, GroupStore, Instance, InstanceId, Message, OutboxEntry, OutboxId, Profile, Record,
@@ -179,10 +180,6 @@ fn data(pairs: &[(&str, Value)]) -> Data {
         .collect()
 }
 
-fn names(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|n| n.to_string()).collect()
-}
-
 /// The handler names of the two effects.
 const PAYMENT: &str = "payment";
 const SHIPMENT: &str = "shipment";
@@ -192,8 +189,8 @@ fn effect(handler: &str, inputs: &[&str], results: &[&str]) -> EffectSpec {
         handler: handler.to_string(),
         attempt_limit: ATTEMPTS,
         lease_duration: LEASE,
-        inputs: names(inputs),
-        results: names(results),
+        inputs: own_names(inputs),
+        results: own_names(results),
     }
 }
 

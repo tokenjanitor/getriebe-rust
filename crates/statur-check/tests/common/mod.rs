@@ -22,6 +22,7 @@ pub struct Model {
     specs: Vec<TransitionSpec>,
     variables: Vec<(String, Variable)>,
     messages: Vec<(usize, String, BTreeSet<String>)>,
+    capacities: Vec<(usize, usize)>,
 }
 
 impl Model {
@@ -38,6 +39,7 @@ impl Model {
             specs: Vec::new(),
             variables: Vec::new(),
             messages: Vec::new(),
+            capacities: Vec::new(),
         }
     }
 
@@ -46,6 +48,11 @@ impl Model {
         self.places.push(name.to_string());
         self.initial.push(tokens);
         self.places.len() - 1
+    }
+
+    /// Gives place `p` the capacity `capacity` (EXEC-010); every other place has 1.
+    pub fn capacity(&mut self, p: usize, capacity: usize) {
+        self.capacities.push((p, capacity));
     }
 
     /// An inbox place (NET-006).
@@ -93,8 +100,8 @@ impl Model {
             handler: "work".to_string(),
             attempt_limit: 1,
             lease_duration: 1_000,
-            inputs: BTreeSet::new(),
-            results: results.iter().map(|n| n.to_string()).collect(),
+            inputs: Default::default(),
+            results: statur_store::own_names(results.iter().copied()),
         });
     }
 
@@ -133,6 +140,9 @@ impl Model {
         };
         let net = Net::new(n, self.inbox, transitions).expect("a well formed net");
         let mut process = Process::from_net("test", &net, &self.initial, description);
+        for (place, capacity) in self.capacities {
+            process.capacities[place] = capacity;
+        }
         for (place, name, writes) in self.messages {
             process
                 .inbox
