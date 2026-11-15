@@ -6,9 +6,10 @@
 mod common;
 
 use common::*;
+use statur_shell::effects;
 use statur_shell::engine::{Config, Delivery, Embedding, Engine, Rejection, Start};
 use statur_shell::handler::Handlers;
-use statur_shell::machine::{self, Command, Notice};
+use statur_shell::machine::{self, Command, Event, Notice};
 use statur_shell::{TestClock, outbox, timers};
 use statur_store::driver;
 use statur_store::{
@@ -474,4 +475,311 @@ fn the_report_of_an_attempt_handed_out_before_the_withdraw_is_dropped() {
             .any(|r| matches!(r, Record::Inbox { .. }))
     );
     driver::check(&mut h.store, id).unwrap();
+}
+
+/// The lease of the first attempt of the effect that `interrupted` requests, which waits as a write of the effect
+/// worker, committed in the store without the reply reaching the machine: the machine takes the reply later. Returns
+/// the entry, the attempt and the reply.
+fn lease_without_reply(h: &mut Harness) -> effects::Event {
+    let Some(effects::Command::Lease { entry, attempt }) = h.effects.pop_front() else {
+        panic!("no lease waits");
+    };
+    let result = h.store.lease(entry, attempt, h.now);
+    effects::Event::Leased {
+        entry,
+        result,
+        now: h.now,
+    }
+}
+
+/// The instance of `interrupted` with its effect requested and the lease of its first attempt waiting.
+fn requested(h: &mut Harness) -> InstanceId {
+    let id = h.create(&[1, 0, 0, 0, 0, 0]);
+    while h.step() {}
+    assert_eq!(h.effects.len(), 1);
+    id
+}
+
+/// The cancel (`interrupt` after the message `stop`) up to its commit: the store has committed it, and the reply to
+/// the machine is the event returned.
+fn cancel_without_reply(h: &mut Harness, id: InstanceId) -> Event {
+    h.message(id, stop()).unwrap();
+    loop {
+        let index = h
+            .pending
+            .iter()
+            .position(|c| matches!(c, Command::Fire { .. }))
+            .or_else(|| {
+                h.pending
+                    .iter()
+                    .position(|c| matches!(c, Command::Read { .. }))
+            })
+            .expect("the cancel is under way");
+        if matches!(h.pending[index], Command::Fire { .. }) {
+            let command = h.pending.remove(index).unwrap();
+            return h.outcome(&command);
+        }
+        h.step_at(index);
+    }
+}
+
+// CONC-010, FIRE-012, STORE-009: the lease of the attempt commits, and the cancel commits and is seen by the machine
+// before it takes the reply to the lease: the attempt is handed out to nobody, and the reply is no refusal. Between the
+// closing and the reply there is no hand-out.
+#[test]
+fn no_attempt_is_handed_out_after_the_machine_has_seen_the_cancel() {
+    let mut h = interrupted_harness();
+    let id = requested(&mut h);
+    let leased = lease_without_reply(&mut h);
+    let fired = cancel_without_reply(&mut h, id);
+    h.event(fired);
+    assert_eq!(h.machine.outbox().effects.open().count(), 0);
+    h.event(Event::Effects(leased));
+    h.run(100);
+    assert!(h.calls.is_empty(), "{:?}", h.calls);
+    assert!(
+        !h.effect_notices().iter().any(|n| matches!(
+            n,
+            effects::Notice::HandedOut { .. } | effects::Notice::Refused { .. }
+        )),
+        "{:?}",
+        h.notices
+    );
+    assert_eq!(h.completed(), vec![id]);
+    let outbox = h.store.outbox(id).unwrap();
+    assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Withdrawn));
+    assert!(
+        matches!(&outbox[0].kind, statur_store::EntryKind::Effect(e) if e.attempt == 1),
+        "the one lease before the cancel: {outbox:?}"
+    );
+    driver::check(&mut h.store, id).unwrap();
+}
+
+// CONC-010, FIRE-012, STORE-010: the lease commits, the machine takes its reply and hands the attempt out, and only
+// then does it learn that the cancel has committed in between: the handler gets one call for a closed entry, which the
+// shell cannot recall. Its result is rejected by the store, the rejection is not told, and no further attempt follows,
+// not even when the lease runs out.
+#[test]
+fn the_stale_hand_out_between_lease_and_cancel_is_rejected() {
+    let mut h = interrupted_harness();
+    let id = requested(&mut h);
+    let leased = lease_without_reply(&mut h);
+    let fired = cancel_without_reply(&mut h, id);
+    // The machine takes the reply to the lease first.
+    h.event(Event::Effects(leased));
+    assert_eq!(h.calls.len(), 1, "the attempt goes to the handler once");
+    let (entry, attempt) = (h.calls[0].entry, h.calls[0].attempt);
+    // The handler answers at once; the write is refused, since the entry is closed.
+    h.report(entry, attempt, effects::Report::Result(Data::new()));
+    assert!(h.step_effect());
+    h.event(fired);
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    assert!(
+        !h.effect_notices().iter().any(|n| matches!(
+            n,
+            effects::Notice::Accepted { .. } | effects::Notice::Refused { .. }
+        )),
+        "{:?}",
+        h.notices
+    );
+    assert!(
+        !h.store
+            .journal(id)
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, Record::Inbox { .. }))
+    );
+    // The lease runs out; nothing follows.
+    h.set_time(10_000);
+    h.run(100);
+    assert_eq!(h.calls.len(), 1);
+    assert!(
+        !h.effect_notices()
+            .iter()
+            .any(|n| matches!(n, effects::Notice::Expired { .. })),
+        "{:?}",
+        h.notices
+    );
+    let outbox = h.store.outbox(id).unwrap();
+    assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Withdrawn));
+    driver::check(&mut h.store, id).unwrap();
+}
+
+// CONC-010, FIRE-012: after the cancel the expiry of the lease of an attempt that was handed out earlier starts no
+// next attempt and writes no failure token.
+#[test]
+fn no_attempt_follows_the_lease_of_a_cancelled_entry() {
+    let mut h = interrupted_harness();
+    let id = h.create(&[1, 0, 0, 0, 0, 0]);
+    h.run(100);
+    assert_eq!(h.calls.len(), 1);
+    h.message(id, stop()).unwrap();
+    h.run(100);
+    assert_eq!(h.completed(), vec![id]);
+    h.set_time(10_000);
+    h.run(100);
+    assert_eq!(h.calls.len(), 1, "no second attempt");
+    assert!(h.effects.is_empty());
+    let journal = h.store.journal(id).unwrap();
+    assert!(!journal.iter().any(|r| matches!(r, Record::Inbox { .. })));
+    driver::check(&mut h.store, id).unwrap();
+}
+
+// FIRE-005, FIRE-006, FIRE-012, CONC-010: a crash after the cancel has committed and before the machine hears of it.
+// The closing is durable: the restart finds no open entry, so it watches no lease and hands out nothing; the report of
+// the handler that was running is dropped.
+#[test]
+fn a_crash_after_the_cancel_commits_leaves_nothing_to_carry_out() {
+    let mut h = interrupted_harness();
+    let id = h.create(&[1, 0, 0, 0, 0, 0]);
+    h.run(100);
+    let (entry, attempt) = (h.calls[0].entry, h.calls[0].attempt);
+    let _lost = cancel_without_reply(&mut h, id);
+    h.restart();
+    assert_eq!(h.machine.outbox().effects.open().count(), 0);
+    h.run(100);
+    assert_eq!(h.calls.len(), 1, "no attempt after the restart");
+    assert_eq!(h.completed(), vec![id]);
+    h.report(entry, attempt, effects::Report::Result(Data::new()));
+    h.set_time(10_000);
+    h.run(100);
+    assert!(
+        h.effect_notices().iter().any(|n| matches!(
+            n,
+            effects::Notice::Dropped { entry: e, .. } if *e == entry
+        )),
+        "{:?}",
+        h.notices
+    );
+    assert_eq!(h.calls.len(), 1);
+    let outbox = h.store.outbox(id).unwrap();
+    assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Withdrawn));
+    driver::check(&mut h.store, id).unwrap();
+}
+
+// FIRE-005, FIRE-006, FIRE-012, CONC-009, CONC-010: a crash after the lease and before the cancel commits. The
+// restart finds the entry open with its attempt, watches the lease and hands nothing out again; the message is still
+// in the inbox, so the cancel fires after the restart, and the lease that runs out afterwards changes nothing. This
+// holds whether the attempt had reached its handler before the crash or not.
+#[test]
+fn a_crash_before_the_cancel_commits_lets_it_fire_after_the_restart() {
+    for handed_out in [true, false] {
+        let mut h = interrupted_harness();
+        let id = requested(&mut h);
+        let leased = lease_without_reply(&mut h);
+        if handed_out {
+            h.event(Event::Effects(leased));
+            assert_eq!(h.calls.len(), 1);
+        }
+        // The message commits; the cancel does not.
+        h.store.message(id, &stop()).unwrap();
+        h.restart();
+        assert_eq!(h.machine.outbox().effects.open().count(), 1);
+        h.run(100);
+        assert_eq!(h.completed(), vec![id]);
+        assert_eq!(h.machine.outbox().effects.open().count(), 0);
+        assert_eq!(
+            h.calls.len(),
+            usize::from(handed_out),
+            "nothing is handed out again"
+        );
+        h.set_time(10_000);
+        h.run(100);
+        assert_eq!(h.calls.len(), usize::from(handed_out));
+        assert!(
+            !h.effect_notices()
+                .iter()
+                .any(|n| matches!(n, effects::Notice::Expired { .. })),
+            "{:?}",
+            h.notices
+        );
+        let outbox = h.store.outbox(id).unwrap();
+        assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Withdrawn));
+        driver::check(&mut h.store, id).unwrap();
+    }
+}
+
+/// The process `interrupted` with its message place, with `counts`.
+fn interrupted_process(counts: &[usize]) -> statur_store::Process {
+    let (net, description) = interrupted();
+    let mut process = statur_store::Process::from_net("interrupted", &net, counts, description);
+    process.inbox.insert(
+        I_STOP,
+        statur_store::InboxKind::Message {
+            name: "stop".to_string(),
+            writes: Default::default(),
+        },
+    );
+    process
+}
+
+// CONC-010, FIRE-012, STORE-010, TIME-001: in the engine, on its threads, with a test clock and a handler that keeps
+// its reply. The instance requests its effect, the handler gets the call, then a message cancels the task. The
+// instance completes at once, the entry is withdrawn, and the handler's result, reported afterwards, is dropped by the
+// effect worker, which no longer holds the entry, and changes nothing; the lease runs out with the clock and no second
+// attempt is made.
+#[test]
+fn a_result_after_the_cancel_changes_nothing_in_the_engine() {
+    use statur_shell::handler::Fake;
+    let scratch = Scratch::new("a_result_after_the_cancel_changes_nothing");
+    let clock = TestClock::new(1_000);
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let process = store
+        .deploy(&Bundle::of(vec![interrupted_process(&[1, 0, 0, 0, 0, 0])]))
+        .unwrap()
+        .processes[0]
+        .id;
+    let reader = store.reader().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let fake = Fake::hanging();
+    let embedding = Embedding {
+        handlers: Handlers::new().with("work", fake.clone()),
+        observer: Box::new(move |n| {
+            let _ = tx.send(n);
+        }),
+    };
+    let config = Config {
+        scan_interval: None,
+        ..Config::default()
+    };
+    let engine = Engine::start(store, reader, Arc::new(clock.clone()), config, embedding).unwrap();
+    let id = engine.create(Start::Version(process), Data::new()).unwrap();
+    let calls = fake.wait_calls(1, std::time::Duration::from_secs(10));
+    assert_eq!(calls.len(), 1);
+    clock.set(1_100);
+    let Ok(Delivery::Accepted(_)) = engine.message(id, "stop", "s1", Data::new()) else {
+        panic!("not accepted");
+    };
+    engine.wait_idle().unwrap();
+    // The handler answers late. `wait_idle` does not wait for handlers: wait for the notice that the report is dropped.
+    calls[0].1.result(Data::new());
+    let mut notices: Vec<Notice> = Vec::new();
+    while !notices.iter().any(|n| {
+        matches!(n, Notice::Effect(effects::Notice::Dropped { entry, .. }) if *entry == calls[0].0.entry)
+    }) {
+        notices.push(rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the report is dropped"));
+    }
+    clock.set(1_000 + 10_000);
+    engine.wait_idle().unwrap();
+    assert_eq!(fake.calls().len(), 1, "no second attempt");
+    let mut store = engine.stop().store;
+    notices.extend(rx.try_iter());
+    assert!(
+        notices
+            .iter()
+            .any(|n| matches!(n, Notice::Completed(i) if *i == id)),
+        "{notices:?}"
+    );
+    let outbox = store.outbox(id).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Withdrawn));
+    assert!(!store.journal(id).unwrap().iter().any(|r| matches!(
+        r,
+        Record::Inbox {
+            place: I_RESULT,
+            ..
+        }
+    )));
+    driver::check(&mut store, id).unwrap();
 }
