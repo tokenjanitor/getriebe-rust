@@ -144,10 +144,8 @@ keep the node ids and lines of its own file.
 | inclusive split `x` | the skip edge `a->b.skip` of every edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip` (empty case); `<node>.skip` per node in such a branch |
 | inclusive join `j` | `j.real`, `j.skip` | `j.<source>` per incoming edge and `j.<source>.skip` per skip edge, `j.fire.<a>`, `j.none` (empty case) |
 
-The pictures of multi-instance nodes and partial joins show the design of the specification (TRANS-028 to
-TRANS-031); the compiler builds them one after the other, and a picture then shows what it builds. It builds them all
-so far except the count from a variable (TRANS-030). Inclusive gateways are built as their pictures show. A place has
-the capacity 1 where the picture says nothing else (EXEC-010).
+The pictures of multi-instance nodes, partial joins and inclusive gateways show what the compiler builds (TRANS-025 to
+TRANS-031). A place has the capacity 1 where the picture says nothing else (EXEC-010).
 
 **Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
 token stays in `t.failure` next to the busy token, and the instance is stuck.
@@ -317,6 +315,20 @@ flowchart LR
   split --> in3(("r.3.in")) --> c3(["r.3.start<br/>r.count >= 3"]) --> out3(("r.3.out")) --> join
   in3 --> s3["r.3.skip<br/>r.count < 3"] --> out3
   join --> out(("r->e"))
+```
+
+**Multi-instance, sequential, count at run time** (TRANS-029, TRANS-030): `[multi=sequential count=n]` with
+`data n: int[0..2] control`. The entry copies `n` into `r.count`. Every copy may be skipped, since the lower bound is 0;
+a skipped copy passes the token on to the next one, and when copy 1 is skipped, so is copy 2 (`r.count` < 1 < 2). With
+`n` = 0 the token goes through the chain without running the body.
+
+```mermaid
+flowchart LR
+  in(("s->r")) --> entry["r.entry<br/>r.count := n"] --> in1(("r.1.in"))
+  in1 --> c1(["r.1.start<br/>r.count >= 1"]) --> o1(("r.1.out"))
+  in1 --> s1["r.1.skip<br/>r.count < 1"] --> o1
+  o1 --> c2(["r.2.start<br/>r.count >= 2"]) --> out(("r->e"))
+  o1 --> s2["r.2.skip<br/>r.count < 2"] --> out
 ```
 
 **Partial join of an `and` block** (TRANS-011, TRANS-031): `and f` splits into `a`, `b` and `c`, and `and q [wait=2]`

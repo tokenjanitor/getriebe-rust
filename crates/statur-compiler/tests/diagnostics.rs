@@ -534,7 +534,6 @@ fn codes_with_receiver(text: &str) -> Vec<Code> {
 #[test]
 fn not_yet() {
     let cases = [
-        "process p\ndata n: int[1..3] control\nstart s\nservice a [multi=parallel count=n]\nend e\ns -> a -> e\n",
         "process p\ndata xs: bytes\nstart s\nservice a [multi=parallel over=xs]\nend e\ns -> a -> e\n",
         "process p\nstart s\nsubprocess a [multi=parallel count=2]\n  start x\n  catch c message \"m\"\n  end y\n  x -> c -> y\nend e\ns -> a -> e\n",
         "process p\nstart s\nsubprocess a\n  start x\n  end y\n  x -> y\nboundary b timer \"PT1H\" on a\nend e\nend f\ns -> a -> e\nb -> f\n",

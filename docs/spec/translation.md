@@ -336,10 +336,13 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   LANG-019) and *m* − *w* for `late`.
 - **TRANS-033** The translation produces no transition that is dead by its own construction: no guard and no skip
   transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
-  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
-  that no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the
-  split cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
+  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges that
+  no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the split
+  cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
   (TRANS-026), and no empty case of a split or join outside a branch. What the model check reports as dead
-  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model.
+  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model, with one exception: the
+  copies of a multi-instance node with a count from a variable have the same body, and copy *k* runs only with `count`
+  at least *k* (TRANS-030), so a gateway in the body whose condition reads `count` can have a transition that never
+  fires in some copies and does in others; the translation does not specialize the body per copy.
 
 `over` and `item`, the multi-instance over a list, are rejected by the compiler for now (LANG-011).

@@ -335,7 +335,7 @@ fn every_interleaving_completes_with_no_token_left() {
 }
 
 // LANG-020: `wait` larger than the number of branches, behind a sequential multi-instance node, or above the lower
-// bound of a count from a variable (a count from a variable is not translated yet).
+// bound of a count from a variable.
 #[test]
 fn join_wait() {
     assert_eq!(
@@ -351,12 +351,8 @@ fn join_wait() {
     for (attrs, wait, expected) in [
         ("multi=parallel count=3", 3, vec![]),
         ("multi=parallel count=3", 4, vec![Code::JoinWait]),
-        ("multi=parallel count=n", 1, vec![Code::NotYet]),
-        (
-            "multi=parallel count=n",
-            2,
-            vec![Code::NotYet, Code::JoinWait],
-        ),
+        ("multi=parallel count=n", 1, vec![]),
+        ("multi=parallel count=n", 2, vec![Code::JoinWait]),
         ("multi=sequential count=3", 1, vec![Code::JoinWait]),
     ] {
         assert_eq!(
@@ -423,6 +419,11 @@ fn join_block() {
         codes(&[("main.statur", caller), ("p.statur", TWO_OF_THREE)]),
         [Code::JoinBlock]
     );
+    // in a branch of an inclusive block
+    let inclusive = "process p\ndata c: bool control\nstart s\nor x\nand f\nservice a\nservice b\n\
+                     and q [wait=1]\nservice d\nor j\nend e\n\
+                     s -> x\nx -[c]-> f\nx ==> d\nf -> a -> q\nf -> b -> q\nq -> j\nd -> j\nj -> e\n";
+    assert_eq!(codes(&[("p.statur", inclusive)]), [Code::OrBlock]);
     // a branch without a node, a nested `and` block and a cycle inside a branch are fine
     let fine = "process p\ndata n: int[0..3] control\nstart s\nand f\nand g\nservice a\nservice b\nand h\nxor m\n\
                 service inc [in=n out=n]\nxor back\nand q [wait=1]\nend e\n\
