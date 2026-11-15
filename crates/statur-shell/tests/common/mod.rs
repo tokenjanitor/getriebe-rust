@@ -30,6 +30,10 @@ impl Scratch {
         Scratch(dir)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub fn db(&self) -> PathBuf {
         self.0.join("statur.db")
     }

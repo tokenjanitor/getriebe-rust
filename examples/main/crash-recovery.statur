@@ -1,0 +1,25 @@
+// Draft. Main example 1: crash and recovery. The order is settled at the end of the payment period: it ships once the
+// payment has come back and the deadline has passed. A deadline that cuts a payment short and the handling of a
+// failed effect need boundary events, which come later; until then a failed payment or shipment leaves the order
+// stuck on the failed effect, and the engine reports it.
+process order_settlement
+
+data item: text                         // start data
+data total: int                         // start data
+data payment: text
+data parcel: text
+
+effects attempts=3 lease=PT1M
+
+start    placed     "Order placed"
+and      split      "Pay by the deadline"
+service  charge     "Request payment"   [handler=payment in=item,total out=payment]
+catch    deadline   timer "P7D"         // the payment deadline
+and      settle     "Settle at the deadline"
+service  ship       "Ship order"        [handler=shipment in=item,payment out=parcel]
+end      delivered  "Delivered"
+
+placed -> split
+split -> charge -> settle
+split -> deadline -> settle
+settle -> ship -> delivered
