@@ -58,6 +58,7 @@ quick() {
   # A fixed seed keeps this deterministic; every mutant is found with it on its small configuration. The mutants run
   # $SIM_JOBS at a time, each writing its output to a file of its own; the results are read in the order of the file.
   local dir; dir=$(mktemp -d)
+  trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
   while read -r name expected config; do
     [[ "$expected" == terminal ]] && continue
     while (( $(jobs -rp | wc -l) >= SIM_JOBS )); do sleep 0.2; done
@@ -72,6 +73,7 @@ quick() {
     echo "ok $name violates $expected"
   done < <(mutations)
   rm -rf "$dir"
+  trap - EXIT
 }
 
 apalache() {

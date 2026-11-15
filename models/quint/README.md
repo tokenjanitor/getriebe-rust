@@ -137,7 +137,7 @@ Invariants, checked in every reachable state:
 | `MessagesOnceInSenderOrder` | Each message reaches the receiver at most once, and the messages of one sender to one receiver arrive in the sender's order. | CONC-006, CONC-007 |
 | `TimerNotEarly` | A timer token is written only when the clock has reached the stored deadline. | TIME-001, TIME-002 |
 | `CompleteMeansQuiet` | A completed instance has no token outside its message places, no waiting catch and no open outbox entry, and nothing is committed to it afterwards, also no message. | FIRE-008, EXEC-007, STORE-011, STORE-012 |
-| `WithdrawTakesBack` | After a firing withdraws an inbox place, every entry of the instance created before it that answers into the place is closed, and no token answering such an entry enters the place later; only a withdraw of the place an entry answers into, after its creation, closes it as withdrawn. | NET-010, FIRE-012, STORE-010 |
+| `WithdrawTakesBack` | After a firing withdraws an inbox place, every entry of the instance created before it that answers into the place is closed, and no token answering such an entry enters the place later; only a withdraw of the place an entry answers into, after its creation, closes it as withdrawn, and such an entry has no answer. | NET-010, FIRE-012, STORE-010 |
 | `MessageAcceptedOnce` | An instance accepts each message id at most once, also across crashes. | STORE-012, EXEC-006 |
 | `OneMessageWaits` | At most one message of a name waits in its place. | EXEC-006, STORE-012 |
 | `MessageKeptUntilConsumed` | An accepted message stays in its place until a catch consumes it, also when the instance completes without it. | EXEC-006, EXEC-007, FIRE-008 |
@@ -181,6 +181,7 @@ of the timer are separate firings, so a timer token may still arrive and be cons
 the protocol around a gateway, not that only one branch wins (TRANS-014). Timers together with messages between
 instances, withdraw of effects with two shell workers, and messages from outside together with effects are covered
 only by simulation (the configuration `full` has everything) and by short Apalache runs.
+
 ## Mutations
 
 Each mutation in [mutations.txt](mutations.txt) enables one defect through the constant `BUGS`; the checks require the
@@ -268,17 +269,23 @@ table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios` | 22, 14 and 1 pass, all of them |
-| simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway` | no violation of `Safety` |
+| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios` | 22, 15 and 1 pass, all of them |
+| simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers` | no violation of `Safety` |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 25 min |
 | TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 24 min |
 | TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 50 min |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,029,120 distinct states, depth 34 |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 1,372,054 distinct states, depth 27; with `withdraw` 5.5 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 27, 24 s |
 | Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 71 s, 29 s, 103 s. `full` takes about 20 min for 4 steps and is not checked by default; 6 steps of `effects` take more than 10 min |
-| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 26 of 26 invariant mutants detected; the six terminal-state mutants need TLC |
-| mutants, TLC | as named in `mutations.txt` | 32 of 32 detected; counterexamples of 2 to 22 states; 22 min |
+| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 28 of 28 invariant mutants detected; the six terminal-state mutants need TLC |
+| mutants, TLC | as named in `mutations.txt` | 32 of 32 detected (all but `withdraw_closes_all` and `busy_answered_as_already`, which the simulator detects); counterexamples of 2 to 22 states; 22 min |
 | model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
+
+The rows of `effects`, `messages` and `mixed` come from the run before withdraw and messages from outside were added:
+in those configurations the new parts are switched off, so their behaviour is unchanged. The rows of `withdraw`,
+`gateway` and `timers` were measured before the last additions to `WithdrawTakesBack` and `InboxConsumedInCommitOrder`.
+The next weekly run of S2 checks everything on the current model.
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.

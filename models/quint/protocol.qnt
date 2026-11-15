@@ -1046,7 +1046,7 @@ module protocol {
   /// created before it that answers into the place is closed (answered before,
   /// or withdrawn), and no token that answers such an entry enters the place
   /// later. An entry is closed as withdrawn only by a withdraw of the place
-  /// it answers into, after its creation.
+  /// it answers into, after its creation, and then has no answer.
   val WithdrawTakesBack: bool = and {
     INSTANCES.forall(i => {
       val j = journalOf(i)
@@ -1063,6 +1063,8 @@ module protocol {
         }
       })
     }),
+    // An entry closed as withdrawn has no answer.
+    db.outbox.keys().forall(id => db.outbox.get(id).outcome == "withdrawn" implies answers(id) == Set()),
     // Only the entries that a withdraw names are closed as withdrawn.
     db.outbox.keys().forall(id => {
       val j = journalOf(id._1)
