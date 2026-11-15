@@ -459,7 +459,8 @@ impl Decoder<'_> {
             "false" => Value::Bool(false),
             t if t.starts_with('#') => {
                 let hex = &t[1..];
-                if hex.len() % 2 != 0 {
+                // Only ASCII hex digits, so that the slices below fall on character boundaries.
+                if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return self.fail();
                 }
                 let bytes: Option<Vec<u8>> = (0..hex.len())
@@ -732,6 +733,8 @@ mod tests {
             "(var x)",
             "(var  \"x\")",
             "(not true",
+            "#a\u{e9}a",
+            "#\u{e9}",
             "(not true))",
             "(= 1)",
             "(= 1 2 3)",

@@ -18,9 +18,8 @@
 //!
 //! **The crash points.** A crash point is a place in the run where the durable state can stand when the process
 //! dies: before and after every commit of the store (the deployment of the order process, a creation, a firing, a
-//! lease, an answering token), and, at
-//! every hand-over to the outside, before the receiver has recorded the call and after it has recorded it, before the
-//! reply leaves. A child process (this test binary, started again with the ignored child test as filter) counts the
+//! lease, an answering token), and, at every hand-over to the outside, before the receiver has recorded the call and
+//! after it has recorded it, before the reply leaves. A child process (this test binary, started again with the ignored child test as filter) counts the
 //! crash points it passes and logs each one to a synced file. Told to halt at point `n`, it stops there, and the parent
 //! kills it with SIGKILL (`Child::kill` on Unix). Every other thread that would change the durable state waits for the
 //! halted one: the store and the receiver at their next crash point, the time of the world until no commit or
@@ -34,8 +33,7 @@
 //! effect id, and the receiver has carried out each effect exactly once. The enumeration is complete because every
 //! commit passes through the store of the child ([`Gate`]), the deployment too, and every hand-over through the
 //! receiver (only the schema is created before, when the first child opens the store, before any process exists); it
-//! is stable
-//! because every killed run passes the same crash points as the run it repeats up to the kill.
+//! is stable because every killed run passes the same crash points as the run it repeats up to the kill.
 //!
 //! The attempt limit of the effects is 3: a crash after the lease of an attempt costs that attempt, and a run crashes
 //! at most twice. A third crash in the same effect would fail it, which is the defined outcome of an effect whose

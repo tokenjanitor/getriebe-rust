@@ -8,6 +8,9 @@
 //! of it in one transaction (`Store::deploy`): every process of the bundle becomes a new version of its name, numbered
 //! from 1, and a stored version never changes. The store does not compile; what it keeps is what it was given, and an
 //! instance runs on the net and the description of its process version for its whole life.
+//!
+//! The glossary's description of a deployed process includes the kinds of its inbox places; here they sit beside
+//! `driver::Description` in `Process::inbox`, since the firing step of the shell does not need them.
 
 use crate::driver::Description;
 use crate::store::{MAX_STORED, StoreError};

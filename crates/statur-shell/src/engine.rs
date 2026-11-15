@@ -8,8 +8,8 @@
 //! sends the replies into it, must never wait for the machine thread, which may be sending to the store thread.
 //!
 //! The engine serves the net and the description of one process version, which it reads from the store at its start;
-//! every instance in the store belongs to a version with that net and description. (Serving every stored version at
-//! once is planned.)
+//! every instance in the store belongs to a version with that net and description, and the start and every creation
+//! check that. (Serving every stored version at once is planned.)
 //!
 //! The effect worker's writes (leases, results, failure tokens) go to the store thread like the firings, and their
 //! replies come back as events. Attempts go to a pool of handler threads ([`crate::handler`]), whose reports and
@@ -41,9 +41,10 @@ use statur_core::net::{Net, Timestamp};
 use statur_store::driver::Description;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, Data, GroupStore, InstanceId, OutboxEntry, OutboxId, ProcessId, Reader,
-    Reply, StoreError, StoreHandle, StoreThread, Write,
+    Accepted, Answer, Data, Deployed, GroupStore, InstanceId, OutboxEntry, OutboxId, ProcessId,
+    Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
 };
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -110,6 +111,10 @@ pub struct Embedding {
 
 /// A running engine.
 pub struct Engine<S> {
+    /// The process version whose net and description the engine serves.
+    served: Arc<Deployed>,
+    /// A reading connection for the check of the process version of a creation.
+    reader: Mutex<Reader>,
     clock: Arc<dyn Clock>,
     events: Sender<Input>,
     handle: StoreHandle,
@@ -120,11 +125,12 @@ pub struct Engine<S> {
 
 impl<S: GroupStore + Send + 'static> Engine<S> {
     /// Starts an engine on `store` for the net and the description of process version `process`, which `reader`
-    /// reads from the store; every instance in the store must be of a version with that net and description.
-    /// `reader` is a reading connection to the same database; the firing workers get further ones from it. Before
-    /// anything runs, the instances and the outbox are scanned through `reader` (CONC-009, FIRE-006), so every open
-    /// timer is taken up again, and every leased effect watched. `clock` is the only source of time (TIME-001). The
-    /// effects go to the handlers of `embedding`, and every notice to its observer.
+    /// reads from the store; every instance in the store must be of a version with that net and description, else the
+    /// start fails with `WrongNet`. `reader` is a reading connection to the same database; the firing workers get
+    /// further ones from it. Before anything runs, the instances and the outbox are scanned through `reader`
+    /// (CONC-009, FIRE-006), so every open timer is taken up again, and every leased effect watched. `clock` is the
+    /// only source of time (TIME-001). The effects go to the handlers of `embedding`, and every notice to its
+    /// observer.
     pub fn start(
         store: S,
         mut reader: Reader,
@@ -136,7 +142,15 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         let deployed = reader.process(process)?;
         let net = Arc::clone(&deployed.net);
         let description = Arc::new(deployed.description().clone());
+        let mut checked = BTreeSet::from([process]);
+        for id in reader.instances()? {
+            let version = reader.load(id)?.process;
+            if checked.insert(version) && !serves(&deployed, &*reader.process(version)?) {
+                return Err(StoreError::WrongNet);
+            }
+        }
         let scan = read::scan(&mut reader, &net, &description, true)?;
+        let own = reader.another()?;
         // First of the threads: if a later start fails, dropping the pool ends them.
         let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
@@ -182,6 +196,8 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             .name("statur-shell".to_string())
             .spawn(move || driver.run(first, inputs))?;
         Ok(Engine {
+            served: deployed,
+            reader: Mutex::new(own),
             clock,
             events,
             handle,
@@ -194,9 +210,18 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 
 impl<S> Engine<S> {
     /// Creates an instance of process version `process` with the start data `data` (DATA-007), and wakes it. The
-    /// version must have the net and the description of the engine. Its start time is the time of the clock read for
-    /// the transaction (TIME-003). Returns its id after the commit.
+    /// version must have the net and the description of the engine, else the creation fails with `WrongNet`; an
+    /// unknown version fails with `NoProcess`. Its start time is the time of the clock read for the transaction
+    /// (TIME-003). Returns its id after the commit.
     pub fn create(&self, process: ProcessId, data: Data) -> Result<InstanceId, StoreError> {
+        let version = self
+            .reader
+            .lock()
+            .map_err(|_| StoreError::Stopped)?
+            .process(process)?;
+        if !serves(&self.served, &version) {
+            return Err(StoreError::WrongNet);
+        }
         let write = Write::Create {
             process,
             start: self.clock.now(),
@@ -286,6 +311,12 @@ impl<S> Engine<S> {
     fn closed(&self, entry: OutboxId) {
         let _ = self.events.send(Input::Event(Event::Closed(entry)));
     }
+}
+
+/// Whether the engine of process version `served` serves `other` too: both have the same net and description.
+fn serves(served: &Deployed, other: &Deployed) -> bool {
+    served.process.net == other.process.net
+        && served.process.description == other.process.description
 }
 
 /// The machine thread.

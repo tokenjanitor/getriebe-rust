@@ -1,7 +1,7 @@
 //! Differential tests: random sequences of store calls on random nets with random schemas run against the model store
 //! and the SQLite store; after every call both return the same result and hold the same process versions (each as it
-//! was deployed), instances, markings, instance data, journals and outbox entries. A second test injects a commit or sync error into one accepted write and checks
-//! both outcomes after a restart. The same sequences of writes run through the store thread, with and without group
+//! was deployed), instances, markings, instance data, journals and outbox entries. A second test injects a commit or
+//! sync error into one accepted write and checks both outcomes after a restart. The same sequences of writes run through the store thread, with and without group
 //! commit, and with a commit or sync error in a full group.
 
 mod common;
@@ -964,8 +964,6 @@ fn random_fire(
     }
 }
 
-/// Asserts that both stores hold the same instances and outbox entries, and that every instance passes the
-/// consistency check.
 /// Asserts that both stores hold the same process versions, each with the process that was deployed, and the same
 /// sources (TRANS-002, STORE-013). They change only with a deployment; the SQLite store loads them again after a
 /// reopen.
@@ -997,6 +995,8 @@ fn assert_same_processes(model: &mut ModelStore, sqlite: &mut SqliteStore, conte
     }
 }
 
+/// Asserts that both stores hold the same instances and outbox entries, and that every instance passes the
+/// consistency check.
 fn assert_same_state(
     description: &Description,
     model: &mut ModelStore,

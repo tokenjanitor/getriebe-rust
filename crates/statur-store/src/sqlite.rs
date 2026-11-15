@@ -1069,17 +1069,9 @@ fn create_in(
     start: Timestamp,
     data: &Data,
 ) -> Result<InstanceId, StoreError> {
-    // The id is the caller's, so the row must exist (see `Processes`).
-    let stored_process = to_stored(process).map_err(|_| StoreError::NoProcess(process))?;
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM process WHERE id = ?1)",
-        [stored_process],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        return Err(StoreError::NoProcess(process));
-    }
+    // `NoProcess` if the version does not exist; a version in `processes` is committed.
     let deployed = processes.get(conn, process)?;
+    let stored_process = to_stored(process)?;
     let (net, description) = (&*deployed.net, deployed.description());
     let marking = Marking::initial(net, &deployed.process.counts, start)?;
     check_stored(marking.next_id())?;

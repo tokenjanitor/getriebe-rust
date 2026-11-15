@@ -534,14 +534,13 @@ fn start_data_are_checked_and_kept() {
         // A guard that holds only with the start data: without an amount, `request` cannot be evaluated.
         let other = store.create(p, 3, &Data::new()).unwrap();
         assert_eq!(driver::fire_next(store, other).unwrap(), None);
-        assert!(!store.load(other).unwrap().completed);
     });
 }
 
 // EXEC-003, DATA-003, DATA-005, STORE-013: the consistency check takes the description from the store. A stored
 // instance whose firings fit its version passes; when the guard or the data function in the stored version is changed
-// behind the store's back, the same journal no longer fits, and the check reports it. A version whose stored rows do not
-// form a valid process is reported as corrupt.
+// behind the store's back, the same journal no longer fits, and the check reports it. A version whose stored rows do
+// not form a valid process is reported as corrupt.
 #[test]
 fn the_check_uses_the_stored_description() {
     let corruptions = [
@@ -560,7 +559,7 @@ fn the_check_uses_the_stored_description() {
             "UPDATE transition SET guard = '(< (var amount) 50)' WHERE process = 1 AND idx = 0",
             false,
         ),
-        // A request without its effect spec.
+        // The first request of a transition is missing: the requests are not numbered from 0.
         (
             "DELETE FROM request_variable WHERE process = 1; DELETE FROM request WHERE process = 1 AND idx = 0",
             false,

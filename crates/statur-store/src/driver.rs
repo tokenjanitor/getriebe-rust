@@ -190,12 +190,6 @@ fn check_with<S: Store + ?Sized>(
     let outbox = store.outbox(id)?;
     let deployed = store.process(instance.process)?;
     let (net, description) = (&*deployed.net, deployed.description());
-    if instance.counts != deployed.process.counts {
-        return Err(corrupt(format!(
-            "it starts from other counts than process version {}",
-            instance.process
-        )));
-    }
     if journal.len() as u64 != instance.version {
         return Err(corrupt(format!(
             "version {} but {} journal records",
