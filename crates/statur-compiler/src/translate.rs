@@ -1,7 +1,7 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
 //! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
 //! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`;
-//! multi-instance nodes with a fixed count, TRANS-028, TRANS-029, DATA-008, in `multi`): per process a net with its
+//! multi-instance nodes, TRANS-028 to TRANS-030, DATA-008, in `multi`): per process a net with its
 //! initial counts, its capacities and its description (EXEC-001), the kind of every inbox place, and the origin of every
 //! place and transition. The result is a bundle of the store
 //! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
@@ -33,8 +33,8 @@
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
 //! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
 //! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
-//! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), the places of copy `k` under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of copy `k` under `m.k.` |
-//! | `[multi=sequential …]` on `m` | `m.k.in` for `k` = 1, `m.k.out` for `k` < *K*, the places of copy `k` under `m.k.` | `m.entry`, the transitions of copy `k` under `m.k.` |
+//! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), the places of copy `k` under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of copy `k` under `m.k.`, `m.k.skip` (count from a variable) |
+//! | `[multi=sequential …]` on `m` | `m.k.in` for `k` = 1, `m.k.out` for `k` < *K*, the places of copy `k` under `m.k.` | `m.entry`, the transitions of copy `k` under `m.k.`, `m.k.skip` (count from a variable) |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
 //! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
@@ -536,7 +536,7 @@ impl<'a> Builder<'a> {
                 }
             };
             // TRANS-028, TRANS-029: the node is a split or chain of copies of its body.
-            if let Some(m) = multi::multi(n) {
+            if let Some(m) = multi::multi(n, &sc.process.data) {
                 let join = multi::Behind {
                     gate: joins.gate(i),
                     counters: joins.after(i).copied(),

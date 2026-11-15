@@ -312,7 +312,8 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   token in the `skip` counter of the join (TRANS-031). The variables of a skipped copy stay unset. The join of a
   parallel node thus gets one arrival from each of the *K* copies, *n* real ones and *K* − *n* skipped ones, and for
   *n* = 0 (possible if *lo* = 0) it fires at once. A copy with *k* ≤ *lo* has no guard and no skip transition
-  (TRANS-033).
+  (TRANS-033). While copy *k* runs, `m.count` is at least *k*, so the sets of an inclusive split in the copy
+  (TRANS-025) are counted over the values of `count` from the larger of *k* and *lo* to *K*.
 - **TRANS-031** A partial join *q* with `wait=w` (LANG-020) of width *m* has the places `q.gate` (capacity 1), `q.real`
   (*m*), `q.late` (*m* − *w*) and, if copies can be skipped, `q.skip` (*m* − *lo*). The transition that opens the block,
   the split of the `and` block or of the multi-instance node, puts a token in `q.gate`. Each branch puts one token in

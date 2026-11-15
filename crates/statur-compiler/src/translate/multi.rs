@@ -1,5 +1,5 @@
-//! Multi-instance nodes with a fixed count (TRANS-028, TRANS-029, DATA-008, DATA-009): *K* copies of the body, each
-//! the scheme of a task (TRANS-009), call activity (TRANS-016) or sub-process (TRANS-015) under its own names.
+//! Multi-instance nodes (TRANS-028 to TRANS-030, DATA-008, DATA-009): *K* copies of the body, each the scheme of a
+//! task (TRANS-009), call activity (TRANS-016) or sub-process (TRANS-015) under its own names.
 //!
 //! Copy *k* of node `m` names its places, transitions and variables under `m.k.`: a task copy has `m.k.busy`,
 //! `m.k.start` and so on, a call copy `m.k.entry`, `m.k.exit`, `m.k.return` and the called process under `m.k.`, a
@@ -16,6 +16,14 @@
 //!   of the node. There is no join.
 //!
 //! The entry of copy *k* (the start of a task, the entry of a call or sub-process) also writes `m.k.index`.
+//!
+//! - **Count from a variable** (TRANS-030): *K* is the upper bound of the range of the variable *v*, and the split or
+//!   entry copies *v* into `m.count`, so that a later write of *v* changes nothing. A copy *k* above the lower bound
+//!   *lo* starts only under the guard `m.count >= k`; otherwise `m.k.skip` (guard `m.count < k`) takes its incoming
+//!   token and produces what the end of the copy would: a token in `m.k.out`, the outgoing token of the node for the
+//!   last copy of a chain, or a token in the `skip` counter of a partial join behind the node. Copies up to *lo* have
+//!   neither (TRANS-033). In copy *k*, `count` is at least *k*, and the sets of an inclusive split in the copy are
+//!   counted over that (TRANS-025).
 
 use std::collections::HashMap;
 
@@ -53,10 +61,14 @@ impl Builder<'_> {
         // The split or entry writes the count and unsets every variable of the copies, nested ones too (DATA-008).
         let mut own = Vec::new();
         node_copy_vars(n, &sc.process.data, &sc.prefix, &mut own);
-        let mut data = vec![Assignment::set(
-            &count,
-            store_expr::Expr::Lit(DataValue::Int(i64::from(m.copies))),
-        )];
+        // TRANS-030: a count from a variable is copied, so that every copy decides on the same *n*.
+        let mut data = vec![match &m.var {
+            Some(v) => Assignment::copy(&count, &sc.var(&v.name)),
+            None => Assignment::set(
+                &count,
+                store_expr::Expr::Lit(DataValue::Int(i64::from(m.copies))),
+            ),
+        }];
         data.extend(
             own.iter()
                 .filter(|d| d.name != count)
@@ -92,14 +104,46 @@ impl Builder<'_> {
                 (Order::Parallel, Some(c)) => vec![c.real],
                 _ => vec![self.node_place(sc, n, &format!("{k}.out"), None)],
             };
-            let implicit = implicit(sc.process, n);
+            // In copy k, `count` is at least k (TRANS-030), which the sets of an inclusive split in it are counted over.
+            let mut implicit = implicit(sc.process, n);
+            if let Some(c) = implicit.iter_mut().find(|d| d.name == "count") {
+                c.ty = m.count_in(k);
+            }
             let copy = CopyOf {
                 prefix: sc.name(&format!("{}.{k}.", n.id)),
                 count: count.clone(),
                 body: body.clone(),
                 implicit,
             };
+            // TRANS-030, TRANS-033: a copy above the lower bound runs while `m.count >= k`, and is skipped otherwise;
+            // the skip comes before the body, so that it keeps its name.
+            let skipped = k > m.lo;
+            if skipped {
+                let to =
+                    match (m.order, join.counters) {
+                        (Order::Parallel, Some(c)) => {
+                            vec![c.skip.expect(
+                                "a partial join behind skippable copies has a skip counter",
+                            )]
+                        }
+                        _ => exit.clone(),
+                    };
+                let t = self.transition(sc, n, &[&k.to_string(), "skip"], vec![input], to);
+                t.spec.guard = Some(compare(store_expr::Op::Lt, &count, k));
+            }
+            let first = self.transitions.len();
             self.copy(sc, n, k, copy, input, &exit);
+            if skipped {
+                let guard = compare(store_expr::Op::Ge, &count, k);
+                for t in &mut self.transitions[first..] {
+                    if t.pre.contains(&input) {
+                        t.spec.guard = Some(match t.spec.guard.take() {
+                            Some(g) => store_expr::and(guard.clone(), g),
+                            None => guard.clone(),
+                        });
+                    }
+                }
+            }
             if m.order == Order::Sequential {
                 entry = exit[0];
             }
@@ -109,7 +153,18 @@ impl Builder<'_> {
             self.transition(sc, n, &["join"], ends, outs.to_vec());
         }
     }
+}
 
+/// The guard `count <op> k`.
+fn compare(op: store_expr::Op, count: &str, k: u32) -> store_expr::Expr {
+    store_expr::Expr::Binary(
+        op,
+        Box::new(store_expr::Expr::Var(count.to_string())),
+        Box::new(store_expr::Expr::Lit(DataValue::Int(i64::from(k)))),
+    )
+}
+
+impl Builder<'_> {
     /// Copy `k` of the body of node `n`, from place `input` to the places `exit`.
     fn copy(&mut self, sc: &Scope, n: &Node, k: u32, copy: CopyOf, input: usize, exit: &[usize]) {
         let (places, transitions) = (self.places.len(), self.transitions.len());
