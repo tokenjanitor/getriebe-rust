@@ -15,16 +15,17 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
   in commit order; messages of one sender to one instance arrive in the sender's order. No global order, no order between
   instances or between different senders.
 - **CONC-008** External work is handed out with a lease. An expired lease re-issues the work with the same effect id.
-  The attempt limit and the lease duration come from the request, or from the configuration of the shell where the
-  request names none, and are stored in the outbox entry when it is created. A handler that reports an error ends its
-  attempt early: if the attempt is still current, the shell treats its lease as expired. After the last attempt expires,
-  a failure token enters the instance.
+  The attempt limit and the lease duration come from the request and are stored in the outbox entry when it is created;
+  the shell has no defaults for them. A handler that reports an error ends its attempt early: if the attempt is still
+  current, the shell treats its lease as expired. After the last attempt expires, a failure token enters the instance.
 - **CONC-009** Every change that can enable a transition of an instance (an inbox token, the closing of an outbox
   entry) sets the ready hint of the instance. A worker that finds nothing to fire clears the hint first and then reads
   the instance again. At start the shell scans all instances and all open outbox entries.
 - **CONC-010** An attempt is handed to its handler right after its lease has committed, and well within the lease: if
   less than a configured margin of the lease is left when the shell would hand it out, it lets the lease expire
-  instead.
+  instead. The last attempt is the exception: it is always handed out, however little of its lease is left, even none,
+  so that every effect is executed at least once (FIRE-006). Only a crash, a store error or a shutdown between its
+  lease and its hand-out keeps it from its handler.
 
 ## Time
 

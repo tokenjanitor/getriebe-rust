@@ -40,9 +40,10 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   may have kept it from completing. The periodic scan that ADR 0004 adds as a safety net is deliberately
   not modelled: the hint protocol and the scan at restart must suffice on their own.
 - **Leases** live at the outbox entry (attempt number, expiry). Writing a lease is a store transaction that updates the
-  entry without changing the instance version; handing the attempt to an external worker is a separate, later step
-  that takes less than a lease (the clock waits for it). External workers run outside the engine, survive its crashes,
-  may hang, and may report late or twice.
+  entry without changing the instance version; handing the attempt to an external worker is a separate, later step,
+  and the clock may move on in between. The shell may hold an attempt back instead of handing it out once time has
+  passed since its lease was written, except the last attempt (CONC-010). External workers run outside the engine,
+  survive its crashes, may hang, and may report late or twice.
 - **Results** are written by one transaction of the owning instance that adds the token and closes the entry, only for
   an open entry and the current attempt. After the last expired attempt a failure token is written instead, into
   the same inbox place (the specification gives it a failure place of its own, FIRE-011; for these guarantees the
@@ -60,8 +61,8 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   hand-off to the outside. A crash loses all volatile state (computed firings, ready hints, watched leases, leases not
   yet handed out, pending closes); the restart scans the outbox and the instances. A commit or sync error
   has an unknown outcome (the transaction is durable or lost) and stops the engine until the restart (STORE-005).
-- **Ghost state** (not part of the system) records every committed journal record, the replies and the attempts handed
-  to external workers.
+- **Ghost state** (not part of the system) records every committed journal record, the replies, the attempts handed
+  to external workers and the effects whose last attempt a crash or a store error kept from its hand-out.
 
 Requirements on the shell that the model assumes and that its tests must cover:
 
@@ -69,14 +70,17 @@ Requirements on the shell that the model assumes and that its tests must cover:
   stops replies at once; in the model the halt and the reply check are one step.
 - Writing a lease is a conditional update on the current attempt number, so a restart scan and a running issuer cannot
   both hand out the same attempt; in the model the read and the write are one step.
-- An attempt is handed to a worker well within its lease.
+- An attempt is handed to a worker well within its lease, except the last attempt.
 
 The shell meets the last one as CONC-010 says: if less than a margin of the lease is left when it would hand an attempt
-out, it lets the lease expire instead. The model lets no time pass between a durable lease and its hand-out (the guard
-on `tick`), so it never holds an attempt back. In the shell, a machine thread that lags by more than the margin at
-every attempt lets an effect fail without a hand-out and without a crash, which `EffectHandedOutBeforeFailure`
-excludes. The two statements meet here: FIRE-006 asks that every entry is executed at least once, CONC-010 that a late
-attempt is not handed out. FIRE-006 stays open until this is decided.
+out, it lets the lease expire instead, except for the last attempt, which it always hands out. The model lets time pass
+between a durable lease and its hand-out and lets the shell hold back any attempt but the last once the clock has
+moved since its lease was written (`holdBack`); a shell with any margin holds back no more often. The shell decides when
+it takes the reply to the lease, before it watches the expiry, so in the model a lease expires only after its attempt
+was handed out or held back. A machine thread that lags by more than the margin at every attempt thus still hands out
+the last attempt, and `EffectHandedOutBeforeFailure` (FIRE-006) holds. What can still keep an effect from every worker
+is a crash or a store error between the lease of the last attempt and its hand-out: the restart only watches that lease
+(scenario `heldBackThenCrashTest`). A shutdown of the shell is a crash to the model.
 
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances, message start,
@@ -94,7 +98,7 @@ Invariants, checked in every reachable state:
 | `NoReplyAfterStoreError` | No reply and no dispatch between a store error and the restart. | STORE-005 |
 | `ReplayEqualsMarking` | Replaying the durable journal from the initial marking yields the marking. | FIRE-002, FIRE-004 |
 | `OutboxEntryRecoverable` | No durable outbox entry is orphaned: an open effect has no lease yet, or the shell watches its lease; a closed entry has arrived where it belongs. | FIRE-006 |
-| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless crashes and store errors lost every attempt. | FIRE-006, CONC-010 |
+| `EffectHandedOutBeforeFailure` | An effect fails only after at least one attempt reached a worker, unless a crash or a store error came between the lease of its last attempt and its hand-out. | FIRE-006, CONC-010 |
 | `EffectIdStable` | Every effect id comes from exactly one firing, and every attempt uses that id. | FIRE-007, FIRE-009, CONC-008 |
 | `AtMostOneResultPerEffect` | At most one result or failure token per effect, from the attempt that was current when it was accepted. | FIRE-007, STORE-010 |
 | `AttemptsBounded` | No effect is handed out more than `MAX_ATTEMPTS` times. | CONC-008 |
@@ -158,7 +162,7 @@ named property to fail.
 | `close_before_deliver` | the sender entry is closed before the message is written | `OutboxEntryRecoverable` |
 | `no_dedup` | duplicate messages are accepted again | `MessagesOnceInSenderOrder` |
 | `no_order_check` | messages accepted ahead of their sequence number | `MessagesOnceInSenderOrder` |
-| `slow_dispatch` | time passes before a written lease is handed out, so every attempt can expire unused | `EffectHandedOutBeforeFailure` |
+| `hold_back_last` | the last attempt is held back like the others, so every attempt can expire unused | `EffectHandedOutBeforeFailure` |
 | `close_without_hint` | closing a delivered message does not wake the sender, which then never completes | terminal state |
 | `no_restart_scan` | the restart relies on ready hints and does not scan the instances (wake-up race) | terminal state |
 | `check_then_clear` | a worker reads the instance and clears its hint afterwards (lost wake-up) | terminal state |
@@ -169,11 +173,14 @@ named property to fail.
 ## Scenarios
 
 [scenarios.qnt](scenarios.qnt) holds fixed runs for known failure patterns, several after the races that the
-[Belay](https://github.com/b-erdem/belay/tree/main/verify) workflow engine models in TLA+: the happy path; a
-crash between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is
-handed out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a version conflict between two shell workers; a message delivered
-twice after a crash; two messages of one sender delivered in reverse order; a message sent after a timer, numbered per receiver; a wake-up race in which the ready hint is
-lost; a store error with either outcome; a timer that fires once and not early.
+[Belay](https://github.com/b-erdem/belay/tree/main/verify) workflow engine models in TLA+: the happy path; a crash
+between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is handed
+out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a machine
+thread that lags behind at every attempt, so only the last attempt is handed out, and that attempt cannot be held back;
+a held-back attempt followed by a crash before the hand-out of the last attempt, so the effect fails without a hand-out;
+a version conflict between two shell workers; a message delivered twice after a crash; two messages of one sender
+delivered in reverse order; a message sent after a timer, numbered per receiver; a wake-up race in which the ready hint
+is lost; a store error with either outcome; a timer that fires once and not early.
 
 ## Running the checks
 
@@ -192,16 +199,16 @@ for Apalache and TLC; the scripts also use python3, curl, unzip and shasum or sh
 
 ## Results
 
-Checked on 2026-11-13 with Quint 0.33.1, Apalache 0.62.4 and TLC 1.7.4 (12-core Apple M3 Pro, Java 21). Update the
+Checked on 2026-11-15 (Apalache row: 2026-11-13) with Quint 0.33.1, Apalache 0.62.4 and TLC 1.7.4 (12-core Apple M3 Pro, Java 21). Update the
 table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios` | 19 of 19 pass |
+| scenarios (`quint test`) | `scenarios` | 22 of 22 pass |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed` | no violation of `Safety` |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 10,350,576 distinct states, depth 39, 21 min |
-| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 25 min |
-| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 81,518,530 distinct states, depth 49, 40 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 25 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 24 min |
+| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 50 min |
 | Apalache, bounded | `effects` and `full`, 4 steps | no violation of `Safety`, 3 min; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 19 of 19 invariant mutants detected; the four terminal-state mutants need TLC |
 | mutants, TLC | as named in `mutations.txt` | 23 of 23 detected; counterexamples of 2 to 22 states |
