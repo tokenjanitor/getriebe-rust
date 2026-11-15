@@ -312,8 +312,7 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   token in the `skip` counter of the join (TRANS-031). The variables of a skipped copy stay unset. The join of a
   parallel node thus gets one arrival from each of the *K* copies, *n* real ones and *K* − *n* skipped ones, and for
   *n* = 0 (possible if *lo* = 0) it fires at once. A copy with *k* ≤ *lo* has no guard and no skip transition
-  (TRANS-033). While copy *k* runs, `m.count` is at least *k*, so the sets of an inclusive split in the copy
-  (TRANS-025) are counted over the values of `count` from the larger of *k* and *lo* to *K*.
+  (TRANS-033).
 - **TRANS-031** A partial join *q* with `wait=w` (LANG-020) of width *m* has the places `q.gate` (capacity 1), `q.real`
   (*m*), `q.late` (*m* − *w*) and, if copies can be skipped, `q.skip` (*m* − *lo*). The transition that opens the block,
   the split of the `and` block or of the multi-instance node, puts a token in `q.gate`. Each branch puts one token in
@@ -337,10 +336,13 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   LANG-019) and *m* − *w* for `late`.
 - **TRANS-033** The translation produces no transition that is dead by its own construction: no guard and no skip
   transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
-  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
-  that no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the
-  split cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
+  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges that
+  no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the split
+  cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
   (TRANS-026), and no empty case of a split or join outside a branch. What the model check reports as dead
-  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model.
+  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model, with one exception: the
+  copies of a multi-instance node with a count from a variable have the same body, and copy *k* runs only with `count`
+  at least *k* (TRANS-030), so a gateway in the body whose condition reads `count` can have a transition that never
+  fires in some copies and does in others; the translation does not specialize the body per copy.
 
 `over` and `item`, the multi-instance over a list, are rejected by the compiler for now (LANG-011).

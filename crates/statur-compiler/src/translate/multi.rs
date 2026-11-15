@@ -22,8 +22,7 @@
 //!   *lo* starts only under the guard `m.count >= k`; otherwise `m.k.skip` (guard `m.count < k`) takes its incoming
 //!   token and produces what the end of the copy would: a token in `m.k.out`, the outgoing token of the node for the
 //!   last copy of a chain, or a token in the `skip` counter of a partial join behind the node. Copies up to *lo* have
-//!   neither (TRANS-033). In copy *k*, `count` is at least *k*, and the sets of an inclusive split in the copy are
-//!   counted over that (TRANS-025).
+//!   neither (TRANS-033). The body is the same in every copy: a condition over `count` in it is not decided per copy.
 
 use std::collections::HashMap;
 
@@ -104,11 +103,7 @@ impl Builder<'_> {
                 (Order::Parallel, Some(c)) => vec![c.real],
                 _ => vec![self.node_place(sc, n, &format!("{k}.out"), None)],
             };
-            // In copy k, `count` is at least k (TRANS-030), which the sets of an inclusive split in it are counted over.
-            let mut implicit = implicit(sc.process, n);
-            if let Some(c) = implicit.iter_mut().find(|d| d.name == "count") {
-                c.ty = m.count_in(k);
-            }
+            let implicit = implicit(sc.process, n);
             let copy = CopyOf {
                 prefix: sc.name(&format!("{}.{k}.", n.id)),
                 count: count.clone(),

@@ -39,9 +39,9 @@ pub(crate) struct Multi {
 }
 
 impl Multi {
-    /// The values that `count` takes in copy `k` while it runs: from the larger of *lo* and *k* to *K* (TRANS-030).
-    pub(crate) fn count_in(&self, k: u32) -> Type {
-        Type::Int(Some((i64::from(self.lo.max(k)), i64::from(self.copies))))
+    /// The values that `count` takes while some copy runs: *n* from the larger of 1 and *lo* to *K* (TRANS-030).
+    pub(crate) fn running(&self) -> (i64, i64) {
+        (i64::from(self.lo.max(1)), i64::from(self.copies))
     }
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn implicit(p: &Process, m: &Node) -> Vec<DataDecl> {
     let (index, count) = match multi(m, &p.data) {
         Some(spec) => (
             Type::Int(Some((1, i64::from(spec.copies)))),
-            spec.count_in(1),
+            Type::Int(Some(spec.running())),
         ),
         None => (Type::Int(None), Type::Int(None)),
     };
@@ -358,21 +358,65 @@ impl Checker<'_> {
                          {MAX_COPIES}.",
                         n.id
                     );
-                    let hint = "Give the count variable a range whose upper bound is from 1 to 16.";
+                    let hint = format!(
+                        "Give the count variable a range whose upper bound is from 1 to {MAX_COPIES}."
+                    );
                     self.report(p, n.line, Code::MultiSize, message, hint);
                 }
             }
             (ty, control) => {
-                let message = format!(
-                    "The count `{v}` of `{}` is {ty}{}, so the number of copies has no bound.",
-                    n.id,
-                    if control { "" } else { " without `control`" }
-                );
+                let message = match ty {
+                    Type::Int(Some(_)) if !control => format!(
+                        "The count `{v}` of `{}` is not marked `control`, so the model check could not follow \
+                         the number of copies.",
+                        n.id
+                    ),
+                    _ => format!(
+                        "The count `{v}` of `{}` is {ty}, not an int with a range, so the number of copies has \
+                         no bound.",
+                        n.id
+                    ),
+                };
                 let hint = format!(
                     "Declare the count as an int with a range marked control, for example `data {v}: int[1..5] \
                      control`; the upper bound is the number of copies the translation builds."
                 );
                 self.report(p, n.line, Code::MultiUnbounded, message, hint);
+            }
+        }
+    }
+
+    /// The multi-instance nodes of process `q`, the body of the copies of node `body`, whose count is `index` or `count`
+    /// shared with the copy (LANG-019, `E-MULTI-UNBOUNDED`); those in a body of `q` itself are reported by
+    /// [`Checker::count_variable`]. A process that is the body of several nodes is reported once.
+    fn shared_counts(&mut self, q: &Process, body: &str) {
+        for (k, around) in enclosing(q) {
+            let ([v], None) = (k.words("count"), around) else {
+                continue;
+            };
+            if k.attr("multi").is_none() || (v != "index" && v != "count") {
+                continue;
+            }
+            let message = format!(
+                "`count={v}` of `{}` names the {} of a copy of `{body}`, which process `{}` is the body of.",
+                k.id,
+                if v == "index" { "number" } else { "count" },
+                q.id
+            );
+            let hint = "Give the count as a whole number, or as a declared `control` variable with a range.";
+            let d = crate::diag::Diagnostic {
+                code: Code::MultiUnbounded,
+                file: q.file.clone(),
+                line: k.line,
+                message,
+                hint: hint.to_string(),
+            };
+            if !self
+                .diagnostics
+                .iter()
+                .any(|e| e.file == d.file && e.line == d.line && e.code == d.code)
+            {
+                self.diagnostics.push(d);
             }
         }
     }
@@ -412,10 +456,12 @@ impl Checker<'_> {
                     self.report(p, n.line, Code::Attr, message, hint);
                 }
             }
+            // A called body shares `index` and `count` with the copy (DATA-008), so they are no count there either.
+            if n.id == m.id {
+                self.shared_counts(q, &n.id);
+            }
             let k_max = i64::from(spec.copies);
-            let Type::Int(Some((n_lo, _))) = spec.count_in(1) else {
-                unreachable!("the count of a copy is an int with a range")
-            };
+            let (n_lo, _) = spec.running();
             for (name, lo, hi) in [("index", 1, k_max), ("count", n_lo, k_max)] {
                 let given = n.words("in").iter().any(|v| v == name);
                 let shared = n.id == m.id;
@@ -463,7 +509,7 @@ impl Checker<'_> {
     /// a body writes it.
     pub(super) fn multi_out(&mut self, p: &Process) {
         let mut all_body: BTreeSet<String> = BTreeSet::new();
-        let mut reads: Vec<(String, u32)> = Vec::new();
+        let mut reads: Vec<Read> = Vec::new();
         let mut writes: HashSet<String> = HashSet::new();
         walk(
             p,
@@ -481,7 +527,12 @@ impl Checker<'_> {
             }
         }
         let mut reported = HashSet::new();
-        for (v, line) in reads {
+        for Read {
+            var: v,
+            line,
+            count,
+        } in reads
+        {
             if all_body.contains(&v) && !writes.contains(&v) && reported.insert((v.clone(), line)) {
                 let ids: Vec<&str> = owners
                     .iter()
@@ -492,13 +543,37 @@ impl Checker<'_> {
                     "`{v}` is read here, but only the copies of `{}` write it, each under its own name.",
                     ids.join("`, `")
                 );
-                let hint = format!(
-                    "Read the variable of one copy, for example `{}.1.{v}`, or write `{v}` outside the multi-instance \
-                     node.",
-                    ids.first().copied().unwrap_or("m")
-                );
+                let hint = if count {
+                    format!(
+                        "The split reads the count `{v}` before any copy runs; take a variable that is set before \
+                         the node starts."
+                    )
+                } else {
+                    format!(
+                        "Read the variable of one copy, for example `{}.1.{v}`, or write `{v}` outside the \
+                         multi-instance node.",
+                        ids.first().copied().unwrap_or("m")
+                    )
+                };
                 self.report(p, line, Code::MultiOut, message, hint);
             }
+        }
+    }
+}
+
+/// A plain read of variable `var` at `line`; `count` if it is the count that the split of a node reads.
+struct Read {
+    var: String,
+    line: u32,
+    count: bool,
+}
+
+impl Read {
+    fn new(var: &str, line: u32, count: bool) -> Read {
+        Read {
+            var: var.to_string(),
+            line,
+            count,
         }
     }
 }
@@ -510,7 +585,7 @@ fn walk(
     b: &Block,
     layers: &mut Vec<BTreeSet<String>>,
     all_body: &mut BTreeSet<String>,
-    reads: &mut Vec<(String, u32)>,
+    reads: &mut Vec<Read>,
     writes: &mut HashSet<String>,
 ) {
     let plain = |layers: &[BTreeSet<String>], v: &str| {
@@ -521,7 +596,7 @@ fn walk(
         if let Cond::When(c) = &e.cond {
             for v in expr::variables(c, &p.data) {
                 if plain(layers, v) {
-                    reads.push((v.to_string(), e.line));
+                    reads.push(Read::new(v, e.line, false));
                 }
             }
         }
@@ -534,7 +609,7 @@ fn walk(
             && !count.bytes().all(|b| b.is_ascii_digit())
             && plain(layers, count)
         {
-            reads.push((count.clone(), n.line));
+            reads.push(Read::new(count, n.line, true));
         }
         if own {
             let body = body_vars(n);
@@ -544,14 +619,14 @@ fn walk(
         for key in ["in", "key"] {
             for v in n.words(key) {
                 if plain(layers, v) {
-                    reads.push((v.clone(), n.line));
+                    reads.push(Read::new(v, n.line, false));
                 }
             }
         }
         if let Some(Value::Expr(c)) = n.attr("while") {
             for v in expr::variables(c, &p.data) {
                 if plain(layers, v) {
-                    reads.push((v.to_string(), n.line));
+                    reads.push(Read::new(v, n.line, false));
                 }
             }
         }

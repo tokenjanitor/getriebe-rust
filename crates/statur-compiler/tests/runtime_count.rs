@@ -507,10 +507,11 @@ fn a_partial_join_behind_a_count_from_a_variable_in_every_interleaving() {
     }
 }
 
-// TRANS-030, TRANS-025, DATA-008: in copy k, `count` is at least k, so an inclusive split in the body of copy 2 has no
-// transition for a set that needs `count` below 2 (TRANS-033), while copy 1 has it.
+// TRANS-030, TRANS-025, TRANS-033, DATA-008: every copy has the same body; an inclusive split over `count` is counted
+// over the values of `count` in all copies, so copy 2 has the transition for `count < 2` too, which never fires there
+// (the exception of TRANS-033). Each copy takes the branch its count allows.
 #[test]
-fn an_inclusive_split_in_a_copy_counts_over_the_count_of_that_copy() {
+fn an_inclusive_split_over_the_count_is_the_same_in_every_copy() {
     let text = "process p
 data n: int[1..2] control
 start s
@@ -529,10 +530,10 @@ end e
 s -> r -> e
 ";
     let process = bundle(&[("p.statur", text)]).processes.remove(0);
-    assert!(has_transition(&process, "r.1.x.a"));
-    assert!(has_transition(&process, "r.1.x.b"));
-    assert!(has_transition(&process, "r.2.x.a"));
-    assert!(!has_transition(&process, "r.2.x.b"));
+    for k in 1..=2 {
+        assert!(has_transition(&process, &format!("r.{k}.x.a")));
+        assert!(has_transition(&process, &format!("r.{k}.x.b")));
+    }
     for n in 1..=2 {
         let mut run = Run::new(&[("p.statur", text)], "p", &[("n", Value::Int(n))]);
         let i = run.run(done);
@@ -691,6 +692,24 @@ fn diagnostics_of_a_count_from_a_variable() {
              end oe\n  os -> inner -> oe\nend e\ns -> outer -> e\n"
         );
         assert_eq!(codes(&[("p.statur", &text)]), [Code::MultiUnbounded], "{v}");
+    }
+    // a called process that is the body shares them with the copy; called from outside a body, they are its own
+    for (v, body, expected) in [
+        ("index", true, vec![Code::MultiUnbounded]),
+        ("count", true, vec![Code::MultiUnbounded]),
+        ("index", false, vec![]),
+    ] {
+        let callee = format!(
+            "process q\ndata index: int[1..2] control\ndata count: int[2..2] control\nstart s\n\
+             service a [multi=parallel count={v}]\nend e\ns -> a -> e\n"
+        );
+        let attrs = if body { " multi=parallel count=2" } else { "" };
+        let caller = format!("process p\nstart s\ncall r [process=q{attrs}]\nend e\ns -> r -> e\n");
+        assert_eq!(
+            codes(&[("p.statur", &caller), ("q.statur", &callee)]),
+            expected,
+            "{v} {body}"
+        );
     }
     // outside every body they are declared variables like any other
     assert_eq!(
