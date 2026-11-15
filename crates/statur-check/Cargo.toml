@@ -11,5 +11,8 @@ publish.workspace = true
 statur-core = { path = "../statur-core" }
 statur-store = { path = "../statur-store" }
 
+[dev-dependencies]
+statur-compiler = { path = "../statur-compiler" }
+
 [lints]
 workspace = true
