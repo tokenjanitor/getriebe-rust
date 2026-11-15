@@ -1,0 +1,22 @@
+// Draft. Main example 4, corrected: the branches of the exclusive split meet in an exclusive merge, which takes the
+// token of whichever branch was chosen. The model check finds no flaw.
+process order_release_corrected
+
+data total: int
+data large: bool control
+
+start    placed     "Order placed"
+user     check      "Check order"          [in=total out=large]
+xor      route      "Large order?"
+user     approve    "Approve large order"
+service  pack       "Pack order"
+xor      join       "Either done"
+service  ship       "Ship order"
+end      shipped    "Shipped"
+
+placed -> check -> route
+route -[large]-> approve
+route ==> pack
+approve -> join
+pack -> join
+join -> ship -> shipped

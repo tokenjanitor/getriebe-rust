@@ -1,0 +1,24 @@
+// Draft. Main example 4: a flawed model. A large order needs a release before it is packed, a small one does not. The
+// exclusive split sends a token down one branch only, but the parallel join waits for both: an instance of this
+// process stays at the join for ever. The compiler accepts the model, since every edge and node is well formed; the
+// model check finds the run that gets stuck. The corrected model is `corrected-release.statur`.
+process order_release
+
+data total: int
+data large: bool control
+
+start    placed     "Order placed"
+user     check      "Check order"          [in=total out=large]
+xor      route      "Large order?"
+user     approve    "Approve large order"
+service  pack       "Pack order"
+and      join       "Both done"            // Flaw: only one branch brings a token
+service  ship       "Ship order"
+end      shipped    "Shipped"
+
+placed -> check -> route
+route -[large]-> approve
+route ==> pack
+approve -> join
+pack -> join
+join -> ship -> shipped

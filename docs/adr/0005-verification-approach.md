@@ -44,6 +44,12 @@ Each item is assumed, not proven:
 
 The shell is not in the trusted base; it is tested.
 
+The model check of a process model ([ADR 0011](0011-model-check-by-explicit-state-exploration.md)) is not proven either.
+A verdict *holds* of a model rests on the completeness of its explorer, which is tested: every counterexample is
+replayed through the reference stepper, an independent reachability checker agrees with the explorer on small nets, and
+a catalogue of known flaws names the expected findings. A finding is thus confirmed by the stepper; an absence of
+findings is only as good as the explorer.
+
 ## Consequences
 
 - The net core is a separate crate without I/O, inside the Rust subset that Verus supports (no `async`, limited

@@ -14,6 +14,7 @@ its status and where the proof or test lives.
 | [concurrency.md](concurrency.md) | `CONC`, `TIME`: serialization, scheduling, messaging, ordering, time |
 | [execution.md](execution.md) | `EXEC`: how an instance of a deployed process runs, as one transition system |
 | [translation.md](translation.md) | `TRANS`: process models to nets, deployment, translation schemes |
+| [soundness.md](soundness.md) | `SOUND`: the model check: properties, verdicts, policy, counterexamples |
 | [notation.md](notation.md) | `LANG`: the text notation for process models |
 
 Status values: **proven** (machine-checked proof), **checked** (model or state-space check), **tested**, **assumed**

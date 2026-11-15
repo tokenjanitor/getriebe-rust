@@ -177,9 +177,17 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
+| `E-SOUND-STUCK` | model check: a reachable state from which completion is not reachable, with a shortest run | SOUND-005 |
+| `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than the bound, with a shortest run | SOUND-006 |
+| `W-SOUND-DEAD` | model check: a transition that no run fires | SOUND-007 |
+| `I-SOUND-UNKNOWN` | model check: the budget was reached before a property was decided | SOUND-008 |
+| `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
 
 `E-OR-CYCLE`, `E-ERROR-NOCATCH`, `E-JOIN-WAIT` and `E-BOUNDARY-HOST` belong to constructs of later milestones and are
 reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A model may produce
 several diagnostics in one run.
 
-A verifier counterexample is a trace of node ids in this notation.
+The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
+the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or
+information); the policy of the caller decides what happens with it (SOUND-010). A counterexample of the model check is
+a trace of node ids in this notation, each with its file and line (SOUND-011).
