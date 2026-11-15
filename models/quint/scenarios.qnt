@@ -346,7 +346,7 @@ module workflowScenarios {
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
-    MAX_TIMERS = 1,
+    MAX_TIMERS = 2,
     DEADLINES = Set(2),
     MAX_ATTEMPTS = 2,
     LEASE = 1,
@@ -456,6 +456,25 @@ module workflowScenarios {
       .then(fire("a", "complete", ""))
       .expect(env.now > db.outbox.get(a0).leaseUntil)
       .then(expire(a0).fail())
+
+  /// W6. A timer set after a withdraw of its place answers as usual, and its
+  ///     token is the next one consumed there.
+  run timerAfterWithdrawTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(timerFire(a0))
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "timer", ""))
+      .then(timerFire(("a", 1)))
+      .then(fire("a", "consume", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        db.outbox.get(("a", 1)).outcome == "fired",
+        journalOf("a").select(r => r.kind == "consume")[0].token.src == ("a", 1),
+      })
 
   /// M1. A message that comes before its catch waits in its place until the
   ///     catch consumes it.

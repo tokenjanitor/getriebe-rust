@@ -337,7 +337,10 @@ module protocol {
   def withdrawEntries(i: str, p: str): Id -> Entry =
     db.outbox.keys().mapBy(id => {
       val e = db.outbox.get(id)
-      if (e.owner == i and e.open and answerPlace(e) == p) { ...e, open: false, outcome: "withdrawn" } else e
+      // Defect withdraw_closes_all: every open entry of the instance is closed.
+      if (e.owner == i and e.open and (answerPlace(e) == p or bug("withdraw_closes_all")))
+        { ...e, open: false, outcome: "withdrawn" }
+      else e
     })
 
   def nReports(k: (Id, int)): int =
@@ -749,6 +752,8 @@ module protocol {
     val s = instOf(i)
     if (s.m.done and not(bug("message_after_complete"))) "complete"
     else if (accepted(i, mid) and not(bug("no_message_dedup"))) "already"
+    // Defect busy_answered_as_already: a busy place is answered as already accepted.
+    else if (s.m.inbox.get(n).length() > 0 and bug("busy_answered_as_already")) "already"
     else if (s.m.inbox.get(n).length() > 0 and not(bug("no_busy_check"))) "busy"
     else "accepted"
   }
@@ -990,11 +995,19 @@ module protocol {
   }
 
   /// CONC-007: the tokens of each inbox place are consumed in commit order.
+  /// Replaying the journal of a place as a queue of token ids, every firing
+  /// that consumes from it takes the head; a withdraw empties the queue
+  /// (NET-010).
   val InboxConsumedInCommitOrder: bool = INSTANCES.forall(i => PLACES.forall(p => {
-    val written = journalOf(i).select(r => r.kind == "inbox" and r.place == p)
-    val consumed = journalOf(i).select(r => (r.kind == "consume" or r.kind == "catch") and r.place == p)
-    consumed.length() <= written.length()
-      and consumed.indices().forall(k => consumed[k].token.tid == written[k].token.tid)
+    val res = journalOf(i).select(r => r.place == p).foldl((List(), true), (acc, r) => {
+      val q = acc._1
+      if (r.kind == "inbox") (q.append(r.token.tid), acc._2)
+      else if (r.kind == "consume" or r.kind == "catch")
+        (if (q.length() > 0) q.tail() else q, acc._2 and q.length() > 0 and q.head() == r.token.tid)
+      else if (r.kind == "withdraw") (List(), acc._2)
+      else acc
+    })
+    res._2
   }))
 
   /// CONC-006, CONC-007: each message reaches the receiver at most once, and
@@ -1032,7 +1045,8 @@ module protocol {
   /// a firing of instance `i` withdraws an inbox place, every entry of `i`
   /// created before it that answers into the place is closed (answered before,
   /// or withdrawn), and no token that answers such an entry enters the place
-  /// later. An entry closed as withdrawn has no answer at all.
+  /// later. An entry is closed as withdrawn only by a withdraw of the place
+  /// it answers into, after its creation.
   val WithdrawTakesBack: bool = and {
     INSTANCES.forall(i => {
       val j = journalOf(i)
@@ -1049,7 +1063,12 @@ module protocol {
         }
       })
     }),
-    db.outbox.keys().forall(id => db.outbox.get(id).outcome == "withdrawn" implies answers(id) == Set()),
+    // Only the entries that a withdraw names are closed as withdrawn.
+    db.outbox.keys().forall(id => {
+      val j = journalOf(id._1)
+      db.outbox.get(id).outcome == "withdrawn" implies j.indices().exists(k =>
+        j[k].kind == "withdraw" and j[k].place == answerPlace(db.outbox.get(id)) and id._2 < entriesBefore(id._1, k))
+    }),
   }
 
   def externalRecs(i: str): List[JournalRecord] = inboxRecs(i).select(r => r.token.kind == "external")
@@ -1074,11 +1093,12 @@ module protocol {
         or journalOf(i).select(x => x.kind == "catch" and x.token.tid == r.token.tid).length() == 1))
   })
 
-  /// STORE-012, STORE-004: the answers to a sender are true. Accepted and
-  /// already accepted name a message that the instance holds in its durable
-  /// journal; complete names a complete instance.
+  /// STORE-012: the answers to a sender are true. Accepted and already
+  /// accepted name a message id that the instance holds in its durable
+  /// journal (ids are unique per instance, not per name); complete names a
+  /// complete instance.
   val MessageAnswersTrue: bool = ghost.answered.forall(a => {
-    val held = externalRecs(a._1).select(r => r.token.mid == a._3 and r.place == a._2).length() == 1
+    val held = externalRecs(a._1).select(r => r.token.mid == a._3).length() == 1
     if (a._4 == "accepted" or a._4 == "already") held
     else if (a._4 == "complete") db.store.get(a._1).m.done
     else true

@@ -36,11 +36,11 @@ names is checked in review.
 | FIRE-009 | firing.md | tested | crates/statur-store/src/store.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/crash_recovery.rs, crates/statur-store/tests/data.rs |
 | FIRE-011 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, crates/statur-store/tests/data.rs, crates/statur-shell/tests/guards.rs |
-| FIRE-012 | firing.md | open | models/quint/protocol.qnt::WithdrawTakesBack |
+| FIRE-012 | firing.md | open | models/quint/protocol.qnt::WithdrawTakesBack, models/quint/scenarios.qnt::workflowScenarios |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs |
-| STORE-004 | firing.md | open | crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::NothingUncommittedVisible, crates/statur-shell/tests/model_based.rs, models/quint/protocol.qnt::MessageAnswersTrue |
+| STORE-004 | firing.md | open | crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, models/quint/protocol.qnt::NothingUncommittedVisible, crates/statur-shell/tests/model_based.rs |
 | STORE-005 | firing.md | tested | crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/timers.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/fault.rs, crates/statur-store/tests/thread.rs, models/quint/protocol.qnt::NoReplyAfterStoreError, crates/statur-shell/tests/model_based.rs |
 | STORE-006 | firing.md | assumed | crates/statur-store/tests/profile.rs |
 | STORE-007 | firing.md | assumed | - |
@@ -48,7 +48,7 @@ names is checked in review.
 | STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs |
 | STORE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::WithdrawTakesBack |
 | STORE-011 | firing.md | open | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::CompleteMeansQuiet |
-| STORE-012 | firing.md | open | models/quint/protocol.qnt::MessageAcceptedOnce, models/quint/protocol.qnt::OneMessageWaits, models/quint/protocol.qnt::MessageAnswersTrue, models/quint/protocol.qnt::CompleteMeansQuiet |
+| STORE-012 | firing.md | open | models/quint/protocol.qnt::MessageAcceptedOnce, models/quint/protocol.qnt::OneMessageWaits, models/quint/protocol.qnt::MessageAnswersTrue, models/quint/protocol.qnt::CompleteMeansQuiet, models/quint/scenarios.qnt::workflowScenarios |
 | STORE-013 | firing.md | open | - |
 | DATA-001 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-compiler/tests/diagnostics.rs::data_type, crates/statur-compiler/tests/diagnostics.rs::data_unknown, crates/statur-store/tests/data.rs |
 | DATA-002 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-shell/tests/effects.rs, crates/statur-store/tests/data.rs |
@@ -66,7 +66,7 @@ names is checked in review.
 | NET-007 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_outputs, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
 | NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-shell/tests/timers.rs |
 | NET-009 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
-| NET-010 | net.md | open | crates/statur-core/src/proofs.rs::lemma_fire_withdraw, crates/statur-core/src/proofs.rs::lemma_fire_without_withdraw, crates/statur-core/src/proofs.rs::lemma_withdraw, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs, models/quint/protocol.qnt::WithdrawTakesBack |
+| NET-010 | net.md | open | crates/statur-core/src/proofs.rs::lemma_fire_withdraw, crates/statur-core/src/proofs.rs::lemma_fire_without_withdraw, crates/statur-core/src/proofs.rs::lemma_withdraw, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs, models/quint/protocol.qnt::WithdrawTakesBack, models/quint/scenarios.qnt::workflowScenarios |
 | TRANS-001 | translation.md | open | - |
 | TRANS-002 | translation.md | open | - |
 | TRANS-003 | translation.md | open | - |
@@ -88,8 +88,8 @@ names is checked in review.
 | EXEC-003 | execution.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
 | EXEC-004 | execution.md | open | - |
 | EXEC-005 | execution.md | open | - |
-| EXEC-006 | execution.md | open | models/quint/protocol.qnt::MessageAcceptedOnce, models/quint/protocol.qnt::OneMessageWaits, models/quint/protocol.qnt::MessageKeptUntilConsumed |
-| EXEC-007 | execution.md | open | models/quint/protocol.qnt::MessageKeptUntilConsumed, models/quint/protocol.qnt::CompleteMeansQuiet |
+| EXEC-006 | execution.md | open | models/quint/protocol.qnt::MessageAcceptedOnce, models/quint/protocol.qnt::OneMessageWaits, models/quint/protocol.qnt::MessageKeptUntilConsumed, models/quint/scenarios.qnt::workflowScenarios |
+| EXEC-007 | execution.md | open | models/quint/protocol.qnt::MessageKeptUntilConsumed, models/quint/protocol.qnt::CompleteMeansQuiet, models/quint/scenarios.qnt::workflowScenarios |
 | EXEC-008 | execution.md | open | - |
 | LANG-001 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::eventgw_target, crates/statur-compiler/tests/diagnostics.rs::id_dup, crates/statur-compiler/tests/diagnostics.rs::attr |
 | LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type |

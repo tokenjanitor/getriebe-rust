@@ -110,7 +110,7 @@ if $weekly; then
 else
   step --budget 1800 quint-tlc quint env TLC_CONFIGS=effects ./check.sh tlc
 fi
-step --budget 900 quint-mutants quint ./check.sh mutants
+step --budget 1500 quint-mutants quint ./check.sh mutants
 step --budget 120 bench scripts/bench.sh --quick
 if [ -n "$RUN_DIR" ] && grep -E '^(#|-|\||$)' "$RUN_DIR/bench.log" > "$RUN_TMP/bench.md"; then
   section "Benchmark (quick run, for the trend only)" "$RUN_TMP/bench.md"

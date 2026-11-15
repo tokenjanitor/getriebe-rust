@@ -32,3 +32,5 @@ message_after_complete    CompleteMeansQuiet          gateway
 complete_drops_messages   MessageKeptUntilConsumed    gateway
 complete_blocked_by_message terminal                  gateway
 message_without_hint      terminal                    gateway
+withdraw_closes_all       WithdrawTakesBack           withdraw
+busy_answered_as_already  MessageAnswersTrue          gateway

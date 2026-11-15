@@ -187,3 +187,30 @@ module gateway {
     BUGS = Set()
   ).* from "./protocol"
 }
+
+/// One instance with two timers that firings may withdraw, two shell workers:
+/// a timer set after a withdraw of its place, and firings that race each other
+/// and the timer service around a withdraw. For TLC.
+module timers {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    WORKERS = Set(1, 2),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 2,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("timers"),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
