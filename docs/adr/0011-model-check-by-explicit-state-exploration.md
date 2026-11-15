@@ -31,9 +31,11 @@ sound.
 - **A symbolic procedure or partial-order reduction:** smaller state spaces for models with many parallel branches, but
   complex and not needed before the cost is measured on real models. The explorer keeps the graph apart from the
   properties, so a reduction can be added behind the same interface.
-- **Failures of effects as moves of the environment:** every model with a task would be unsound, since a failure
-  without a catcher leaves the instance stuck (TRANS-010). Failures are reported as a hint per task until error events
-  exist.
+- **Failures of effects as moves of the environment:** rejected for tasks without a catcher, since every model with a
+  task would be unsound: a failure without a catcher leaves the instance stuck (TRANS-010). These tasks keep the
+  assumption that their effect gives a result, with a hint per task. Adopted for a task with a catcher once error
+  catchers exist: its failure is then a move of the environment and the failure path is explored, at the price of a
+  larger state space.
 - **Timers computed with their durations:** fewer false alarms where a deadline fixes an order, but a larger space and
   little gain. The check lets timers expire in every order and says so in the report.
 - **All data in the state, or all conditions free:** the first has an infinite space, the second loses the control data

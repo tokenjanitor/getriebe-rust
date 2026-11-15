@@ -56,7 +56,10 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   it lets a message of a name arrive again after it was consumed). A failure of an effect is not a move of the
   environment: a task whose failure has no catcher leaves the instance stuck (TRANS-010), which is the same for every
   such task and no property of the model's control flow, and it is reported as a hint for each such task
-  (`I-SOUND-FAILURE`). The assumptions are part of the report.
+  (`I-SOUND-FAILURE`). Once the model can catch the failure of a task (an error catcher at the task or in an enclosing
+  scope; planned, TRANS-010), the failure of that task is a move of the environment in addition to its result, and the
+  failure path is explored like any other; the assumption that the effect gives a result, and the hint, stay for every
+  task without a catcher. The assumptions are part of the report.
 - **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. At the
   creation of an instance, each control variable is unset or holds any value of its domain, since the start data may set
   it (DATA-007); each combination is an initial state. The values of all other variables are not kept. A guard is
@@ -171,7 +174,8 @@ caller does with it (SOUND-010).
 
 The model check covers every construct that the compiler translates (the constructs of [constructs.md](../constructs.md)
 marked core with a translation scheme). Constructs of later milestones add steps to the reference stepper (cancel
-scopes, boundary events, multi-instance, partial and inclusive joins); the explorer takes them from there, and their
-checks and flaws are added together with them. What the check does not do: it takes no user-written properties (temporal
-formulas), only these; it does not check data flow (a variable that is read before it is written); and it computes no
-durations.
+scopes, boundary and error events, multi-instance, partial and inclusive joins). The explorer takes its steps only from
+the stepper, so a new step enters the check there, together with the flawed models that show its findings and, where it
+adds a property, with that property marked experimental (SOUND-014). What the check does not do: it takes no
+user-written properties (temporal formulas), only these; it does not check data flow (a variable that is read before it
+is written); and it computes no durations.
