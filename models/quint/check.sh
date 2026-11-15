@@ -24,9 +24,9 @@ SIM_STEPS=${SIM_STEPS:-40}
 SIM_SAMPLES=${SIM_SAMPLES:-2000}
 # Mutants run in parallel in the simulator; each simulation is single-threaded.
 SIM_JOBS=${SIM_JOBS:-4}
-TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed withdraw gateway timers cancel cancelmsg scope"}
+TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed streams starts withdraw gateway timers cancel cancelmsg scope"}
 # Liveness checking slows TLC down several times; by default only for the configurations where it stays affordable.
-TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects withdraw gateway timers cancel cancelmsg scope"}
+TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects streams starts withdraw gateway timers cancel cancelmsg scope"}
 
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -46,11 +46,11 @@ quick() {
     "${QUINT[@]}" typecheck "$f" >/dev/null || fail "type check of $f"
   done
   echo "== scenarios"
-  for m in scenarios workflowScenarios messageScenarios cancelScenarios; do
+  for m in scenarios workflowScenarios messageScenarios cancelScenarios instanceScenarios blockadeScenarios; do
     "${QUINT[@]}" test scenarios.qnt --main="$m" --max-samples=1 || fail "scenarios of $m"
   done
   echo "== simulation"
-  for m in full effects messages mixed withdraw gateway timers cancel cancelmsg scope; do
+  for m in full effects messages mixed streams starts withdraw gateway timers cancel cancelmsg scope; do
     "${QUINT[@]}" run checks.qnt --main="$m" --invariant=Safety \
       --max-steps="$SIM_STEPS" --max-samples="$SIM_SAMPLES" >/dev/null || fail "simulation of $m"
     echo "ok $m"

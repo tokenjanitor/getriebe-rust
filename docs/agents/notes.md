@@ -42,7 +42,7 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **In a Quint `run`, a step after `A.fail()` sees no state.** Put `.fail()` last in a run, or test enabledness with
   a predicate in `.expect`.
 - **A mutant that cannot occur in a configuration passes silently.** Check that each mutant is detected; for example
-  `consume_any` needs two tokens in one inbox place, which only the `messages` configuration produces.
+  `consume_any` needs two tokens in one inbox place, which only the `timers` configuration produces (messages wait in message places, one at a time).
 - **A failed random store test names its seed after the panic message.** The tests in `crates/statur-store/tests`
   seed from the clock; the line `<test> failed with STATUR_SEED=<seed>` follows the panic (the seed line at the start
   is buried under the warnings of the dev profile), and `STATUR_SEED=<seed>` repeats the run. `not exercised within

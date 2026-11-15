@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 QUINT=(npx --no-install quint)
 FIXED=../../crates/statur-shell/tests/traces
 # The fixed set: its seed and number of simulated runs, chosen so that it takes every kind of step the tests require.
-FIXED_SEED=1
+FIXED_SEED=2
 FIXED_SIM_TRACES=10
 SIM_TRACES=${SIM_TRACES:-6}
 SIM_STEPS=40
