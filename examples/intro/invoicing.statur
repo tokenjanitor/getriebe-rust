@@ -1,4 +1,5 @@
-// Draft. Called by introductory example 2 (fulfilment).
+// The process that introductory example 2 (fulfilment) calls: it writes the invoice of an order. The call copies
+// `order` in and `invoice` back.
 process invoicing
 
 data order: bytes

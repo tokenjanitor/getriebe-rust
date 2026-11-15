@@ -1,12 +1,16 @@
-// Draft. Introductory example 3: waiting with a deadline and a reminder loop.
+// Introductory example 3: waiting with a deadline and a reminder loop. After the invoice is sent, an event-based
+// gateway waits for the payment message or a deadline of seven days, whichever comes first. A payment ends the
+// instance as paid and takes the deadline back; a deadline sends a reminder and waits again, and after the third
+// reminder the instance ends as cancelled.
 process payment_wait
 
-data reminders: int[0..3] control      // started with reminders = 0
+data reminders: int[0..3] control      // start data: 0
+data amount: int                       // written by the payment message
 
 start    s          "Invoice sent"
 xor      retry      "Wait again"
 eventgw  wait       "Payment or deadline"
-catch    paid       message "payment"
+catch    paid       message "payment"  [out=amount]
 catch    late       timer "P7D"
 service  remind     "Send reminder"    [in=reminders out=reminders]   // increases reminders
 xor      again      "Reminders left?"

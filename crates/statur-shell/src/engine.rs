@@ -91,6 +91,9 @@ enum Input {
     },
     /// Reply once the machine is idle, or with `Stopped` once it has stopped.
     WhenIdle(SyncSender<Result<(), StoreError>>),
+    /// Several inputs from one reply of the store thread, taken in order before the machine thread looks whether it
+    /// is idle: between the end of an effect's answer and the hint of its instance, the machine would look idle.
+    Batch(Vec<Input>),
 }
 
 /// The work of a firing worker.
@@ -572,19 +575,8 @@ impl Driver {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             };
-            match input {
-                None => {}
-                Some(Input::Event(event)) => {
-                    let commands = self.machine.handle(event);
-                    self.execute(commands);
-                }
-                Some(Input::Leased { entry, result }) => {
-                    let now = self.clock.now();
-                    let event = effects::Event::Leased { entry, result, now };
-                    let commands = self.machine.handle(Event::Effects(event));
-                    self.execute(commands);
-                }
-                Some(Input::WhenIdle(reply)) => self.waiting.push(reply),
+            if let Some(input) = input {
+                self.take(input);
             }
             self.tell_timers();
             self.tell_effects();
@@ -612,6 +604,23 @@ impl Driver {
         }
         for reply in self.waiting.drain(..) {
             let _ = reply.send(Err(StoreError::Stopped));
+        }
+    }
+
+    fn take(&mut self, input: Input) {
+        match input {
+            Input::Event(event) => {
+                let commands = self.machine.handle(event);
+                self.execute(commands);
+            }
+            Input::Leased { entry, result } => {
+                let now = self.clock.now();
+                let event = effects::Event::Leased { entry, result, now };
+                let commands = self.machine.handle(Event::Effects(event));
+                self.execute(commands);
+            }
+            Input::WhenIdle(reply) => self.waiting.push(reply),
+            Input::Batch(inputs) => inputs.into_iter().for_each(|i| self.take(i)),
         }
     }
 
@@ -869,9 +878,12 @@ type MakeInputs = Box<dyn FnOnce(Result<Reply, StoreError>) -> Vec<Input> + Send
 impl Back {
     fn send(mut self, result: Result<Reply, StoreError>) {
         if let Some(make) = self.make.take() {
-            for input in make(result) {
-                let _ = self.events.send(input);
-            }
+            let mut inputs = make(result);
+            let input = match inputs.len() {
+                1 => inputs.remove(0),
+                _ => Input::Batch(inputs),
+            };
+            let _ = self.events.send(input);
         }
     }
 }

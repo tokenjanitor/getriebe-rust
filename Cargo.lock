@@ -151,6 +151,7 @@ dependencies = [
 name = "statur-shell"
 version = "0.1.0"
 dependencies = [
+ "statur-compiler",
  "statur-core",
  "statur-store",
 ]
