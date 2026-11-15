@@ -6,6 +6,7 @@
 
 use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_shell::effects::{self, Call, Report};
+use statur_shell::engine::{DeployError, Engine, Start, StartError};
 use statur_shell::machine::{self, Command, Event, Machine, Notice, Scan};
 use statur_shell::{outbox, read, timers};
 use statur_store::driver::Description;
@@ -362,7 +363,7 @@ impl Harness {
         description: Description,
         config: machine::Config,
     ) -> Harness {
-        let scan = read::scan(&mut store, &net, &description, true).unwrap();
+        let scan = read::scan(&mut store, true).unwrap();
         Harness::start_with(store, net, description, config, scan)
     }
 
@@ -430,7 +431,7 @@ impl Harness {
     /// A crash and a restart: the machine and everything not carried out yet are lost, the store keeps what it has
     /// committed, and a new machine starts from the scan at start. The clock goes on.
     pub fn restart(&mut self) {
-        let scan = read::scan(&mut self.store, &self.net, &self.description, true).unwrap();
+        let scan = read::scan(&mut self.store, true).unwrap();
         let (machine, commands) = Machine::start(self.config, scan);
         self.machine = machine;
         self.pending.clear();
@@ -608,25 +609,13 @@ impl Harness {
         match command {
             Command::Read { id, last, refused } => Event::Prepared {
                 id: *id,
-                result: read::prepare(
-                    &mut self.store,
-                    &self.net,
-                    &self.description,
-                    *id,
-                    *last,
-                    refused.as_ref(),
-                ),
+                result: read::prepare(&mut self.store, *id, *last, refused.as_ref()),
             },
             Command::Fire { id, fire } => Event::Fired {
                 id: *id,
                 result: self.store.fire(*id, fire),
             },
-            Command::Scan => Event::Scanned(read::scan(
-                &mut self.store,
-                &self.net,
-                &self.description,
-                false,
-            )),
+            Command::Scan => Event::Scanned(read::scan(&mut self.store, false)),
             // As the engine does: an accepted token closes the entry in the machine, a refused one drops it.
             Command::Outbox(outbox::Command::Timers(timers::Command::Answer(entry))) => {
                 match self.store.answer(*entry, Answer::Timer) {
@@ -695,18 +684,18 @@ pub fn is_stale(e: &Result<statur_store::Commit, StoreError>) -> bool {
 
 // ---- An engine of the tests ----
 
-/// An engine with the net and the description it serves, for tests that create instances with any initial counts:
-/// the engine serves one process version, so every creation takes a version with the same net and description and
-/// the counts it names, deployed through the store thread on first use. Everything else goes to the engine.
+/// An engine with a net and a description, for tests that create instances of that net with any initial counts: the
+/// engine serves every stored version, and every creation takes a version with the net, the description and the counts
+/// it names, deployed through the engine on first use (a bundle of one net). Everything else goes to the engine.
 pub struct Running<S> {
-    pub engine: statur_shell::engine::Engine<S>,
+    pub engine: Engine<S>,
     net: Arc<Net>,
     description: Description,
     versions: std::sync::Mutex<BTreeMap<Vec<usize>, ProcessId>>,
 }
 
 impl<S> std::ops::Deref for Running<S> {
-    type Target = statur_shell::engine::Engine<S>;
+    type Target = Engine<S>;
 
     fn deref(&self) -> &Self::Target {
         &self.engine
@@ -715,9 +704,9 @@ impl<S> std::ops::Deref for Running<S> {
 
 impl<S: statur_store::GroupStore + Send + 'static> Running<S> {
     /// Starts an engine on `store` for `net` and `description`. The versions of them already in the store serve the
-    /// creations of their counts; if there is none, a version without tokens is deployed before the start.
+    /// creations of their counts.
     pub fn start(
-        mut store: S,
+        store: S,
         mut reader: statur_store::Reader,
         net: Net,
         description: Description,
@@ -733,25 +722,10 @@ impl<S: statur_store::GroupStore + Send + 'static> Running<S> {
                 versions.entry(d.process.counts.clone()).or_insert(v.id);
             }
         }
-        let process = match versions.values().next() {
-            Some(&p) => p,
-            None => {
-                let p = deploy(
-                    &mut store,
-                    &net,
-                    &vec![0; net.places()],
-                    &template.description,
-                );
-                versions.insert(vec![0; net.places()], p);
-                p
-            }
-        };
-        let net = Arc::clone(&reader.process(process)?.net);
-        let engine =
-            statur_shell::engine::Engine::start(store, reader, process, clock, config, embedding)?;
+        let engine = Engine::start(store, reader, clock, config, embedding)?;
         Ok(Running {
             engine,
-            net,
+            net: Arc::new(net),
             description: template.description,
             versions: std::sync::Mutex::new(versions),
         })
@@ -759,33 +733,43 @@ impl<S: statur_store::GroupStore + Send + 'static> Running<S> {
 }
 
 impl<S> Running<S> {
+    /// The version of the net and the description with the initial counts `counts`, deployed through the engine on
+    /// first use.
+    pub fn version(&self, counts: &[usize]) -> Result<ProcessId, StoreError> {
+        if let Some(&p) = self.versions.lock().unwrap().get(counts) {
+            return Ok(p);
+        }
+        let process = Process::from_net("test", &self.net, counts, self.description.clone());
+        let p = match self.engine.deploy(Bundle::of(vec![process])) {
+            Ok(d) => d.processes[0].id,
+            Err(DeployError::Store(e)) => return Err(e),
+            Err(e) => panic!("the deployment of a test net failed: {e}"),
+        };
+        self.versions.lock().unwrap().insert(counts.to_vec(), p);
+        Ok(p)
+    }
+
     /// Creates an instance with the initial counts `counts` and no start data, and wakes it.
     pub fn create(&self, counts: &[usize]) -> Result<InstanceId, StoreError> {
-        let known = self.versions.lock().unwrap().get(counts).copied();
-        let process = match known {
-            Some(p) => p,
-            None => {
-                let process =
-                    Process::from_net("test", &self.net, counts, self.description.clone());
-                let bundle = Arc::new(Bundle::of(vec![process]));
-                let p = match self
-                    .engine
-                    .store()
-                    .call(statur_store::Write::Deploy { bundle })?
-                {
-                    statur_store::Reply::Deployed(d) => d.processes[0].id,
-                    other => unreachable!("a deployment replied {other:?}"),
-                };
-                self.versions.lock().unwrap().insert(counts.to_vec(), p);
-                p
-            }
-        };
-        self.engine.create(process, Data::new())
+        let process = self.version(counts)?;
+        self.engine
+            .create(Start::Version(process), Data::new())
+            .map_err(store_error)
     }
 
     /// As `Engine::stop`.
     pub fn stop(self) -> statur_store::Ended<S> {
         self.engine.stop()
+    }
+}
+
+/// The store error that a failed start stands for.
+pub fn store_error(e: StartError) -> StoreError {
+    match e {
+        StartError::Store(e) => e,
+        StartError::UnknownVersion(id) => StoreError::NoProcess(id),
+        StartError::Data(e) => StoreError::Data(e),
+        StartError::UnknownProcess(name) => panic!("no process {name:?}"),
     }
 }
 

@@ -15,7 +15,7 @@ fn waiting_without_tokens() -> (ModelStore, InstanceId) {
     let mut store = ModelStore::new();
     let id = create(&mut store, &net, &waiting_counts(), &description, 0);
     for _ in 0..2 {
-        let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
+        let p = read::prepare(&mut store, id, Last::Unknown, None).unwrap();
         let Plan::Fire(fire) = p.plan else {
             panic!("{p:?}")
         };
@@ -36,48 +36,25 @@ fn waiting_without_tokens() -> (ModelStore, InstanceId) {
 // keep an instance from completing.
 #[test]
 fn a_complete_instance_has_nothing_to_fire() {
-    let net = waiting();
-    let description = waiting_description();
     let (mut store, id) = waiting_without_tokens();
-    let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
+    let p = read::prepare(&mut store, id, Last::Unknown, None).unwrap();
     assert_eq!((p.version, p.last, p.plan), (2, Some(1), Plan::Idle));
 
     answer_in(&mut store, waiting_entry(id));
-    let p = read::prepare(
-        &mut store,
-        &net,
-        &description,
-        id,
-        Last::Known(Some(1)),
-        None,
-    )
-    .unwrap();
+    let p = read::prepare(&mut store, id, Last::Known(Some(1)), None).unwrap();
     let Plan::Fire(fire) = p.plan else {
         panic!("{p:?}")
     };
     assert_eq!(fire.transition, 2);
     assert!(store.fire(id, &fire).unwrap().completed);
-    let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
+    let p = read::prepare(&mut store, id, Last::Unknown, None).unwrap();
     assert_eq!((p.version, p.plan), (5, Plan::Complete));
-    assert!(
-        read::scan(&mut store, &net, &description, true)
-            .unwrap()
-            .ready
-            .is_empty()
-    );
+    assert!(read::scan(&mut store, true).unwrap().ready.is_empty());
 
     let net = countdown();
     let mut store = ModelStore::new();
     let id = create(&mut store, &net, &[0, 1], &Default::default(), 0);
-    let p = read::prepare(
-        &mut store,
-        &net,
-        &Default::default(),
-        id,
-        Last::Unknown,
-        None,
-    )
-    .unwrap();
+    let p = read::prepare(&mut store, id, Last::Unknown, None).unwrap();
     assert_eq!(p.plan, Plan::Idle);
     assert!(!store.load(id).unwrap().completed);
 }
@@ -88,20 +65,7 @@ fn an_instance_complete_from_its_creation_is_reported_by_its_read() {
     let net = waiting();
     let mut store = ModelStore::new();
     let id = create(&mut store, &net, &[0, 0, 0, 0], &waiting_description(), 0);
-    let p = read::prepare(
-        &mut store,
-        &net,
-        &waiting_description(),
-        id,
-        Last::Unknown,
-        None,
-    )
-    .unwrap();
+    let p = read::prepare(&mut store, id, Last::Unknown, None).unwrap();
     assert_eq!((p.version, p.last, p.plan), (1, None, Plan::Complete));
-    assert!(
-        read::scan(&mut store, &net, &waiting_description(), true)
-            .unwrap()
-            .ready
-            .is_empty()
-    );
+    assert!(read::scan(&mut store, true).unwrap().ready.is_empty());
 }
