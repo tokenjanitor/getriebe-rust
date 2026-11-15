@@ -40,16 +40,19 @@ fn ending_net() -> Net {
                     result: RESULT,
                     failure: FAILURE,
                 }],
+                withdraw: vec![],
             },
             Transition {
                 pre: row(&[WAIT, RESULT]),
                 post: row(&[]),
                 requests: vec![],
+                withdraw: vec![],
             },
             Transition {
                 pre: row(&[WAIT, FAILURE]),
                 post: row(&[]),
                 requests: vec![],
+                withdraw: vec![],
             },
         ],
     )
@@ -94,6 +97,7 @@ fn open_net() -> Net {
         pre: row(Some(pre)),
         post: row(None),
         requests,
+        withdraw: vec![],
     };
     Net::new(
         4,
@@ -126,12 +130,14 @@ fn drain_net(source: bool) -> Net {
         pre: vec![1],
         post: vec![0],
         requests: vec![],
+        withdraw: vec![],
     }];
     if source {
         transitions.push(Transition {
             pre: vec![0],
             post: vec![0],
             requests: vec![],
+            withdraw: vec![],
         });
     }
     Net::new(1, vec![], transitions).unwrap()

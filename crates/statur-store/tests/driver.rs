@@ -798,6 +798,7 @@ fn loop_net() -> statur_core::net::Net {
             pre: vec![1],
             post: vec![1],
             requests: vec![],
+            withdraw: vec![],
         }],
     )
     .unwrap()

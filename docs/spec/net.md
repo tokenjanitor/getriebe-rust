@@ -52,6 +52,14 @@ All statements are proven in [proofs.rs](../../crates/statur-core/src/proofs.rs)
   shows what a firing does to timestamps, and `lemma_initial_is_marking` that the initial tokens carry the start time.
 - Inbox tokens (NET-009): `write_inbox` adds one token, `lemma_write_inbox` shows its effect, and
   `lemma_ids_never_reused` covers the ids that inbox entries issue together with those of firings (NET-005).
+- Withdraw (NET-010): `SpecTransition.withdraw` lists the withdrawn places, and `well_formed` requires inbox places,
+  each listed once, none of them a place that a request of the same transition answers into (`answers_into`).
+  `fire_withdraw` is `fire` followed by `withdraw`, which empties those places. `lemma_fire_without_withdraw` shows
+  that a transition without withdrawn places fires exactly as `fire`, and `lemma_fire_withdraw` relates the result to
+  `fire` for the others, so the proofs of NET-001 to NET-009 and FIRE-004 carry over. `step`, and so replay, and the
+  executable `Marking::fire` fire with `fire_withdraw`; `Net::new` checks the conditions. `Firing::withdrawn` holds
+  the removed tokens in id order with their timestamps: per withdrawn place, its tokens before the firing that the
+  binding does not consume.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 
@@ -62,70 +70,3 @@ journal and gets the same id after a restart.
 
 A timer deadline above the range of `u64` is an error at run time (`FireError::DeadlineOverflow`), not a precondition;
 timestamps of tokens cannot overflow, since a firing only takes the latest of the timestamps it consumes.
-
-## Statements for withdraw
-
-These are the statements for NET-010, as signatures and `ensures` without proofs, to be moved into `spec.rs` and
-`proofs.rs` and replaced here by references. The lemmas about the spec function `fire` keep their wording. Three things
-move from `fire` to `fire_withdraw`: `step` (and so replay), the `ensures` of the executable `Marking::fire` (evidence
-of NET-003), and the `ensures` of `lemma_replay_extends` (FIRE-004). A transition without withdrawn places fires exactly
-as before (`lemma_fire_without_withdraw`), so the proofs of NET-001 to NET-009 and FIRE-004 carry over for such
-transitions, and for the others through `lemma_fire_withdraw`.
-
-```rust
-pub struct SpecTransition {
-    pub pre: Seq<nat>,
-    pub post: Seq<nat>,
-    pub requests: Seq<SpecRequest>,
-    /// The inbox places that a firing empties. NET-010
-    pub withdraw: Seq<nat>,
-}
-
-// added to well_formed, for every transition t:
-//     &&& forall|i: int| 0 <= i < net.transitions[t].withdraw.len()
-//             ==> net.inbox.contains(#[trigger] net.transitions[t].withdraw[i])
-//     &&& net.transitions[t].withdraw.no_duplicates()
-//     &&& no request of t names a place in net.transitions[t].withdraw (a firing does not take back what it asks for)
-
-/// `m` without the tokens of the places in `ws`, and without their timestamps. NET-010
-pub open spec fn withdraw(m: SpecMarking, ws: Set<nat>) -> SpecMarking {
-    let tokens = Seq::new(m.tokens.len(), |p: int| if ws.contains(p as nat) { Set::empty() } else { m.tokens[p] });
-    SpecMarking { tokens, time: m.time.restrict(union_all(tokens)), start: m.start, next: m.next }
-}
-
-/// A firing with its withdrawn places emptied. NET-003, NET-010
-pub open spec fn fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking {
-    withdraw(fire(net, m, t, b), net.transitions[t as int].withdraw.to_set())
-}
-
-pub proof fn lemma_fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-    ensures
-        is_marking(net, fire_withdraw(net, m, t, b)),
-        forall|p: int| 0 <= p < net.places ==> #[trigger] fire_withdraw(net, m, t, b).tokens[p] == if net.transitions[
-            t as int].withdraw.contains(p as nat) {
-            Set::<TokenId>::empty()
-        } else {
-            fire(net, m, t, b).tokens[p]
-        },
-        forall|id: TokenId| #[trigger] fire_withdraw(net, m, t, b).time.contains_key(id) ==> fire_withdraw(
-            net, m, t, b).time[id] == fire(net, m, t, b).time[id],
-        fire_withdraw(net, m, t, b).start == m.start,
-        fire_withdraw(net, m, t, b).next == fire(net, m, t, b).next;
-
-pub proof fn lemma_fire_without_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-        net.transitions[t as int].withdraw.len() == 0,
-    ensures
-        fire_withdraw(net, m, t, b) == fire(net, m, t, b);
-```
-
-The executable firing reports the removed tokens (`Firing::withdrawn`, in id order), so that the store deletes them
-without a scan; its `ensures` relate them to `m.tokens[p]` for the withdrawn places `p`. `outputs` and
-`firing_time` do not depend on the withdrawn places, so `lemma_outputs` and `lemma_fire_times` need no change.
