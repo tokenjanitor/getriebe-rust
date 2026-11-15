@@ -1,19 +1,22 @@
-//! Compiler of Statur, front end: reads process models in the text notation (`docs/spec/notation.md`) into process
-//! graphs (LANG-010) and checks them, reporting every problem it finds as a diagnostic (LANG-007), and draws them as
-//! diagrams (LANG-003). The library does no input and output: sources come in as strings, and the binary `staturc`
-//! reads the files.
+//! Compiler of Statur: reads process models in the text notation (`docs/spec/notation.md`) into process graphs
+//! (LANG-010), checks them, reporting every problem it finds as a diagnostic (LANG-007), draws them as diagrams
+//! (LANG-003), and translates them into nets with their descriptions, ready to be deployed (TRANS-001). The library
+//! does no input and output: sources come in as strings, and the binary `staturc` reads the files.
 //!
 //! - `graph`: the process graph, independent of the syntax, and its writer back to the notation;
 //! - `expr`: the expression language of conditions (DATA-006) and its type check (LANG-002);
 //! - `parse`: the reader of the text notation;
 //! - `check`: the checks on the graphs of a bundle;
 //! - `diag`: diagnostics and their codes;
-//! - `diagram`: Mermaid flowcharts of process graphs.
+//! - `diagram`: Mermaid flowcharts of process graphs;
+//! - `translate`: the translation of checked graphs into a bundle of deployed processes, nets with their descriptions
+//!   (TRANS-001, TRANS-008 to TRANS-016).
 
 pub mod diag;
 pub mod diagram;
 pub mod expr;
 pub mod graph;
+pub mod translate;
 
 mod check;
 mod parse;
@@ -21,6 +24,8 @@ mod parse;
 pub use check::MAX_COMBINATIONS;
 pub use diag::{Code, Diagnostic};
 pub use graph::Process;
+pub use statur_store::deploy::Bundle;
+pub use translate::{DEFAULT_ATTEMPTS, DEFAULT_LEASE, translate};
 
 /// One source file of a bundle: its name, as diagnostics show it, and its text.
 #[derive(Clone, Copy, Debug)]
@@ -58,4 +63,13 @@ pub fn check(sources: &[Source<'_>]) -> Result<Vec<Process>, Vec<Diagnostic>> {
     } else {
         Err(diagnostics)
     }
+}
+
+/// Reads, checks and translates the files of one bundle (TRANS-002): every process of the files becomes a compiled
+/// process of the bundle, in the order of the files, ready to be deployed (STORE-013). Returns every diagnostic of
+/// reading, checking and translating instead if there is one. The files need distinct, non-empty names, and at least
+/// one of them; a store rejects a bundle without a process (`Bundle::validate`).
+pub fn compile(sources: &[Source<'_>]) -> Result<Bundle, Vec<Diagnostic>> {
+    let processes = check(sources)?;
+    translate::bundle(&processes, sources)
 }

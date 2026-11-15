@@ -28,6 +28,8 @@ pub enum Code {
     BlockSplit,
     EventGwParallel,
     FlowDangling,
+    FlowStartEnd,
+    FlowOrphan,
     LoopOut,
 }
 
@@ -57,6 +59,8 @@ impl Code {
             Code::BlockSplit => "E-BLOCK-SPLIT",
             Code::EventGwParallel => "E-EVENTGW-PARALLEL",
             Code::FlowDangling => "E-FLOW-DANGLING",
+            Code::FlowStartEnd => "E-FLOW-START-END",
+            Code::FlowOrphan => "E-FLOW-ORPHAN",
             Code::LoopOut => "E-LOOP-OUT",
         }
     }

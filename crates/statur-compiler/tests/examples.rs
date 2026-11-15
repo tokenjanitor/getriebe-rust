@@ -123,7 +123,7 @@ fn checks_work_on_graphs() {
     assert_eq!(check_graphs(std::slice::from_ref(&p)), []);
     p.body.edges.clear();
     let codes: Vec<Code> = check_graphs(&[p]).iter().map(|d| d.code).collect();
-    assert_eq!(codes, [Code::FlowDangling]);
+    assert_eq!(codes, [Code::FlowDangling, Code::FlowOrphan]);
 }
 
 // LANG-010
