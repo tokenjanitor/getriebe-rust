@@ -1,7 +1,8 @@
-// Draft. Main example 1: crash and recovery. The order is settled at the end of the payment period: it ships once the
+// Main example 1: crash and recovery. The order is settled at the end of the payment period: it ships once the
 // payment has come back and the deadline has passed. A deadline that cuts a payment short and the handling of a
 // failed effect would need boundary events, which this example leaves out: a failed payment or shipment leaves the
-// order stuck on the failed effect, and the engine reports it.
+// order stuck on the failed effect, and the engine reports it. The test kills the engine at every crash point of a run
+// and checks that the order ends as without the crash; the attempt limit of 3 is more than the crashes of a run.
 process order_settlement
 
 data item: text                         // start data

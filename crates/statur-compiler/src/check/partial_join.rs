@@ -43,15 +43,15 @@ impl Shape {
 
 /// The edges of a block by node index: the targets of the edges out of each node and of the boundary events attached
 /// to it, and the sources of the edges into each node.
-struct Edges {
-    succ: Vec<Vec<usize>>,
+pub(super) struct Edges {
+    pub(super) succ: Vec<Vec<usize>>,
     pred: Vec<Vec<usize>>,
     /// The boundary events attached to each node.
-    attached: Vec<Vec<usize>>,
+    pub(super) attached: Vec<Vec<usize>>,
 }
 
 impl Edges {
-    fn of(b: &Block) -> Edges {
+    pub(super) fn of(b: &Block) -> Edges {
         let mut local: HashMap<&str, usize> = HashMap::new();
         for (i, n) in b.nodes.iter().enumerate() {
             local.entry(n.id.as_str()).or_insert(i);
@@ -79,7 +79,7 @@ impl Edges {
     }
 
     /// Whether a path of edges leads from node `n` back to it; the edges of the boundary events of a node leave it.
-    fn on_cycle(&self, n: usize) -> bool {
+    pub(super) fn on_cycle(&self, n: usize) -> bool {
         let mut seen = vec![false; self.succ.len()];
         let mut stack = self.next(n);
         while let Some(j) = stack.pop() {

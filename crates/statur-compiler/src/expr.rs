@@ -112,16 +112,30 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                         .map_err(|_| format!("`{}` is not a 64-bit integer", &s[i..end]))?,
                 )
             }
+            // `name <- id ("." (id / [0-9]+))*`: dotted parts name the variables of copies (DATA-008).
             c if c.is_ascii_lowercase() || c == '_' => {
                 let mut end = i + 1;
                 while let Some(&(j, d)) = chars.peek() {
-                    if !(d.is_ascii_lowercase() || d.is_ascii_digit() || d == '_') {
+                    let dot = d == '.'
+                        && s[j + 1..].chars().next().is_some_and(|n| {
+                            n.is_ascii_lowercase() || n.is_ascii_digit() || n == '_'
+                        });
+                    if !(d.is_ascii_lowercase() || d.is_ascii_digit() || d == '_' || dot) {
                         break;
                     }
                     end = j + 1;
                     chars.next();
                 }
-                match &s[i..end] {
+                let word = &s[i..end];
+                if word.split('.').skip(1).any(|part| {
+                    part.starts_with(|c: char| c.is_ascii_digit())
+                        && !part.bytes().all(|b| b.is_ascii_digit())
+                }) {
+                    return Err(format!(
+                        "`{word}` is no name: a dotted part is a name or a number"
+                    ));
+                }
+                match word {
                     "true" => Tok::Bool(true),
                     "false" => Tok::Bool(false),
                     "and" => Tok::Op(Op::And),

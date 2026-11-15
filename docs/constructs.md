@@ -43,6 +43,7 @@ its capacity. A construct that needs a new step becomes part of the check with t
 | Completion condition of multi-instance | Rare; needs cancellation of the remaining instances |
 | Multi-instance over a list, with an unbounded number of copies, with data per instance | Needs a list type and instances or tokens that carry an identity; the net core would change (ADR 0008) |
 | Inclusive gateway with anything but tasks, `and` blocks and nested `or` blocks in its branches (`xor`, event-based gateways, loops, call activities, sub-processes, events, multi-instance nodes, partial joins, boundary events) | The skipping of such a branch is not defined yet; a compile error for now |
+| Non-interrupting boundary events in a sub-process, an event sub-process or a called process, at a host on a cycle or with `loop`, and with a branch that merges with the rest of the process or shares its end nodes | The branch of the event may never start, so nothing may wait for it, and a host that runs again could start it twice; a compile error for now. At the top level of a process the branch runs to end nodes of its own (LANG-013) |
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |
@@ -137,16 +138,16 @@ keep the node ids and lines of its own file.
 | call `c` | `c.exit`, and the names of the called process under `c.` | `c.entry`, `c.return` |
 | `[loop while=(…)]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 | boundary event `b` at task `t` | `b.timer` (timer), the message place of its name (message), `b.armed` and `b.done` (`nonint`) | `b`; the variants `b.<ids>` and `t.done.<ids>` with the ids of the non-interrupting events of `t` that have fired |
-| `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.split`, `m.join`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
-| `[multi=sequential …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.entry`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
+| `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), and the places of the body under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
+| `[multi=sequential …]` on `m` | `m.1.in`, `m.k.out` for every copy but the last, and the places of the body under `m.k.` | `m.entry`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, an arrival `q.<source>` per incoming edge |
 | inclusive split `x` | the skip edge `a->b.skip` of every edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip` (empty case); `<node>.skip` per node in such a branch |
 | inclusive join `j` | `j.real`, `j.skip` | `j.<source>` per incoming edge and `j.<source>.skip` per skip edge, `j.fire.<a>`, `j.none` (empty case) |
 
 The pictures of multi-instance nodes and partial joins show the design of the specification (TRANS-028 to
-TRANS-031); the compiler builds them one after the other, and a picture then shows what it builds. It builds the
-partial join of an `and` block so far, not yet the one behind a multi-instance node. Inclusive gateways are built as
-their pictures show. A place has the capacity 1 where the picture says nothing else (EXEC-010).
+TRANS-031); the compiler builds them one after the other, and a picture then shows what it builds. It builds them all
+so far except the count from a variable (TRANS-030). Inclusive gateways are built as their pictures show. A place has
+the capacity 1 where the picture says nothing else (EXEC-010).
 
 **Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
 token stays in `t.failure` next to the busy token, and the instance is stuck.

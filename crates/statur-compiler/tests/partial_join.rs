@@ -335,7 +335,7 @@ fn every_interleaving_completes_with_no_token_left() {
 }
 
 // LANG-020: `wait` larger than the number of branches, behind a sequential multi-instance node, or above the lower
-// bound of a count from a variable (the multi-instance node itself is not translated yet).
+// bound of a count from a variable (a count from a variable is not translated yet).
 #[test]
 fn join_wait() {
     assert_eq!(
@@ -349,23 +349,15 @@ fn join_wait() {
         )
     };
     for (attrs, wait, expected) in [
-        ("multi=parallel count=3", 3, vec![Code::NotYet]),
-        (
-            "multi=parallel count=3",
-            4,
-            vec![Code::NotYet, Code::JoinWait],
-        ),
+        ("multi=parallel count=3", 3, vec![]),
+        ("multi=parallel count=3", 4, vec![Code::JoinWait]),
         ("multi=parallel count=n", 1, vec![Code::NotYet]),
         (
             "multi=parallel count=n",
             2,
             vec![Code::NotYet, Code::JoinWait],
         ),
-        (
-            "multi=sequential count=3",
-            1,
-            vec![Code::NotYet, Code::JoinWait],
-        ),
+        ("multi=sequential count=3", 1, vec![Code::JoinWait]),
     ] {
         assert_eq!(
             codes(&[("p.statur", &multi(attrs, wait))]),

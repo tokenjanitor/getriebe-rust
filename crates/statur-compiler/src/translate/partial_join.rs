@@ -60,7 +60,6 @@ impl Joins {
 
     /// The counters of the partial join right behind the parallel multi-instance node `node`: the end of each copy
     /// produces in `real`, a skipped copy in `skip`, instead of in `m.k.out` (TRANS-028, TRANS-030, TRANS-031).
-    #[allow(dead_code)] // the scheme of the multi-instance node reads it
     pub fn after(&self, node: usize) -> Option<&Counters> {
         self.opened.get(&node).map(|j| &self.counters[j])
     }

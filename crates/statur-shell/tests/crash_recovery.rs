@@ -1,29 +1,33 @@
 //! Main example 1, crash and recovery: the acceptance test of milestone 2 (`docs/roadmap.md`). Wherever the process
 //! crashes, the result is the same as without the crash, and no effect is lost.
 //!
-//! **The order.** One order runs through the engine, on the SQLite store, with the net of [`order_net`] and the
-//! description of [`order_description`]; `examples/main/crash-recovery.statur` is the same process in the text
-//! notation. Placing the order requests the payment (an effect) and starts the payment deadline (a timer). Once the
-//! payment has come back and the deadline has passed, the order is shipped (a second effect). The order writes its
-//! item and its total, the payment its reference, and the shipment its parcel number.
+//! **The order.** The process is the file `examples/main/crash-recovery.statur`, compiled by the test ([`bundle`]) and
+//! deployed through the engine, on the SQLite store. One order runs: it starts by the name of the process, with its
+//! item and total as start data. A parallel split requests the payment (an effect) in one branch and starts the
+//! payment deadline (a timer) in the other. Once the payment has come back and the deadline has passed, the join lets
+//! the order ship (a second effect). The payment writes its reference, and the shipment its parcel number.
 //!
 //! **The world.** The effects go to fake handlers ([`Fake`]) that stand for a receiver outside the process: the
 //! payment provider and the carrier. The fakes run in the child, but the receiver's state lives in a synced file of its
 //! own, which outlives the kill as an outside system would: every call it gets, and every effect id it has carried
 //! out. It carries out each effect id once and answers repeated calls of an id with the same values: it deduplicates
 //! by effect id. The test clock of the engine is the time of the world; the child keeps it in a synced file, so that
-//! it does not go back across a crash. Time moves only when nothing else can happen: past the expiry of a lease
-//! written before a crash, so that the next attempt is handed out, and to the deadline once the payment has been
-//! taken; never while a commit or a hand-over is between its two crash points.
+//! it does not go back across a crash. Time moves only when nothing else can happen, once the engine is idle: past the
+//! expiry of a lease written before a crash, so that the next attempt is handed out, and to the deadline once the
+//! payment has been taken; never while a commit or a hand-over is between its two crash points. The receiver takes a
+//! call only when the engine has nothing else under way ([`World::settle`]), and the store thread commits one write at
+//! a time, without group commit. All three keep the two branches of the order from racing each other, so that a run
+//! passes its crash points in the same order every time.
 //!
 //! **The crash points.** A crash point is a place in the run where the durable state can stand when the process
 //! dies: before and after every commit of the store (the deployment of the order process, a creation, a firing, a
 //! lease, an answering token), and, at every hand-over to the outside, before the receiver has recorded the call and
-//! after it has recorded it, before the reply leaves. A child process (this test binary, started again with the ignored child test as filter) counts the
-//! crash points it passes and logs each one to a synced file. Told to halt at point `n`, it stops there, and the parent
-//! kills it with SIGKILL (`Child::kill` on Unix). Every other thread that would change the durable state waits for the
-//! halted one: the store and the receiver at their next crash point, the time of the world until no commit or
-//! hand-over is under way. So the durable state at the kill is the one at the crash point.
+//! after it has recorded it, before the reply leaves. A child process (this test binary, started again with the
+//! ignored child test as filter) counts the crash points it passes and logs each one to a synced file. Told to halt at
+//! point `n`, it stops there, and the parent kills it with SIGKILL (`Child::kill` on Unix). Every other thread that
+//! would change the durable state waits for the halted one: the store and the receiver at their next crash point, the
+//! time of the world until no commit or hand-over is under way. So the durable state at the kill is the one at the
+//! crash point.
 //!
 //! **The runs.** A run without a crash is the reference and names the crash points. Then, for every crash point,
 //! a run is killed there and a new child recovers and finishes the order; for a double crash, the recovering child is
@@ -35,143 +39,69 @@
 //! receiver (only the schema is created before, when the first child opens the store, before any process exists); it
 //! is stable because every killed run passes the same crash points as the run it repeats up to the kill.
 //!
-//! The attempt limit of the effects is 3: a crash after the lease of an attempt costs that attempt, and a run crashes
-//! at most twice. A third crash in the same effect would fail it, which is the defined outcome of an effect whose
-//! attempts all expire (CONC-008), not a lost effect.
+//! The attempt limit of the effects is 3, as the file declares: a crash after the lease of an attempt costs that
+//! attempt, and a run crashes at most twice. A third crash in the same effect would fail it, which is the defined
+//! outcome of an effect whose attempts all expire (CONC-008), not a lost effect.
 
 #![cfg(unix)]
 
 mod common;
 
 use common::Scratch;
-use statur_core::net::{Net, Request, Timestamp, Transition};
+use statur_compiler::{Source, compile};
+use statur_core::net::Timestamp;
 use statur_shell::effects::Call;
 use statur_shell::engine::{Config, Embedding, Engine, Start};
 use statur_shell::handler::{Behaviour, Fake, Handlers};
 use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
-use statur_store::driver::{self, Description, TransitionSpec};
-use statur_store::expr::{self, Assignment};
-use statur_store::own_names;
+use statur_store::deploy::InboxKind;
+use statur_store::driver;
+use statur_store::thread as store_thread;
 use statur_store::{
-    Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
-    FireArgs, GroupStore, Instance, InstanceId, Message, OutboxEntry, OutboxId, Profile, Record,
-    Reply, SqliteStore, Store, StoreError, Type, Value, Write,
+    Accepted, Answer, Attempt, Commit, Data, EntryKind, EntryState, FireArgs, GroupStore, Instance,
+    InstanceId, Message, OutboxEntry, OutboxId, Profile, Record, Reply, SqliteStore, Store,
+    StoreError, Value, Write,
 };
-use statur_store::{
-    Bundle, Deployed, Deployment, DeploymentId, Process, ProcessId, ProcessVersion, Source,
-};
+use statur_store::{Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 // ---- The order ----
 
-/// Places of the order net.
-const PLACED: usize = 0;
-const AWAITING: usize = 1;
-const WAITING: usize = 2;
-const PAID_IN: usize = 3;
-const DECLINED_IN: usize = 4;
-const DUE: usize = 5;
-const PAID: usize = 6;
-const SHIPPING: usize = 7;
-const SHIPPED_IN: usize = 8;
-const LOST_IN: usize = 9;
-const PLACES: usize = 10;
+/// The order process in the text notation, compiled by the test.
+const SOURCE: &str = include_str!("../../../examples/main/crash-recovery.statur");
+const FILE: &str = "main/crash-recovery.statur";
 
-/// Transitions of the order net, by index.
-const NAMES: [&str; 4] = ["place", "confirm", "ship", "deliver"];
+/// The name under which the order process is deployed and started.
+const PROCESS: &str = "order_settlement";
 
-/// The payment deadline: seven days, in milliseconds.
-const DEADLINE: u64 = 7 * 24 * 60 * 60 * 1000;
+/// The start data of the order: the item and its total.
+const ITEM: &str = "book";
+const TOTAL: i64 = 4200;
 
-/// The lease of an attempt: one minute.
-const LEASE: u64 = 60 * 1000;
-
-/// The attempt limit of both effects: more than the crashes of a run.
+/// The attempt limit that the file declares for both effects: more than the crashes of a run.
 const ATTEMPTS: Attempt = 3;
 
 /// The time of the world when the first child starts.
 const START: Timestamp = 1_000_000;
 
+/// The crash points of a run without a crash: before and after each of the 16 commits (the deployment, the creation,
+/// the nine firings of the translated net, two leases, two results and the timer token) and of the 2 hand-overs.
+const CRASH_POINTS: usize = 36;
+
 /// The order: the only instance of a run.
 const ORDER: InstanceId = 1;
 
-/// The initial marking: one token in `PLACED`.
-fn counts() -> Vec<usize> {
-    let mut c = vec![0; PLACES];
-    c[PLACED] = 1;
-    c
-}
-
-/// The order net, a hand translation of `examples/main/crash-recovery.statur` until the notation compiles. It folds
-/// the transitions of the translation that follow one another without a choice into one: the split and the starts of
-/// the payment and the deadline into `place`, the join, the end of the deadline and the start of the shipment into
-/// `ship`.
-///
-/// - `place`: `PLACED` → `AWAITING`, `WAITING`; requests the payment (result `PAID_IN`, failure `DECLINED_IN`) and
-///   the deadline (`DUE`).
-/// - `confirm`: `AWAITING` + `PAID_IN` → `PAID`.
-/// - `ship`: `PAID` + `WAITING` + `DUE` → `SHIPPING`; requests the shipment (result `SHIPPED_IN`, failure `LOST_IN`).
-/// - `deliver`: `SHIPPING` + `SHIPPED_IN` → nothing.
-///
-/// As in the translation, no transition takes a failure token: a failed effect leaves the order stuck until boundary
-/// events can catch it (M5). Nor can the deadline withdraw a payment under way: its token waits in `DUE` until the
-/// payment has come back.
-fn order_net() -> Net {
-    let t = |pre: &[usize], post: &[usize], requests: Vec<Request>| {
-        let row = |places: &[usize]| {
-            let mut v = vec![0; PLACES];
-            for &p in places {
-                v[p] = 1;
-            }
-            v
-        };
-        Transition {
-            pre: row(pre),
-            post: row(post),
-            requests,
-            withdraw: vec![],
-        }
-    };
-    Net::new(
-        PLACES,
-        vec![PAID_IN, DECLINED_IN, DUE, SHIPPED_IN, LOST_IN],
-        vec![
-            t(
-                &[PLACED],
-                &[AWAITING, WAITING],
-                vec![
-                    Request::Effect {
-                        result: PAID_IN,
-                        failure: DECLINED_IN,
-                    },
-                    Request::Timer {
-                        place: DUE,
-                        duration: DEADLINE,
-                    },
-                ],
-            ),
-            t(&[AWAITING, PAID_IN], &[PAID], vec![]),
-            t(
-                &[PAID, WAITING, DUE],
-                &[SHIPPING],
-                vec![Request::Effect {
-                    result: SHIPPED_IN,
-                    failure: LOST_IN,
-                }],
-            ),
-            t(&[SHIPPING, SHIPPED_IN], &[], vec![]),
-        ],
-    )
-    .unwrap()
-}
+/// The handler names of the two effects.
+const PAYMENT: &str = "payment";
+const SHIPMENT: &str = "shipment";
 
 fn data(pairs: &[(&str, Value)]) -> Data {
     pairs
@@ -180,49 +110,68 @@ fn data(pairs: &[(&str, Value)]) -> Data {
         .collect()
 }
 
-/// The handler names of the two effects.
-const PAYMENT: &str = "payment";
-const SHIPMENT: &str = "shipment";
-
-fn effect(handler: &str, inputs: &[&str], results: &[&str]) -> EffectSpec {
-    EffectSpec {
-        handler: handler.to_string(),
-        attempt_limit: ATTEMPTS,
-        lease_duration: LEASE,
-        inputs: own_names(inputs),
-        results: own_names(results),
-    }
+/// The bundle of the order process, compiled from `examples/main/crash-recovery.statur`.
+fn bundle() -> Bundle {
+    compile(&[Source {
+        file: FILE,
+        text: SOURCE,
+    }])
+    .unwrap_or_else(|d| {
+        panic!(
+            "{}",
+            d.iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    })
 }
 
-/// The shell's description of the order net: the instance data and, per transition, its effects and its writes.
-/// `place` writes the item and the total (the start data of the notation, which the engine cannot take yet); the
-/// payment receives both and writes its reference; the shipment receives the item and the reference and writes the
-/// parcel number.
-fn order_description() -> Description {
-    let none = TransitionSpec::default;
-    Description {
-        schema: DataSchema::new([
-            ("item".to_string(), Type::Text),
-            ("total".to_string(), Type::Int),
-            ("payment".to_string(), Type::Text),
-            ("parcel".to_string(), Type::Text),
-        ]),
-        transitions: vec![
-            TransitionSpec {
-                effects: vec![effect(PAYMENT, &["item", "total"], &["payment"])],
-                data: vec![
-                    Assignment::set("item", expr::text("book")),
-                    Assignment::set("total", expr::int(4200)),
-                ],
-                ..none()
-            },
-            none(),
-            TransitionSpec {
-                effects: vec![effect(SHIPMENT, &["item", "payment"], &["parcel"])],
-                ..none()
-            },
-            none(),
-        ],
+/// What the test reads off the compiled order process, by the names the translation gives (TRANS-001): the names of
+/// the transitions, for the labels of the crash points; the place that holds the token once the payment has been
+/// taken; and the result and failure places of the effects, whose tokens carry the time of their answer.
+struct Order {
+    transitions: Vec<String>,
+    paid: usize,
+    effect_places: BTreeSet<usize>,
+}
+
+impl Order {
+    fn of(bundle: &Bundle) -> Order {
+        let [process] = bundle.processes.as_slice() else {
+            panic!("the bundle holds more or less than the order process");
+        };
+        assert_eq!(process.name, PROCESS);
+        for spec in process
+            .description
+            .transitions
+            .iter()
+            .flat_map(|t| &t.effects)
+        {
+            assert_eq!(
+                spec.attempt_limit, ATTEMPTS,
+                "the attempt limit of {}",
+                spec.handler
+            );
+        }
+        let place = |name: &str| {
+            process
+                .places
+                .iter()
+                .position(|o| o.name == name)
+                .unwrap_or_else(|| panic!("the order process has no place {name}"))
+        };
+        Order {
+            transitions: process.transitions.iter().map(|o| o.name.clone()).collect(),
+            // The edge from the payment to the join: the payment has come back, the join waits for the deadline.
+            paid: place("charge->settle"),
+            effect_places: process
+                .inbox
+                .iter()
+                .filter(|(_, kind)| matches!(kind, InboxKind::Result | InboxKind::Failure))
+                .map(|(&p, _)| p)
+                .collect(),
+        }
     }
 }
 
@@ -240,14 +189,16 @@ const PROFILE: &str = "STATUR_CRASH_RECOVERY_PROFILE";
 /// How long a child may take to finish the order, and the parent to wait for a line of a child.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// What a child shares between its threads: its log, the count of crash points it has passed, the one to halt at, and
-/// how many commits and hand-overs are between their two crash points.
+/// What a child shares between its threads: its log, the count of crash points it has passed, the one to halt at, how
+/// many commits and hand-overs are between their two crash points, and the hand-overs that wait for the engine to
+/// settle.
 struct World {
     dir: PathBuf,
     log: Mutex<File>,
     passed: AtomicUsize,
     halt: Option<usize>,
     busy: AtomicUsize,
+    settling: Mutex<Vec<mpsc::Sender<()>>>,
 }
 
 impl World {
@@ -293,6 +244,25 @@ impl World {
         result
     }
 
+    /// Waits until the main thread of the child has seen the engine idle (`Engine::wait_idle`, which counts the
+    /// attempts with their handlers as outside work): the receiver takes a call only when the order has nothing else
+    /// under way. Without it, the hand-over of the payment would race the firing that starts the deadline in the other
+    /// branch, and the crash points would not come in the same order in every run.
+    fn settle(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.settling.lock().unwrap().push(tx);
+        rx.recv().unwrap();
+    }
+
+    /// Lets the hand-overs that wait in [`World::settle`] go on once `engine` is idle.
+    fn settled<S>(&self, engine: &Engine<S>) {
+        let waiting = std::mem::take(&mut *self.settling.lock().unwrap());
+        if !waiting.is_empty() {
+            engine.wait_idle().unwrap();
+            waiting.into_iter().for_each(|w| w.send(()).unwrap());
+        }
+    }
+
     /// Moves the time of the world, and `clock` with it, forward to `to`, unless a commit or a hand-over is under way;
     /// then the caller tries again later. The move holds the log, so it never happens while a thread is halted: a
     /// commit's changes are visible before its second crash point, and the time must not move at a kill there. The
@@ -325,9 +295,13 @@ struct Receiver {
 }
 
 impl Receiver {
-    /// Takes `call` for `handler`, with a crash point before it records the call and one after.
+    /// Takes `call` for `handler`, once the engine has settled, with a crash point before it records the call and one
+    /// after. The time of the world does not move from the call to the reply.
     fn receive(&self, handler: &str, call: &Call) -> Data {
-        self.world.busy(|| self.record(handler, call))
+        self.world.busy(|| {
+            self.world.settle();
+            self.record(handler, call)
+        })
     }
 
     fn record(&self, handler: &str, call: &Call) -> Data {
@@ -360,10 +334,10 @@ impl Receiver {
 /// every call of an id gets the same answer. The inputs must be the ones the order wrote (FIRE-010).
 fn answer(handler: &str, id: OutboxId, call: &Call) -> Data {
     let text = |s: &str| Some(Value::Text(s.to_string()));
-    assert_eq!(call.inputs["item"], text("book"), "the inputs of {id}");
+    assert_eq!(call.inputs["item"], text(ITEM), "the inputs of {id}");
     match handler {
         PAYMENT => {
-            assert_eq!(call.inputs["total"], Some(Value::Int(4200)));
+            assert_eq!(call.inputs["total"], Some(Value::Int(TOTAL)));
             data(&[("payment", Value::Text(format!("payment {id}")))])
         }
         _ => {
@@ -375,10 +349,12 @@ fn answer(handler: &str, id: OutboxId, call: &Call) -> Data {
     }
 }
 
-/// A store that passes a crash point before and after every commit it passes on.
+/// A store that passes a crash point before and after every commit it passes on. It labels a firing with the name of
+/// its transition in the order process, the only process of a run.
 struct Gate {
     inner: SqliteStore,
     world: Arc<World>,
+    transitions: Vec<String>,
 }
 
 impl Gate {
@@ -391,17 +367,21 @@ impl Gate {
             result
         })
     }
-}
 
-/// What a write does, for the label of its crash points.
-fn label(write: &Write) -> String {
-    match write {
-        Write::Deploy { .. } => "deploy".to_string(),
-        Write::Create { .. } => "create".to_string(),
-        Write::Fire { fire, .. } => format!("fire {}", NAMES[fire.transition]),
-        Write::Lease { entry, attempt, .. } => format!("lease {entry} attempt {}", attempt + 1),
-        Write::Answer { entry, answer, .. } => answer_label(*entry, answer),
-        Write::Message { id, message } => format!("message {} to {id}", message.name),
+    fn fire_label(&self, fire: &FireArgs) -> String {
+        format!("fire {}", self.transitions[fire.transition])
+    }
+
+    /// What a write does, for the label of its crash points.
+    fn label(&self, write: &Write) -> String {
+        match write {
+            Write::Deploy { .. } => "deploy".to_string(),
+            Write::Create { .. } => "create".to_string(),
+            Write::Fire { fire, .. } => self.fire_label(fire),
+            Write::Lease { entry, attempt, .. } => format!("lease {entry} attempt {}", attempt + 1),
+            Write::Answer { entry, answer, .. } => answer_label(*entry, answer),
+            Write::Message { id, message } => format!("message {} to {id}", message.name),
+        }
     }
 }
 
@@ -426,7 +406,7 @@ impl Store for Gate {
         self.inner.process(id)
     }
 
-    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<statur_store::Source>, StoreError> {
         self.inner.sources(id)
     }
 
@@ -452,7 +432,7 @@ impl Store for Gate {
     }
 
     fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
-        let label = format!("fire {}", NAMES[fire.transition]);
+        let label = self.fire_label(fire);
         self.pass(label, |s| s.fire(id, fire))
     }
 
@@ -485,12 +465,17 @@ impl Store for Gate {
     }
 }
 
+// `Engine::start` needs a `GroupStore`; without group commit the store thread of the child never calls `write_group`.
 impl GroupStore for Gate {
     fn write_group(
         &mut self,
         writes: &[Write],
     ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
-        let label = writes.iter().map(label).collect::<Vec<_>>().join(" + ");
+        let label = writes
+            .iter()
+            .map(|w| self.label(w))
+            .collect::<Vec<_>>()
+            .join(" + ");
         self.pass(label, |s| s.write_group(writes))
     }
 }
@@ -529,9 +514,11 @@ fn crash_recovery_child() {
         passed: AtomicUsize::new(0),
         halt: std::env::var(HALT).ok().map(|n| n.parse().unwrap()),
         busy: AtomicUsize::new(0),
+        settling: Mutex::new(Vec::new()),
     });
     world.line("start");
-    let net = Arc::new(order_net());
+    let bundle = bundle();
+    let order = Order::of(&bundle);
     let store = SqliteStore::open(
         &world.dir.join("statur.db"),
         profile(&std::env::var(PROFILE).unwrap_or_default()),
@@ -574,22 +561,24 @@ fn crash_recovery_child() {
             seen.lock().unwrap().push(format!("{notice:?}"));
         }
     });
+    // The store thread runs without group commit and commits one write at a time. With group commit, the lease of the
+    // payment and the firing that starts the deadline, which the engine queues one right after the other (after
+    // `charge.start`, and at the start after a crash before the lease), may land in one transaction or in two,
+    // depending on how soon the store thread takes the lease; the crash points would then differ between runs. A kill
+    // with group commit leaves the state before or after a group, one of the states tested here; that a group is all or
+    // nothing is the business of the store's crash tests (`crates/statur-store/tests/crash.rs`).
     let config = Config {
         scan_interval: None,
+        store: store_thread::Config {
+            group_commit: false,
+            ..store_thread::Config::default()
+        },
         ..Config::default()
     };
-    let mut gate = Gate {
+    let gate = Gate {
         inner: store,
         world: Arc::clone(&world),
-    };
-    // The first child deploys the order process; a kill during that commit leaves none, and the next child deploys
-    // it again (STORE-013).
-    let process = match reader.processes().unwrap().first() {
-        Some(v) => v.id,
-        None => {
-            let order = Process::from_net("order", &net, &counts(), order_description());
-            gate.deploy(&Bundle::of(vec![order])).unwrap().processes[0].id
-        }
+        transitions: order.transitions.clone(),
     };
     let engine = Engine::start(
         gate,
@@ -599,31 +588,52 @@ fn crash_recovery_child() {
         Embedding { handlers, observer },
     )
     .unwrap();
+    // The first child deploys the compiled order process through the engine; a kill during that commit leaves none,
+    // and the next child deploys it again (STORE-013). The order starts by the name of the process, with its item and
+    // total as start data (DATA-007).
+    if reader.processes().unwrap().is_empty() {
+        engine.deploy(bundle).unwrap();
+    }
     if reader.instances().unwrap().is_empty() {
-        assert_eq!(
-            engine.create(Start::Version(process), Data::new()).unwrap(),
-            ORDER
-        );
+        let start = data(&[
+            ("item", Value::Text(ITEM.to_string())),
+            ("total", Value::Int(TOTAL)),
+        ]);
+        let created = engine.create(Start::Latest(PROCESS.to_string()), start);
+        assert_eq!(created.unwrap(), ORDER);
     }
     let give_up = Instant::now() + PATIENCE;
     loop {
         let trouble = trouble.lock().unwrap().clone();
         assert!(trouble.is_empty(), "the engine reported {trouble:?}");
-        let order = reader.load(ORDER).unwrap();
-        if order.completed {
+        world.settled(&engine);
+        let instance = reader.load(ORDER).unwrap();
+        if instance.completed {
             break;
         }
+        // Time moves only once the engine is idle: after a crash between the lease of the payment and the start of the
+        // deadline, the firing in the other branch would otherwise race the next attempt of the payment.
+        let move_to = |to: Timestamp| {
+            if clock.now() < to {
+                engine.wait_idle().unwrap();
+                world.advance(&clock, to);
+            }
+        };
         let outbox = reader.outbox(ORDER).unwrap();
         for entry in outbox.iter().filter(|e| e.state == EntryState::Open) {
             match &entry.kind {
                 EntryKind::Effect(effect) if stale.contains(&(entry.id, effect.attempt)) => {
-                    world.advance(&clock, effect.expiry.unwrap() + 1);
+                    move_to(effect.expiry.unwrap() + 1);
                 }
                 // The payment has been taken: the next thing to happen is the deadline.
                 EntryKind::Timer { deadline, .. }
-                    if order.marking.token_slice().iter().any(|t| t.place == PAID) =>
+                    if instance
+                        .marking
+                        .token_slice()
+                        .iter()
+                        .any(|t| t.place == order.paid) =>
                 {
-                    world.advance(&clock, *deadline);
+                    move_to(*deadline);
                 }
                 _ => {}
             }
@@ -763,13 +773,12 @@ fn seen(dir: &Path) -> Seen {
 /// Reads the end state of the run in `dir` and checks what holds for every run: the order is complete, its journal
 /// replays to its marking and data (FIRE-004, DATA-004), every outbox entry is closed, and every effect reached the
 /// receiver, under its effect id, within its attempt limit, and was carried out exactly once (FIRE-006, FIRE-007).
-fn end(dir: &Path, profile: Profile) -> End {
+fn end(dir: &Path, profile: Profile, effect_places: &BTreeSet<usize>) -> End {
     let mut store = SqliteStore::open(&dir.join("statur.db"), profile).unwrap();
     assert_eq!(store.instances().unwrap(), vec![ORDER]);
     driver::check(&mut store, ORDER).unwrap();
     let order = store.load(ORDER).unwrap();
     assert!(order.completed, "{order:?}");
-    let effect_places = [PAID_IN, DECLINED_IN, SHIPPED_IN, LOST_IN];
     let journal = store
         .journal(ORDER)
         .unwrap()
@@ -839,6 +848,8 @@ struct Runs {
     /// The crash points of the reference run.
     points: Vec<String>,
     reference: End,
+    /// The result and failure places of the order process.
+    effect_places: BTreeSet<usize>,
     runs: usize,
     children: usize,
 }
@@ -849,9 +860,11 @@ impl Runs {
         let dir = scratch.path().join("reference");
         std::fs::create_dir_all(&dir).unwrap();
         let log = scratch.path().join("reference.log");
+        let effect_places = Order::of(&bundle()).effect_places;
         let run = run_child(&dir, &log, None, name);
-        let reference = end(&dir, profile(name));
-        // The order went the way of a payment and a shipment.
+        let reference = end(&dir, profile(name), &effect_places);
+        // The order went the way of a payment and a shipment, past the crash points the documentation counts.
+        assert_eq!(run.points.len(), CRASH_POINTS, "{:#?}", run.points);
         assert!(reference.order.data.contains_key("payment"));
         assert!(reference.order.data.contains_key("parcel"));
         Runs {
@@ -859,6 +872,7 @@ impl Runs {
             profile: name,
             points: run.points,
             reference,
+            effect_places,
             runs: 1,
             children: 1,
         }
@@ -896,7 +910,7 @@ impl Runs {
     fn recover(&mut self, dir: &Path, log: &Path, what: &str) -> Vec<String> {
         let run = self.child(dir, log, None);
         assert!(!run.killed);
-        let end = end(dir, profile(self.profile));
+        let end = end(dir, profile(self.profile), &self.effect_places);
         assert_eq!(
             end, self.reference,
             "the end after {what} differs from the reference"
@@ -966,9 +980,9 @@ fn an_order_ends_as_without_a_crash() {
     for prefix in [
         "after commit lease",
         "handover payment",
-        "after commit fire confirm",
+        "after commit fire charge.done",
         "before commit timer",
-        "after commit fire deliver",
+        "after commit fire delivered",
     ] {
         let i = runs.find(prefix);
         runs.single(i);
