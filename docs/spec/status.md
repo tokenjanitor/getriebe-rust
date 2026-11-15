@@ -66,7 +66,7 @@ names is checked in review.
 | NET-007 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_outputs, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
 | NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-shell/tests/timers.rs |
 | NET-009 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
-| NET-010 | net.md | open | - |
+| NET-010 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_withdraw, crates/statur-core/src/proofs.rs::lemma_fire_without_withdraw, crates/statur-core/src/proofs.rs::lemma_withdraw, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs |
 | TRANS-001 | translation.md | open | - |
 | TRANS-002 | translation.md | open | - |
 | TRANS-003 | translation.md | open | - |

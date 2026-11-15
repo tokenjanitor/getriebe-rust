@@ -27,7 +27,8 @@ pub enum Request {
     Timer { place: usize, duration: u64 },
 }
 
-/// A transition: one input and one output weight per place, and the requests a firing hands to the shell.
+/// A transition: one input and one output weight per place, the requests a firing hands to the shell, and the inbox
+/// places a firing empties.
 // `Clone` serves the shell; verified code does not clone, so the derived impl needs no specification.
 #[verifier::allow(autoderive_clone_without_spec)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub struct Transition {
     pub pre: Vec<usize>,
     pub post: Vec<usize>,
     pub requests: Vec<Request>,
+    /// The inbox places that a firing empties, each once. NET-010
+    pub withdraw: Vec<usize>,
 }
 
 /// A well-formed net. Built by `Net::new`.
@@ -88,13 +91,14 @@ pub enum Output {
     Timer { index: usize, place: usize, deadline: Timestamp },
 }
 
-/// What a firing changed: its journal entry (with the consumed tokens), the produced tokens in id order, and one
-/// output per request of the transition, in order.
+/// What a firing changed: its journal entry (with the consumed tokens), the produced tokens in id order, one output
+/// per request of the transition, in order, and the tokens it removed from withdrawn places, in id order (NET-010).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Firing {
     pub entry: JournalEntry,
     pub produced: Vec<Token>,
     pub outputs: Vec<Output>,
+    pub withdrawn: Vec<Token>,
 }
 
 /// What writing into an inbox place changed: its journal entry and the new token.
@@ -115,6 +119,9 @@ pub enum NetError {
     /// Request `index` of a transition names a place that is not an inbox place, or an effect has the same result and
     /// failure place. NET-007
     Request { transition: usize, index: usize },
+    /// Withdrawn place number `index` of a transition is not an inbox place, is listed twice, or is a place that a
+    /// request of the same transition answers into. NET-010
+    Withdraw { transition: usize, index: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,13 +171,18 @@ pub open spec fn weights(v: Seq<usize>) -> Seq<nat> {
     v.map_values(|x: usize| x as nat)
 }
 
+/// The places of the list `v`.
+pub open spec fn places_of(v: Seq<usize>) -> Seq<nat> {
+    v.map_values(|p: usize| p as nat)
+}
+
 pub open spec fn ids(v: Seq<Id>) -> Seq<TokenId> {
     v.map_values(|x: Id| x as nat)
 }
 
 /// The places of the list `v`, as a set.
 pub open spec fn place_set(v: Seq<usize>) -> Set<nat> {
-    v.map_values(|p: usize| p as nat).to_set()
+    places_of(v).to_set()
 }
 
 impl View for Request {
@@ -195,6 +207,7 @@ impl View for Transition {
             pre: weights(self.pre@),
             post: weights(self.post@),
             requests: self.requests@.map_values(|r: Request| r@),
+            withdraw: places_of(self.withdraw@),
         }
     }
 }
@@ -283,7 +296,7 @@ proof fn lemma_place_set(v: Seq<usize>)
         forall|x: nat| #[trigger]
             place_set(v).contains(x) <==> exists|k: int| 0 <= k < v.len() && #[trigger] v[k] as nat == x,
 {
-    let s = v.map_values(|p: usize| p as nat);
+    let s = places_of(v);
     s.to_set_ensures();
     assert forall|x: nat| #[trigger]
         place_set(v).contains(x) <==> exists|k: int| 0 <= k < v.len() && #[trigger] v[k] as nat == x by {
@@ -300,12 +313,24 @@ proof fn lemma_place_set(v: Seq<usize>)
 
 // ---- Invariants ----
 
-/// The part of `well_formed` about one transition. NET-006, NET-007
+/// The part of `well_formed` about one transition. NET-006, NET-007, NET-010
 pub open spec fn transition_ok(net: SpecNet, tr: SpecTransition) -> bool {
     &&& tr.pre.len() == net.places
     &&& tr.post.len() == net.places
     &&& forall|p: int| 0 <= p < net.places && net.inbox.contains(p as nat) ==> #[trigger] tr.post[p] == 0
     &&& forall|i: int| 0 <= i < tr.requests.len() ==> request_ok(net, #[trigger] tr.requests[i])
+    &&& withdraw_ok(net, tr)
+}
+
+/// The part of `well_formed` about the withdrawn places of one transition. NET-010
+pub open spec fn withdraw_ok(net: SpecNet, tr: SpecTransition) -> bool {
+    &&& forall|k: int| 0 <= k < tr.withdraw.len() ==> net.inbox.contains(#[trigger] tr.withdraw[k])
+    &&& tr.withdraw.no_duplicates()
+    &&& forall|i: int, k: int|
+        0 <= i < tr.requests.len() && 0 <= k < tr.withdraw.len() ==> !answers_into(
+            #[trigger] tr.requests[i],
+            #[trigger] tr.withdraw[k],
+        )
 }
 
 impl Net {
@@ -322,6 +347,7 @@ impl Net {
             self@.transitions[t].pre.len() == self.transitions@[t].pre@.len(),
             self@.transitions[t].post.len() == self.transitions@[t].post@.len(),
             self@.transitions[t].requests.len() == self.transitions@[t].requests@.len(),
+            self@.transitions[t].withdraw.to_set() == place_set(self.transitions@[t].withdraw@),
             self@.inbox == place_set(self.inbox@),
             self@.places == self.places,
     {
@@ -520,6 +546,82 @@ fn check_transition(
             return Err(NetError::Request { transition: index, index: i });
         }
         i += 1;
+    }
+    check_withdraw(inbox, tr, index, Ghost(n))
+}
+
+/// Checks the withdrawn places of transition `tr`, number `index`, of the net `n` with the inbox places `inbox`: each
+/// is an inbox place, listed once, and no request of `tr` answers into it. NET-010
+fn check_withdraw(inbox: &Vec<usize>, tr: &Transition, index: usize, Ghost(n): Ghost<SpecNet>) -> (r: Result<
+    (),
+    NetError,
+>)
+    requires
+        n.inbox == place_set(inbox@),
+    ensures
+        r is Ok <==> withdraw_ok(n, tr@),
+{
+    let ghost w = tr@.withdraw;
+    let ghost rs = tr@.requests;
+    let mut k: usize = 0;
+    while k < tr.withdraw.len()
+        invariant
+            n.inbox == place_set(inbox@),
+            w == tr@.withdraw,
+            rs == tr@.requests,
+            w.len() == tr.withdraw@.len(),
+            rs.len() == tr.requests@.len(),
+            k <= w.len(),
+            forall|a: int| 0 <= a < k ==> n.inbox.contains(#[trigger] w[a]),
+            forall|a: int, c: int| 0 <= a < k && 0 <= c < k && a != c ==> w[a] != w[c],
+            forall|i: int, a: int| 0 <= i < rs.len() && 0 <= a < k ==> !answers_into(#[trigger] rs[i], #[trigger] w[a]),
+        decreases tr.withdraw.len() - k,
+    {
+        let p = tr.withdraw[k];
+        assert(w[k as int] == p as nat);
+        if !is_inbox(inbox.as_slice(), p) {
+            return Err(NetError::Withdraw { transition: index, index: k });
+        }
+        let mut c: usize = 0;
+        while c < k
+            invariant
+                w == tr@.withdraw,
+                w.len() == tr.withdraw@.len(),
+                k < w.len(),
+                p == tr.withdraw@[k as int],
+                c <= k,
+                forall|a: int| 0 <= a < c ==> w[a] != w[k as int],
+            decreases k - c,
+        {
+            if tr.withdraw[c] == p {
+                assert(w[c as int] == w[k as int]);
+                return Err(NetError::Withdraw { transition: index, index: k });
+            }
+            c += 1;
+        }
+        let mut i: usize = 0;
+        while i < tr.requests.len()
+            invariant
+                w == tr@.withdraw,
+                rs == tr@.requests,
+                rs.len() == tr.requests@.len(),
+                k < w.len(),
+                p as nat == w[k as int],
+                i <= rs.len(),
+                forall|a: int| 0 <= a < i ==> !answers_into(#[trigger] rs[a], w[k as int]),
+            decreases tr.requests.len() - i,
+        {
+            assert(rs[i as int] == tr.requests@[i as int]@);
+            let hit = match tr.requests[i] {
+                Request::Effect { result, failure } => result == p || failure == p,
+                Request::Timer { place, .. } => place == p,
+            };
+            if hit {
+                return Err(NetError::Withdraw { transition: index, index: k });
+            }
+            i += 1;
+        }
+        k += 1;
     }
     Ok(())
 }
@@ -775,17 +877,18 @@ impl Marking {
         Some(b)
     }
 
-    /// NET-003, NET-004, NET-005, NET-007, NET-008, FIRE-004: fires `t` with binding `b` in place. On success the
-    /// marking is the abstract `fire`, the entry is a step from the old marking to the new one, the produced tokens
-    /// are exactly the fresh ones and carry the time of the firing, and the outputs are those of the requests of `t`.
-    /// On an error the marking is unchanged.
+    /// NET-003, NET-004, NET-005, NET-007, NET-008, NET-010, FIRE-004: fires `t` with binding `b` in place. On
+    /// success the marking is the abstract `fire_withdraw`, the entry is a step from the old marking to the new one,
+    /// the produced tokens are exactly the fresh ones and carry the time of the firing, the outputs are those of the
+    /// requests of `t`, and the withdrawn tokens are exactly those of the withdrawn places that the binding does not
+    /// consume, in id order and with their timestamps. On an error the marking is unchanged.
     pub fn fire(&mut self, net: &Net, t: usize, b: Binding) -> (r: Result<Firing, FireError>)
         ensures
             match r {
                 Ok(f) => {
                     &&& is_marking(net@, old(self)@)
                     &&& enabled_by(net@, old(self)@, t as nat, b@)
-                    &&& final(self)@ == fire(net@, old(self)@, t as nat, b@)
+                    &&& final(self)@ == fire_withdraw(net@, old(self)@, t as nat, b@)
                     &&& f.entry@ == (SpecEntry::Fire { transition: t as nat, binding: b@ })
                     &&& step(net@, old(self)@, f.entry@) == Some(final(self)@)
                     &&& output_views(f.outputs@) == outputs(net@, old(self)@, t as nat, b@)
@@ -800,6 +903,17 @@ impl Marking {
                             old(self)@,
                             b@,
                         )
+                    &&& sorted(f.withdrawn@)
+                    &&& forall|p: int|
+                        0 <= p < net@.places ==> #[trigger] ids_in(f.withdrawn@, p) == if net@.transitions[
+                            t as int].withdraw.contains(p as nat) {
+                            old(self)@.tokens[p].difference(b@[p].to_set())
+                        } else {
+                            Set::<TokenId>::empty()
+                        }
+                    &&& forall|i: int|
+                        0 <= i < f.withdrawn@.len() ==> (#[trigger] f.withdrawn@[i]).place < net@.places
+                            && f.withdrawn@[i].time == old(self)@.time[f.withdrawn@[i].id as nat]
                 },
                 Err(FireError::NotEnabled) => {
                     &&& *final(self) == *old(self)
@@ -858,7 +972,17 @@ impl Marking {
         }
         match self.apply_firing(net, t, &b, now) {
             Ok(produced) => {
-                let f = Firing { entry: JournalEntry::Fire { transition: t, binding: b }, produced, outputs: outs };
+                let ghost m1 = self@;
+                let withdrawn = self.apply_withdraw(net.transitions[t].withdraw.as_slice());
+                proof {
+                    Marking::lemma_withdrawn(net@, m0, t as nat, b@, m1, withdrawn@);
+                }
+                let f = Firing {
+                    entry: JournalEntry::Fire { transition: t, binding: b },
+                    produced,
+                    outputs: outs,
+                    withdrawn,
+                };
                 proof {
                     let post = net@.transitions[t as int].post;
                     let s = f.produced@;
@@ -1478,6 +1602,237 @@ impl Marking {
         Ok(produced)
     }
 
+    /// Removes the tokens of the places `ws` and returns them in id order; see `fire`. NET-010
+    fn apply_withdraw(&mut self, ws: &[usize]) -> (r: Vec<Token>)
+        ensures
+            final(self).places_spec() == old(self).places_spec(),
+            final(self)@ == withdraw(old(self)@, place_set(ws@)),
+            sorted(r@),
+            forall|p: int|
+                0 <= p < old(self).places_spec() ==> #[trigger] ids_in(r@, p) == if place_set(ws@).contains(
+                    p as nat,
+                ) {
+                    old(self)@.tokens[p]
+                } else {
+                    Set::<TokenId>::empty()
+                },
+            forall|i: int|
+                0 <= i < r@.len() ==> (#[trigger] r@[i]).place < old(self).places_spec() && r@[i].time
+                    == old(self)@.time[r@[i].id as nat],
+    {
+        proof {
+            use_type_invariant(&*self);
+        }
+        let ghost old_rows = self.tokens@;
+        let ghost m0 = self@;
+        let ghost ps = place_set(ws@);
+        let mut removed: Vec<Token> = Vec::new();
+        // Without withdrawn places the marking stays as it is; this spares a copy of the rows on every firing.
+        if ws.is_empty() {
+            proof {
+                places_of(ws@).to_set_ensures();
+                assert(ps =~= Set::empty());
+                let v = withdraw(m0, ps);
+                assert(v.tokens =~= m0.tokens);
+                assert(v.time =~= m0.time);
+                assert forall|p: int| 0 <= p < self.places implies #[trigger] ids_in(removed@, p) == Set::<
+                    TokenId,
+                >::empty() by {
+                    assert(ids_in(removed@, p) =~= Set::<TokenId>::empty());
+                }
+            }
+            return removed;
+        }
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.tokens.len()
+            invariant
+                self.inv(),
+                old_rows == self.tokens@,
+                m0 == self@,
+                ps == place_set(ws@),
+                i <= old_rows.len(),
+                sorted(tokens@),
+                sorted(removed@),
+                forall|a: int|
+                    0 <= a < tokens@.len() ==> (#[trigger] tokens@[a]).id < self.next && tokens@[a].place
+                        < self.places,
+                forall|a: int| 0 <= a < tokens@.len() ==> old_rows.contains(#[trigger] tokens@[a]),
+                forall|a: int| 0 <= a < removed@.len() ==> old_rows.contains(#[trigger] removed@[a]),
+                forall|a: int| 0 <= a < removed@.len() ==> (#[trigger] removed@[a]).place < self.places,
+                i < old_rows.len() ==> forall|a: int|
+                    0 <= a < tokens@.len() ==> (#[trigger] tokens@[a]).id < old_rows[i as int].id,
+                i < old_rows.len() ==> forall|a: int|
+                    0 <= a < removed@.len() ==> (#[trigger] removed@[a]).id < old_rows[i as int].id,
+                forall|q: int|
+                    0 <= q < self.places ==> #[trigger] ids_in(tokens@, q) == if ps.contains(q as nat) {
+                        Set::<TokenId>::empty()
+                    } else {
+                        ids_in(old_rows.subrange(0, i as int), q)
+                    },
+                forall|q: int|
+                    0 <= q < self.places ==> #[trigger] ids_in(removed@, q) == if ps.contains(q as nat) {
+                        ids_in(old_rows.subrange(0, i as int), q)
+                    } else {
+                        Set::<TokenId>::empty()
+                    },
+            decreases self.tokens.len() - i,
+        {
+            let k = self.tokens[i];
+            let gone = is_inbox(ws, k.place);
+            let ghost before = tokens@;
+            let ghost before_removed = removed@;
+            if gone {
+                removed.push(k);
+            } else {
+                tokens.push(k);
+            }
+            proof {
+                assert(old_rows[i as int] == k);
+                assert forall|a: int| 0 <= a < tokens@.len() implies old_rows.contains(#[trigger] tokens@[a]) by {
+                    if a < before.len() {
+                        assert(tokens@[a] == before[a]);
+                    }
+                }
+                assert forall|a: int| 0 <= a < removed@.len() implies old_rows.contains(#[trigger] removed@[a]) by {
+                    if a < before_removed.len() {
+                        assert(removed@[a] == before_removed[a]);
+                    }
+                }
+                assert forall|q: int| 0 <= q < self.places implies #[trigger] ids_in(tokens@, q) == if ps.contains(
+                    q as nat,
+                ) {
+                    Set::<TokenId>::empty()
+                } else {
+                    ids_in(old_rows.subrange(0, i + 1), q)
+                } by {
+                    lemma_ids_in_prefix(old_rows, i as int, q);
+                    if !gone {
+                        lemma_ids_in_push(before, k, q);
+                    }
+                }
+                assert forall|q: int| 0 <= q < self.places implies #[trigger] ids_in(removed@, q) == if ps.contains(
+                    q as nat,
+                ) {
+                    ids_in(old_rows.subrange(0, i + 1), q)
+                } else {
+                    Set::<TokenId>::empty()
+                } by {
+                    lemma_ids_in_prefix(old_rows, i as int, q);
+                    if gone {
+                        lemma_ids_in_push(before_removed, k, q);
+                    }
+                }
+                if i + 1 < old_rows.len() {
+                    assert(old_rows[i as int].id < old_rows[i + 1].id);
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert(old_rows.subrange(0, old_rows.len() as int) =~= old_rows);
+            lemma_withdraw_rows(self.places, old_rows, tokens@, self.start as nat, self.next, ps);
+            assert forall|a: int| 0 <= a < removed@.len() implies (#[trigger] removed@[a]).place < self.places
+                && removed@[a].time == m0.time[removed@[a].id as nat] by {
+                lemma_row(self.places, old_rows, self.start as nat, self.next, removed@[a]);
+            }
+        }
+        *self = Marking { places: self.places, tokens, start: self.start, next: self.next };
+        removed
+    }
+
+    /// The withdrawn tokens of a firing in terms of the marking before it; see `fire`. `m1` is the marking after
+    /// `fire`, `self` the marking after withdrawing, and `r` the tokens `apply_withdraw` returned.
+    proof fn lemma_withdrawn(
+        net: SpecNet,
+        m0: SpecMarking,
+        t: nat,
+        b: SpecBinding,
+        m1: SpecMarking,
+        r: Seq<Token>,
+    )
+        requires
+            well_formed(net),
+            is_marking(net, m0),
+            enabled_by(net, m0, t, b),
+            m1 == fire(net, m0, t, b),
+            sorted(r),
+            forall|p: int|
+                0 <= p < net.places ==> #[trigger] ids_in(r, p) == if net.transitions[
+                    t as int].withdraw.to_set().contains(p as nat) {
+                    m1.tokens[p]
+                } else {
+                    Set::<TokenId>::empty()
+                },
+            forall|i: int|
+                0 <= i < r.len() ==> (#[trigger] r[i]).place < net.places && r[i].time == m1.time[r[i].id as nat],
+        ensures
+            forall|p: int|
+                0 <= p < net.places ==> #[trigger] ids_in(r, p) == if net.transitions[t as int].withdraw.contains(
+                    p as nat,
+                ) {
+                    m0.tokens[p].difference(b[p].to_set())
+                } else {
+                    Set::<TokenId>::empty()
+                },
+            forall|i: int|
+                0 <= i < r.len() ==> (#[trigger] r[i]).place < net.places && r[i].time == m0.time[r[i].id as nat],
+    {
+        let ws = net.transitions[t as int].withdraw;
+        ws.to_set_ensures();
+        crate::proofs::lemma_fire_spares_inbox(net, m0, t, b);
+        crate::proofs::lemma_fire_effect(net, m0, t, b);
+        crate::proofs::lemma_fire_times(net, m0, t, b);
+        assert forall|p: int| 0 <= p < net.places && #[trigger] ws.contains(p as nat) implies net.inbox.contains(
+            p as nat,
+        ) && m1.tokens[p] == m0.tokens[p].difference(b[p].to_set()) by {
+            let k = choose|k: int| 0 <= k < ws.len() && ws[k] == p as nat;
+            assert(net.inbox.contains(ws[k]));
+            b[p].to_set_ensures();
+            assert(m1.tokens[p] <= m0.tokens[p]);
+            assert forall|id: TokenId| m1.tokens[p].contains(id) <==> #[trigger] m0.tokens[p].difference(
+                b[p].to_set(),
+            ).contains(id) by {
+                if m1.tokens[p].contains(id) {
+                    assert(m0.tokens[p].contains(id));
+                    if b[p].contains(id) {
+                        let a = choose|a: int| 0 <= a < b[p].len() && b[p][a] == id;
+                        assert(!m1.tokens[p].contains(b[p][a]));
+                    }
+                }
+                if m0.tokens[p].difference(b[p].to_set()).contains(id) {
+                    assert(m1.tokens[p] == m0.tokens[p].difference(b[p].to_set()).union(
+                        fresh(net.transitions[t as int].post, m0.next, p),
+                    ));
+                }
+            }
+            assert(m1.tokens[p] =~= m0.tokens[p].difference(b[p].to_set()));
+        }
+        assert forall|p: int| 0 <= p < net.places implies #[trigger] ids_in(r, p) == if ws.contains(p as nat) {
+            m0.tokens[p].difference(b[p].to_set())
+        } else {
+            Set::<TokenId>::empty()
+        } by {
+            if ws.contains(p as nat) {
+                assert(m1.tokens[p] == m0.tokens[p].difference(b[p].to_set()));
+            }
+        }
+        assert forall|i: int| 0 <= i < r.len() implies (#[trigger] r[i]).place < net.places && r[i].time
+            == m0.time[r[i].id as nat] by {
+            let p = r[i].place as int;
+            let id = r[i].id as nat;
+            lemma_ids_in_has(r, p, i);
+            assert(ids_in(r, p).contains(id));
+            if !ws.contains(p as nat) {
+                assert(ids_in(r, p) == Set::<TokenId>::empty());
+            }
+            assert(m1.tokens[p] == m0.tokens[p].difference(b[p].to_set()));
+            assert(m0.tokens[p].contains(id));
+            assert(id < m0.next);
+            assert(m1.tokens[p].contains(id));
+        }
+    }
+
     /// Writes a token with timestamp `time` into the inbox place `p` and returns it; see `write_inbox`.
     fn apply_inbox(&mut self, Ghost(net): Ghost<SpecNet>, p: usize, time: Timestamp) -> (r: Result<Token, ()>)
         requires
@@ -1635,7 +1990,12 @@ impl Marking {
                     }
                     let now = m.firing_time(binding);
                     match m.apply_firing(net, *transition, binding, now) {
-                        Ok(_) => {},
+                        Ok(_) => {
+                            proof {
+                                net.lemma_view(*transition as int);
+                            }
+                            m.apply_withdraw(net.transitions[*transition].withdraw.as_slice());
+                        },
                         Err(()) => {
                             proof {
                                 assert(exhausted_at(net@, w, start as nat, jj, i as int));
@@ -1674,6 +2034,62 @@ impl Marking {
         assert(jj.subrange(0, jj.len() as int) =~= jj);
         Ok(m)
     }
+}
+
+/// Rows kept from `s` when the places `ps` are withdrawn stand for `withdraw` of the marking of `s`. NET-010
+proof fn lemma_withdraw_rows(places: usize, s: Seq<Token>, kept: Seq<Token>, start: nat, next: u64, ps: Set<nat>)
+    requires
+        rows_ok(places, s, next),
+        sorted(kept),
+        forall|a: int| 0 <= a < kept.len() ==> s.contains(#[trigger] kept[a]),
+        forall|q: int|
+            0 <= q < places ==> #[trigger] ids_in(kept, q) == if ps.contains(q as nat) {
+                Set::<TokenId>::empty()
+            } else {
+                ids_in(s, q)
+            },
+    ensures
+        rows_view(places as nat, kept, start, next as nat) == withdraw(
+            rows_view(places as nat, s, start, next as nat),
+            ps,
+        ),
+{
+    let m0 = rows_view(places as nat, s, start, next as nat);
+    let v = rows_view(places as nat, kept, start, next as nat);
+    let wv = withdraw(m0, ps);
+    assert(v.tokens =~= wv.tokens);
+    lemma_union_all(v.tokens);
+    lemma_union_all(m0.tokens);
+    assert forall|id: TokenId| #[trigger] union_all(v.tokens).contains(id) implies m0.time.dom().contains(id)
+        && time_of(kept, id) == m0.time[id] by {
+        let q = choose|q: int| 0 <= q < v.tokens.len() && #[trigger] v.tokens[q].contains(id);
+        let c = lemma_ids_in_index(kept, q, id);
+        lemma_time_of_sorted(kept, c);
+        let d = choose|d: int| 0 <= d < s.len() && s[d] == kept[c];
+        lemma_time_of_sorted(s, d);
+        lemma_ids_in_has(s, q, d);
+        assert(m0.tokens[q].contains(id));
+    }
+    assert(v.time =~= wv.time);
+}
+
+/// A row of a marking: its id lies in its place and carries its timestamp.
+proof fn lemma_row(places: usize, s: Seq<Token>, start: nat, next: u64, k: Token)
+    requires
+        rows_ok(places, s, next),
+        s.contains(k),
+    ensures
+        k.place < places,
+        rows_view(places as nat, s, start, next as nat).tokens[k.place as int].contains(k.id as nat),
+        rows_view(places as nat, s, start, next as nat).time.contains_key(k.id as nat),
+        rows_view(places as nat, s, start, next as nat).time[k.id as nat] == k.time,
+{
+    let m = rows_view(places as nat, s, start, next as nat);
+    let d = choose|d: int| 0 <= d < s.len() && s[d] == k;
+    lemma_time_of_sorted(s, d);
+    lemma_ids_in_has(s, k.place as int, d);
+    lemma_union_all(m.tokens);
+    assert(m.tokens[k.place as int].contains(k.id as nat));
 }
 
 /// Issues `w[p]` new tokens in each place `p`, with consecutive ids from `next`, place by place, all stamped `time`.
