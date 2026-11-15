@@ -47,6 +47,8 @@ pub enum Code {
     JoinWait,
     JoinBlock,
     JoinCycle,
+    MultiOut,
+    MultiSize,
 }
 
 impl Code {
@@ -94,6 +96,8 @@ impl Code {
             Code::JoinWait => "E-JOIN-WAIT",
             Code::JoinBlock => "E-JOIN-BLOCK",
             Code::JoinCycle => "E-JOIN-CYCLE",
+            Code::MultiOut => "E-MULTI-OUT",
+            Code::MultiSize => "E-MULTI-SIZE",
         }
     }
 }

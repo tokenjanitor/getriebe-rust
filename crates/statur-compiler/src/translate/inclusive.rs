@@ -134,7 +134,7 @@ impl Builder<'_> {
             .iter()
             .copied()
             .find(|&k| b.edges[k].cond == Cond::Default);
-        let masks: Vec<u32> = inclusive::sets(sc.process, &conditions)
+        let masks: Vec<u32> = inclusive::sets(&sc.data(), &conditions)
             .into_iter()
             .filter(|&m| m != 0)
             .collect();

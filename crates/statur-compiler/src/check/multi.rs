@@ -1,0 +1,424 @@
+//! Multi-instance nodes (LANG-019, DATA-008): what the checks and the translation share about them, the body
+//! variables and the variables of the copies, and the checks of the nodes with a fixed count. A count from a variable
+//! (TRANS-030) and a list (`over`) are not translated yet (`E-NOT-YET`).
+//!
+//! The checks: the body is a task with a handler, a call activity or a sub-process, `multi` and `count` go together and
+//! not with `loop` (`E-ATTR`), the count is at most [`MAX_COPIES`] (`E-MULTI-SIZE`), the body waits for no message
+//! (`E-NOT-YET`), `index` and `count` are read and not written inside it (`E-ATTR`), a called process that is the body
+//! declares them as `int` if at all (`E-CALL-DATA`), and no plain read outside a body relies on a variable that only
+//! the copies write (`E-MULTI-OUT`). One outgoing edge (`E-LOOP-OUT`) is checked with the edges, and the host of a
+//! boundary event (`E-BOUNDARY-HOST`) with the boundary events.
+
+use std::collections::{BTreeSet, HashSet};
+
+use super::{Checker, declared};
+use crate::diag::Code;
+use crate::expr;
+use crate::graph::{Block, Cond, DataDecl, Event, Kind, Node, Process, Type, Value};
+
+/// The largest number of copies of a multi-instance node (`E-MULTI-SIZE`, TRANS-028).
+pub(crate) const MAX_COPIES: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    Parallel,
+    Sequential,
+}
+
+/// A multi-instance node with a fixed count: its order and its number of copies *K*.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Multi {
+    pub order: Order,
+    pub copies: u32,
+}
+
+/// The multi-instance node that `n` is, if it has `multi` and a count that is a number from 1 to [`MAX_COPIES`].
+pub(crate) fn multi(n: &Node) -> Option<Multi> {
+    let order = match n.words("multi") {
+        [w] if w == "parallel" => Order::Parallel,
+        [w] if w == "sequential" => Order::Sequential,
+        _ => return None,
+    };
+    let copies = match n.words("count") {
+        [w] if w.bytes().all(|b| b.is_ascii_digit()) => w.parse().ok()?,
+        _ => return None,
+    };
+    (1..=MAX_COPIES)
+        .contains(&copies)
+        .then_some(Multi { order, copies })
+}
+
+/// The body variables of a multi-instance node `n` (DATA-008): the `out` variables of a task or a call activity, and
+/// for a sub-process those named in the `out` lists of the nodes of its block at any depth, except inside a nested
+/// multi-instance node, whose copies write their own. `index` and `count` are left out; inside the body they name the
+/// copy (LANG-019).
+pub(crate) fn body_vars(n: &Node) -> BTreeSet<String> {
+    fn walk(n: &Node, out: &mut BTreeSet<String>) {
+        out.extend(n.words("out").iter().cloned());
+        if let Some(b) = &n.block {
+            for m in b.nodes.iter().filter(|m| m.attr("multi").is_none()) {
+                walk(m, out);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(n, &mut out);
+    out.remove("index");
+    out.remove("count");
+    out
+}
+
+/// The variables of the copies of the multi-instance nodes of process `p`, nested ones too, with their declarations
+/// (DATA-008): `m.count`, an `int` with the range *K*..*K* that is control data, and for every copy *k* `m.k.index`,
+/// an `int` with the range *k*..*k*, and `m.k.v` like `v` for every declared body variable `v`. The variables of a
+/// node in the body of a sub-process are named under its copy (`m.2.n.3.v`).
+pub(crate) fn copy_vars(p: &Process) -> Vec<DataDecl> {
+    let mut out = Vec::new();
+    block_copy_vars(&p.body, &p.data, "", &mut out);
+    out
+}
+
+fn block_copy_vars(b: &Block, data: &[DataDecl], prefix: &str, out: &mut Vec<DataDecl>) {
+    for n in &b.nodes {
+        node_copy_vars(n, data, prefix, out);
+    }
+}
+
+/// The variables of the copies of node `n` and of the nodes inside it, named under `prefix`.
+pub(crate) fn node_copy_vars(n: &Node, data: &[DataDecl], prefix: &str, out: &mut Vec<DataDecl>) {
+    let Some(m) = multi(n) else {
+        if let Some(b) = &n.block {
+            block_copy_vars(b, data, prefix, out);
+        }
+        return;
+    };
+    let decl = |name: String, ty: Type, control: bool| DataDecl {
+        name,
+        ty,
+        control,
+        correlation: false,
+        line: n.line,
+    };
+    let k_max = i64::from(m.copies);
+    out.push(decl(
+        format!("{prefix}{}.count", n.id),
+        Type::Int(Some((k_max, k_max))),
+        true,
+    ));
+    let body = body_vars(n);
+    for k in 1..=m.copies {
+        let copy = format!("{prefix}{}.{k}.", n.id);
+        let k = i64::from(k);
+        out.push(decl(format!("{copy}index"), Type::Int(Some((k, k))), false));
+        for v in &body {
+            if let Some(d) = declared_in(data, v) {
+                out.push(decl(format!("{copy}{v}"), d.ty.clone(), d.control));
+            }
+        }
+        if let Some(b) = &n.block {
+            block_copy_vars(b, data, &copy, out);
+        }
+    }
+}
+
+fn declared_in<'d>(data: &'d [DataDecl], name: &str) -> Option<&'d DataDecl> {
+    data.iter().find(|d| d.name == name)
+}
+
+/// The data that conditions and variable lists see in a block: inside the body of multi-instance node `inner` (the
+/// innermost one, if any), `index` and `count` of its copy and the variables of copies nested in it under their names
+/// relative to the copy; then the declared data of `p`, and the variables of all copies under their full names.
+pub(crate) fn view(p: &Process, inner: Option<&Node>) -> Vec<DataDecl> {
+    let mut out = inner.map(|m| implicit(p, m)).unwrap_or_default();
+    out.extend(p.data.iter().cloned());
+    out.extend(copy_vars(p));
+    out
+}
+
+/// What the body of multi-instance node `m` of process `p` sees besides the data of the process: `index` and `count`
+/// first, then the variables of the copies nested in the body under their names relative to the copy.
+pub(crate) fn implicit(p: &Process, m: &Node) -> Vec<DataDecl> {
+    let mut out = Vec::new();
+    let implicit = |name: &str, ty: Type, control: bool| DataDecl {
+        name: name.to_string(),
+        ty,
+        control,
+        correlation: false,
+        line: m.line,
+    };
+    // Without a fixed count (not translated yet), `index` and `count` are plain ints.
+    let (index, count) = match multi(m) {
+        Some(spec) => {
+            let k_max = i64::from(spec.copies);
+            (Type::Int(Some((1, k_max))), Type::Int(Some((k_max, k_max))))
+        }
+        None => (Type::Int(None), Type::Int(None)),
+    };
+    let fixed = matches!(count, Type::Int(Some(_)));
+    out.push(implicit("index", index, false));
+    out.push(implicit("count", count, fixed));
+    if let Some(b) = &m.block {
+        block_copy_vars(b, &p.data, "", &mut out);
+    }
+    out
+}
+
+/// Every node of process `p` that lies in the body of a multi-instance node, with the innermost such node; the node
+/// itself counts as its own body.
+pub(crate) fn bodies(p: &Process) -> Vec<(&Node, &Node)> {
+    fn walk<'p>(b: &'p Block, inner: Option<&'p Node>, out: &mut Vec<(&'p Node, &'p Node)>) {
+        for n in &b.nodes {
+            let here = if n.attr("multi").is_some() {
+                Some(n)
+            } else {
+                inner
+            };
+            if let Some(m) = here {
+                out.push((n, m));
+            }
+            if let Some(inner) = &n.block {
+                walk(inner, here, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&p.body, None, &mut out);
+    out
+}
+
+/// Whether node `n` waits for a message: a message catch, a `receive` task, a message boundary event or the message
+/// start of an event sub-process.
+fn waits_for_message(n: &Node) -> bool {
+    let message = matches!(n.event, Some(Event::Message(_)));
+    match n.kind {
+        Kind::Catch | Kind::Receive | Kind::Boundary => message,
+        Kind::EventSubprocess => n.block.as_ref().is_some_and(|b| {
+            b.nodes
+                .iter()
+                .any(|s| s.kind == Kind::Start && matches!(s.event, Some(Event::Message(_))))
+        }),
+        _ => false,
+    }
+}
+
+impl Checker<'_> {
+    /// The attributes of a multi-instance node `n` (LANG-019); nothing for a node without `multi`, `count` and `over`.
+    pub(super) fn multi_node(&mut self, p: &Process, n: &Node) {
+        if n.attr("over").is_some() {
+            self.not_yet(p, n.line, "Multi-instance over a list (`over`)");
+            return;
+        }
+        let (has_multi, has_count) = (n.attr("multi").is_some(), n.attr("count").is_some());
+        if !has_multi && !has_count {
+            return;
+        }
+        if has_multi != has_count {
+            let hint = "Write for example `[multi=parallel count=3]`.";
+            self.report(
+                p,
+                n.line,
+                Code::Attr,
+                "The attributes `multi` and `count` go together.",
+                hint,
+            );
+        }
+        let body = (n.kind.is_handler_task()
+            && !(n.kind == Kind::Send && matches!(n.event, Some(Event::Message(_)))))
+            || matches!(n.kind, Kind::Call | Kind::Subprocess);
+        // A kind that takes no `multi` at all is reported with the attributes.
+        if !body && super::allowed(n.kind, &n.event).contains(&"multi") {
+            let message = format!(
+                "A `{}` node cannot be the body of a multi-instance node.",
+                n.kind.keyword()
+            );
+            let hint = "Run a task with a handler, a call activity or a sub-process once per copy.";
+            self.report(p, n.line, Code::Attr, message, hint);
+        }
+        if n.attr("loop").is_some() {
+            let hint = "Use either `loop` or `multi`; a sub-process can hold a loop inside a multi-instance node.";
+            self.report(
+                p,
+                n.line,
+                Code::Attr,
+                "A node cannot have both `loop` and `multi`.",
+                hint,
+            );
+        }
+        if let Some(Value::Words(w)) = n.attr("count")
+            && let [count] = w.as_slice()
+        {
+            if count.bytes().all(|b| b.is_ascii_digit()) {
+                if count.parse::<u32>().is_ok_and(|k| k > MAX_COPIES) {
+                    let message = format!(
+                        "`{}` has {count} copies, more than the {MAX_COPIES} that the translation builds.",
+                        n.id
+                    );
+                    let hint =
+                        "Use at most 16 copies; a larger number needs instances of their own.";
+                    self.report(p, n.line, Code::MultiSize, message, hint);
+                }
+            } else if crate::parse::is_id(count) {
+                self.not_yet(p, n.line, "Multi-instance with a count from a variable");
+            }
+        }
+        if body && has_multi && self.holds(n, &waits_for_message, &mut HashSet::new()) {
+            self.not_yet(p, n.line, "A multi-instance body that waits for a message");
+        }
+    }
+
+    /// The calls in the bodies of multi-instance nodes with a fixed count (LANG-019, DATA-008): `index` and `count`
+    /// that a call gets as `in`, and for a call that is the body those it declares, are the copy's, so the called
+    /// process declares them as an `int` whose range holds every value they take (1 to *K* and *K*), `E-CALL-DATA`.
+    pub(super) fn body_calls(&mut self, p: &Process) {
+        for (n, m) in bodies(p) {
+            let (Kind::Call, [target], Some(spec)) = (n.kind, n.words("process"), multi(m)) else {
+                continue;
+            };
+            let Some(&q) = self.by_id.get(target.as_str()) else {
+                continue;
+            };
+            let k_max = i64::from(spec.copies);
+            for (name, lo, hi) in [("index", 1, k_max), ("count", k_max, k_max)] {
+                let given = n.words("in").iter().any(|v| v == name);
+                let shared = n.id == m.id;
+                let message = match declared(q, name) {
+                    None if given => format!(
+                        "`{name}` in `in=` of `{}` is not declared in process `{target}`.",
+                        n.id
+                    ),
+                    Some(d) if given || shared => match d.ty {
+                        Type::Int(None) => continue,
+                        Type::Int(Some((a, b))) if a <= lo && hi <= b => continue,
+                        ref ty => format!(
+                            "`{name}` is {ty} in process `{target}`, but in `{}` it is an int from {lo} to {hi}.",
+                            n.id
+                        ),
+                    },
+                    _ => continue,
+                };
+                let hint = "Inside a multi-instance node, `index` and `count` are those of the copy; declare them in \
+                            the called process as an int whose range holds their values.";
+                self.report(p, n.line, Code::CallData, message, hint);
+            }
+        }
+    }
+
+    /// Inside the body of a multi-instance node, `index` and `count` are read only (DATA-008): no `out` names them.
+    pub(super) fn copy_writes(&mut self, p: &Process) {
+        for (n, m) in bodies(p) {
+            for v in n.words("out") {
+                if v == "index" || v == "count" {
+                    let message = format!(
+                        "`{}` writes `{v}`, which in the body of `{}` is the {} of the copy.",
+                        n.id,
+                        m.id,
+                        if v == "index" { "number" } else { "count" }
+                    );
+                    let hint = "`index` and `count` are given by the copy; write the result into another variable.";
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
+        }
+    }
+
+    /// `E-MULTI-OUT` (LANG-019, DATA-008): a plain read of a body variable where no copy means it and no node outside
+    /// a body writes it.
+    pub(super) fn multi_out(&mut self, p: &Process) {
+        let mut all_body: BTreeSet<String> = BTreeSet::new();
+        let mut reads: Vec<(String, u32)> = Vec::new();
+        let mut writes: HashSet<String> = HashSet::new();
+        walk(
+            p,
+            &p.body,
+            &mut Vec::new(),
+            &mut all_body,
+            &mut reads,
+            &mut writes,
+        );
+        // The multi-instance nodes whose copies write each body variable, in file order.
+        let mut owners: Vec<(&str, BTreeSet<String>)> = Vec::new();
+        for (n, m) in bodies(p) {
+            if n.id == m.id {
+                owners.push((m.id.as_str(), body_vars(m)));
+            }
+        }
+        let mut reported = HashSet::new();
+        for (v, line) in reads {
+            if all_body.contains(&v) && !writes.contains(&v) && reported.insert((v.clone(), line)) {
+                let ids: Vec<&str> = owners
+                    .iter()
+                    .filter(|(_, body)| body.contains(&v))
+                    .map(|&(id, _)| id)
+                    .collect();
+                let message = format!(
+                    "`{v}` is read here, but only the copies of `{}` write it, each under its own name.",
+                    ids.join("`, `")
+                );
+                let hint = format!(
+                    "Read the variable of one copy, for example `{}.1.{v}`, or write `{v}` outside the multi-instance \
+                     node.",
+                    ids.first().copied().unwrap_or("m")
+                );
+                self.report(p, line, Code::MultiOut, message, hint);
+            }
+        }
+    }
+}
+
+/// Collects the body variables of all multi-instance nodes, the plain reads (variable and line) and the plain writes of
+/// block `b`, with `layers` the body variables of the copies around it, innermost last.
+fn walk(
+    p: &Process,
+    b: &Block,
+    layers: &mut Vec<BTreeSet<String>>,
+    all_body: &mut BTreeSet<String>,
+    reads: &mut Vec<(String, u32)>,
+    writes: &mut HashSet<String>,
+) {
+    let plain = |layers: &[BTreeSet<String>], v: &str| {
+        !(layers.iter().any(|l| l.contains(v))
+            || (!layers.is_empty() && (v == "index" || v == "count")))
+    };
+    for e in &b.edges {
+        if let Cond::When(c) = &e.cond {
+            for v in expr::variables(c, &p.data) {
+                if plain(layers, v) {
+                    reads.push((v.to_string(), e.line));
+                }
+            }
+        }
+    }
+    for n in &b.nodes {
+        let own = n.attr("multi").is_some();
+        if own {
+            let body = body_vars(n);
+            all_body.extend(body.iter().cloned());
+            layers.push(body);
+        }
+        for key in ["in", "key"] {
+            for v in n.words(key) {
+                if plain(layers, v) {
+                    reads.push((v.clone(), n.line));
+                }
+            }
+        }
+        if let Some(Value::Expr(c)) = n.attr("while") {
+            for v in expr::variables(c, &p.data) {
+                if plain(layers, v) {
+                    reads.push((v.to_string(), n.line));
+                }
+            }
+        }
+        for v in n.words("out") {
+            if plain(layers, v) {
+                writes.insert(v.clone());
+            }
+        }
+        if let Some(inner) = &n.block {
+            walk(p, inner, layers, all_body, reads, writes);
+        }
+        if own {
+            layers.pop();
+        }
+    }
+}
