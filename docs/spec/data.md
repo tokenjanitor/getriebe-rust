@@ -53,15 +53,21 @@ workflow layer become guards on transitions, which are evaluated on the instance
   variables* of *m* are the variables that its body writes: the `out` variables of a task or a call activity (a call
   writes them back under the names of the copy, TRANS-016) and, for a sub-process, the variables named in the `out`
   lists of the nodes of its block at any depth. Every copy has its own variable `m.k.v` for each body variable *v*,
-  declared like *v* and unset when the split or entry transition fires; inside copy *k*, `v` means `m.k.v`, `index` means
-  `m.k.index` and `count` means `m.count`. The plain *v* stays declared with its type, and *m* never writes it. Outside
+  declared like *v* and unset when the split or entry transition fires, so that a body that reads *v* before it has
+  written it reads an unset value; inside copy *k*, `v` means `m.k.v`, `index` means `m.k.index` and `count` means
+  `m.count`. The plain *v* stays declared with its type, and *m* never writes it. A skipped copy leaves its variables
+  unset, and a guard that reads one is not enabled (DATA-005). For a call activity as the body, the called process is
+  named `m.k` (TRANS-016), so its variables are the variables of the copy: `in` copies a variable of the caller into
+  `m.k.a`, an `out` variable is `m.k.v` already and is not copied back, and `index` and `count`, passed as `in`, are
+  `m.k.index` and `m.count`. Outside
   the body the variables of copies are read by their full names, in conditions and `in` lists (`m.2.v`); a read of the
   plain *v* outside the body, where no node outside the body writes *v*, is `E-MULTI-OUT`. A nested multi-instance node
   adds its own parts to the names (`m.2.n.3.v`).
 - **DATA-009** The description of an effect request gives each of its input variables and each of its result variables
   (FIRE-010, FIRE-011) an *alias*: the name under which the handler gets the input and answers with the result. The
   store hands an input out under its alias, and writes a result that comes back under an alias into the variable
-  behind it; a result under a name that is no alias of the request is dropped like a result outside its variables.
+  behind it; a result under a name that is no alias of the request names no declared variable, fails the check of
+  DATA-002 and is dropped as FIRE-011 says.
   The alias of a variable is the name written in the model, so it is the name of the variable except in a copy of a
   multi-instance node, where the alias of `m.k.v` is `v`, that of `m.k.index` is `index` and that of `m.count` is
   `count`. A handler thus sees the same names in every copy and learns which copy it serves by `index`. The aliases of

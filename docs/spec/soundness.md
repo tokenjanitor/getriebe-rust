@@ -112,7 +112,7 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 
 What a verdict says about real runs depends on how exact the abstraction is. With control data only and the assumptions
 of SOUND-003, it says what happens. Otherwise `P-SAFE` and `P-LIVE` are reliable in one direction (a place that cannot
-hold two tokens in the abstraction cannot in reality; a transition dead in the abstraction is dead in reality), and
+hold more than its capacity in the abstraction cannot in reality; a transition dead in the abstraction is dead in reality), and
 `P-COMPLETE` is a statement about the model under free choice of the conditions that are not control data: a stuck state
 may be unreachable for the real data, or an order of timers may be fixed by their durations. The counterexample shows
 the choices it relies on, so that a person can judge it.
@@ -135,10 +135,11 @@ more; a person reads the counterexample, whose answer step shows the result that
   needs the whole graph (a run that goes on but never reaches completion, a transition that never fires) is *unknown*
   when the budget is reached. A property that is not checked under its policy (SOUND-010) has the verdict *not checked*.
   A verdict never reads *holds* because the budget ran out.
-- **SOUND-009** A configuration names a profile, which sets the budget, and may override the budget. The profiles are `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2
-  000 000 states; these values are provisional until the measurement of the explorer fixes them. `quick` is the default
-  and must be enough for the example models, so that *unknown* is not routine. A configuration also names a mode of
-  exploration. The only mode is the exhaustive search; the parameter keeps room for others (SOUND-014).
+- **SOUND-009** A configuration names a profile, which sets the budget, and may override the budget. The profiles are
+  `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2 000 000 states; these values are
+  provisional until the measurement of the explorer fixes them. `quick` is the default and must be enough for the
+  example models, so that *unknown* is not routine. A configuration also names a mode of exploration. The only mode is
+  the exhaustive search; the parameter keeps room for others (SOUND-014).
 - **SOUND-010** A configuration gives each property a policy: `enforce`, `warn` or `skip`. The policy says what the
   caller does with a finding, not what the check computes, except that a property under `skip` is not evaluated and has
   the verdict *not checked*. Under `enforce`, a verdict other than *holds* makes the caller reject the model: *violated*
@@ -202,12 +203,14 @@ takes where a catcher exists (SOUND-003). They enter the check with their transl
 the catalogue. There is no property for what is left in a scope: after a firing with a reset, the places of the scope
 are empty (NET-011), and a place that the translation forgot in the place set of a scope (TRANS-005) shows up in the
 check of the whole instance as a token that blocks completion (`P-COMPLETE`) or as too many tokens (`P-SAFE`), and in
-the test of the place sets that every construct has. Multi-instance nodes, partial joins and inclusive gateways add no step to the stepper:
-their schemes are ordinary firings with guards, data functions and counter places (TRANS-025 to TRANS-031), and the
-capacity of a counter is the bound that the check holds it to (SOUND-006). They enter the check with their translation,
-together with flawed models in the catalogue: a partial join whose branch never delivers, a partial join in a cycle, an
-inclusive block with a branch that is not closed, a multi-instance node whose body can be rejected. Constructs of later
-milestones that need a new step add it to the stepper. The explorer takes its steps only from the stepper, so a new
-step enters the check there, together with the flawed models that show its findings and, where it adds a property, with
-that property marked experimental (SOUND-014). What the check does not do: it takes no user-written properties (temporal formulas),
-only these; it does not check data flow (a variable that is read before it is written); and it computes no durations.
+the test of the place sets that every construct has. Multi-instance nodes, partial joins and inclusive gateways add no
+step to the stepper: their schemes are ordinary firings with guards, data functions and counter places (TRANS-025 to
+TRANS-031), and the capacity of a counter is the bound that the check holds it to (SOUND-006). They enter the check with
+their translation, together with flawed models in the catalogue: a partial join whose branch can fail to deliver, a
+branch that delivers twice (a counter over its capacity), a multi-instance node whose body can reject. Structural flaws
+that the compiler rejects first (a partial join in a cycle, an inclusive block that is not closed) never reach the
+check. Constructs of later milestones that need a new step add it to the stepper. The explorer takes its steps only from
+the stepper, so a new step enters the check there, together with the flawed models that show its findings and, where it
+adds a property, with that property marked experimental (SOUND-014). What the check does not do: it takes no
+user-written properties (temporal formulas), only these; it does not check data flow (a variable that is read before it
+is written); and it computes no durations.

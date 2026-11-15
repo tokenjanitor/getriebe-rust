@@ -135,7 +135,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `retry` | a duration | `throw`, `send … message`, `end … message` |
 | `loop`, `while` | no value, a condition; only together | tasks except `send … message`, `call`, `subprocess`; not with `multi` |
 | `process` | a process id (required) | `call` |
-| `multi`, `count` | `parallel` or `sequential`; a whole number from 1 to 16, or a variable; only together | handler tasks, `call`, `subprocess` (LANG-019) |
+| `multi`, `count` | `parallel` or `sequential`; a whole number of at least 1 (`E-MULTI-SIZE` above 16), or a variable; only together | handler tasks, `call`, `subprocess` (LANG-019) |
 | `over` | a variable | none yet (`E-NOT-YET`) |
 | `wait` | a whole number of at least 1 | `and` (LANG-020) |
 | `nonint` | no value | `boundary` and `start` of an event sub-process, with a `timer` or `message` |
@@ -219,26 +219,33 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 
 - **LANG-019** A node with `multi` (`parallel` or `sequential`) and `count` runs its body once per copy. The body is a
   handler task, a call activity or an embedded sub-process (`E-ATTR` for any other kind, for `multi` without `count`
-  or `count` without `multi`, and for `loop` on the same node). `count` is a whole number from 1 to 16, or the name
-  of a variable of type `int` with a range that is marked `control` (`E-MULTI-UNBOUNDED` for another variable,
-  `E-DATA-UNKNOWN` if it is not declared). *K*, the number of copies the translation builds, is the number, or the
-  upper bound of the range; it is at most 16 (`E-MULTI-SIZE`, a limit of the translation, TRANS-028). *n*, the number
-  of copies that run, is the number, or the value of the variable when the node starts; it lies between the lower
-  bound *lo* of the range and *K* (for a number, *lo* = *n* = *K*). The node has exactly one outgoing edge
-  (`E-LOOP-OUT`, LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body, `index` is the
-  number of the copy, from 1, and `count` is *n*; both are implicit and declared by no `data` line. The variables
-  that the body writes are the copy's own (DATA-008): a plain read of such a variable outside the body is
-  `E-MULTI-OUT`, since the copies write no plain variable. A parallel node joins its copies itself or at a partial
-  join behind it (TRANS-028, LANG-020); a sequential node needs no join (TRANS-029).
+  or `count` without `multi`, and for `loop` on the same node). A block or called process that is a body does not wait
+  for a message (message catch, `receive` task, message start of an event sub-process): the copies would share the
+  message place (`E-NOT-YET`). `count` is a whole number of at least 1, or the name of a variable of type `int` with a
+  range that is marked `control` (`E-MULTI-UNBOUNDED` for another variable, `E-DATA-UNKNOWN` if it is not declared).
+  *K*, the number of copies the translation builds, is the number, or the upper bound of the range; it is at least 1
+  and at most 16 (`E-MULTI-SIZE`, a limit of the translation, TRANS-028). *n*, the number of copies that run, is the
+  number, or the value of the variable when the node starts; it lies between the lower bound *lo* of the range, taken
+  as 0 if it is negative, and *K* (for a number, *lo* = *n* = *K*). If the variable is unset when the node starts,
+  `m.count` is unset and the guards of the copies cannot be evaluated (DATA-005): the instance is stuck, which the
+  model check shows (SOUND-004); the start data should set it. The node has exactly one outgoing edge (`E-LOOP-OUT`,
+  LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body, `index` is the number of the copy,
+  from 1, and `count` is *n*; both are implicit and hide a declared variable of the same name there. The variables
+  that the body writes are the copy's own (DATA-008): a plain read of such a variable outside the body, where no node
+  outside the body writes it, is `E-MULTI-OUT`, since the copies write no plain variable. A parallel node joins its
+  copies itself or at a partial join behind it (TRANS-028, LANG-020); a sequential node needs no join (TRANS-029).
 - **LANG-020** An `and` node with `wait=w` is a partial join. It closes a *block* (TRANS-004): either an `and` split
   and the branches that end in the join, or a parallel multi-instance node, when the join has the node as its only
-  predecessor; the copies are then the branches. A join that closes no block is `E-JOIN-BLOCK`. Let *m* be the number
-  of branches: the number of incoming edges of the join, or *K* of the multi-instance node. `wait` is at least 1
+  predecessor; the copies are then the branches. A join that closes no block, and follows no multi-instance node, is
+  `E-JOIN-BLOCK`; behind a sequential multi-instance node, which has one token only, it is `E-JOIN-WAIT`. Let *m* be the
+  number of branches: the number of incoming edges of the join, or *K* of the multi-instance node. `wait` is at least 1
   (`E-ATTR`) and at most *m* and, behind a multi-instance node with a count from a variable, at most the lower bound
-  *lo* of its range; otherwise `E-JOIN-WAIT`, and also behind a sequential multi-instance node, which has one token
-  only. A `wait` equal to *m* is a parallel join. A partial join is not allowed on a cycle (`E-JOIN-CYCLE`); a node is
-  on a cycle if a path of edges leads from it back to it in its block, or if the node of an enclosing sub-process or
-  call activity is on a cycle, or if it has `loop`. A partial join in a branch of an inclusive block is `E-OR-BLOCK`.
+  *lo* of its range; otherwise `E-JOIN-WAIT`. A `wait` equal to *m* is a parallel join. A partial join is not allowed on
+  a cycle (`E-JOIN-CYCLE`); a node is on a cycle if a path of edges leads from it back to it in its block, or if the
+  node of an enclosing sub-process or call activity is on a cycle, or if it has `loop`. A partial join stands at the top
+  level of a process that no call activity calls, not in the block of a sub-process or event sub-process: the late
+  branches run on after the join, and a scope would end, copy its results or settle its boundary events before they
+  have finished (`E-JOIN-BLOCK`). A partial join in a branch of an inclusive block is `E-OR-BLOCK`.
 - **LANG-021** An `or` gateway with several outgoing edges is an inclusive split, one with several incoming edges an
   inclusive join. A join closes the block of one split (TRANS-004) and a split is closed by one join (`E-OR-BLOCK`
   if not). A split has at most 5 outgoing edges (`E-OR-WIDE`). The branches of the block consist of sequences of
@@ -268,10 +275,10 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-CALL-MISSING` | called process not in the deployment | TRANS-016 |
 | `E-CALL-DATA` | `in` or `out` variable not declared on both sides with the same type | TRANS-016 |
 | `E-JOIN-WAIT` | `wait` larger than the number of branches of the join, or than the lower bound of the count of the multi-instance node before it; `wait` behind a sequential multi-instance node | LANG-020 |
-| `E-JOIN-BLOCK` | `wait` at an `and` join that closes no block of an `and` split and follows no parallel multi-instance node | LANG-020 |
+| `E-JOIN-BLOCK` | `wait` at an `and` join that closes no block of an `and` split and follows no multi-instance node, or that stands in a sub-process or in a process that a call activity calls | LANG-020 |
 | `E-JOIN-CYCLE` | partial join on a cycle | LANG-020 |
 | `E-MULTI-OUT` | read, outside the body of a multi-instance node, of a variable that only the copies write, under its plain name | LANG-019, DATA-008 |
-| `E-MULTI-SIZE` | multi-instance node with more than 16 copies (a number or the upper bound of the range above 16) | LANG-019, TRANS-028 |
+| `E-MULTI-SIZE` | multi-instance node with fewer than 1 or more than 16 copies (the number, or the upper bound of the range) | LANG-019, TRANS-028 |
 | `E-MULTI-UNBOUNDED` | `count` names a variable that is not an `int` with a range marked `control` | LANG-019 |
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |

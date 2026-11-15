@@ -1,13 +1,13 @@
 # Model check by explicit-state exploration on the reference stepper
 
-The soundness of a process model (every run can still complete, no place holds more tokens than its capacity, no transition is dead) is
-checked by a component of its own, the crate `statur-check`: a pure function from a deployed process and a
-configuration to a report ([soundness.md](../spec/soundness.md)). It builds the graph of the abstract states that the
-reference stepper reaches ([execution.md](../spec/execution.md)), with the answers of effects, timers and messages as
-moves of the environment, control variables exact and all other data left out, by breadth-first search with parent
-pointers and a budget on the number of states. The properties are named evaluations on that graph; a search that ends
-within its budget may say *holds*, one that does not says *unknown*; a finding comes with a shortest run, which is
-replayed through the stepper before it is reported.
+The soundness of a process model (every run can still complete, no place holds more tokens than its capacity, no
+transition is dead) is checked by a component of its own, the crate `statur-check`: a pure function from a deployed
+process and a configuration to a report ([soundness.md](../spec/soundness.md)). It builds the graph of the abstract
+states that the reference stepper reaches ([execution.md](../spec/execution.md)), with the answers of effects, timers
+and messages as moves of the environment, control variables exact and all other data left out, by breadth-first search
+with parent pointers and a budget on the number of states. The properties are named evaluations on that graph; a search
+that ends within its budget may say *holds*, one that does not says *unknown*; a finding comes with a shortest run,
+which is replayed through the stepper before it is reported.
 
 We chose this because there is then one semantics. The explorer calls the stepper that already serves as the oracle of
 the stores, so a new step of a later milestone enters the check by entering the stepper, and a counterexample is

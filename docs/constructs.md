@@ -42,7 +42,7 @@ its capacity. A construct that needs a new step becomes part of the check with t
 | Exact (non-local) inclusive join | Needs look-ahead or a reachability question |
 | Completion condition of multi-instance | Rare; needs cancellation of the remaining instances |
 | Multi-instance over a list, with an unbounded number of copies, with data per instance | Needs a list type and instances or tokens that carry an identity; the net core would change (ADR 0008) |
-| Inclusive gateway with `xor`, event-based gateways, loops, sub-processes or boundary events in its branches | The skipping of such a branch is not defined yet; a compile error for now |
+| Inclusive gateway with anything but tasks, `and` blocks and nested `or` blocks in its branches (`xor`, event-based gateways, loops, call activities, sub-processes, events, multi-instance nodes, partial joins, boundary events) | The skipping of such a branch is not defined yet; a compile error for now |
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |
@@ -98,8 +98,9 @@ its capacity. A construct that needs a new step becomes part of the check with t
 - **Partial join.** The branches that arrive late are not cancelled: they run to their end, their results are written,
   and the instance completes only after the last of them has arrived and been consumed (TRANS-031). A join fires after
   `wait` branches have really arrived; a copy that was skipped does not count, so `wait` may not exceed the least
-  number of copies that run. A partial join is allowed only in an acyclic block of an `and` split or behind a parallel
-  multi-instance node.
+  number of copies that run. A partial join is allowed only at the top level of a process that no call activity calls,
+  in an acyclic block of an `and` split or behind a parallel multi-instance node: a scope that ended while late branches
+  still run would copy its results and settle its boundary events too early.
 - **Inclusive gateway.** The join is local: it waits for the branches of its own split and not for every token that
   could still reach it from anywhere in the model, which the exact join would need (ADR 0002). All conditions of the
   split are evaluated together in one firing, and the default edge is taken only if none holds. A split has at most 5
@@ -310,9 +311,9 @@ flowchart LR
   sa --> askip["a.skip"] --> ajs(("a->j.skip"))
   rb --> b(["b, as a task"]) --> bj(("b->j"))
   sb --> bskip["b.skip"] --> bjs(("b->j.skip"))
-  aj --> ja["j.a"] --> real(("j.real<br/>capacity 2"))
+  aj --> ja["j.a"] --> real(("j.real<br/>capacity 1"))
   bj --> jb["j.b"] --> real
-  ajs --> jas["j.a.skip"] --> skip(("j.skip<br/>capacity 2"))
+  ajs --> jas["j.a.skip"] --> skip(("j.skip<br/>capacity 1"))
   bjs --> jbs["j.b.skip"] --> skip
   real --> f1["j.fire.1<br/>1 x real, 1 x skip"]
   skip --> f1

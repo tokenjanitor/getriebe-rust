@@ -10,14 +10,14 @@ The workflow layer has no semantics of its own beyond this system: a process mod
 ([translation.md](translation.md)) does when it runs as described here.
 
 - **EXEC-001** A deployed process version consists of a net (NET-001) and its description: the data schema (DATA-001),
-  for every transition a guard (DATA-005) and a data function (DATA-003), for every place its capacity (EXEC-010), for
-  every effect request its handler, input variables, result variables, each with its alias (DATA-009), attempt limit
-  and lease duration (FIRE-010, CONC-008), for every message request its
-  target process, key variable, message name, input variables, attempt limit and retry delay (TRANS-007), and for
-  every inbox place its kind: result, failure, timer or message, with the message name and the variables a message may
-  write (DATA-007). If the process declares a correlation variable (LANG-016), the description names it, and if it has
-  a message start, the description holds the message name and the variables that the start writes (TRANS-024). Both
-  parts are fixed at deployment (TRANS-002).
+  for every transition a guard (DATA-005) and a data function (DATA-003), for every place other than a message place its
+  capacity (EXEC-010), for every effect request its handler, input variables, result variables, each with its alias
+  (DATA-009), attempt limit and lease duration (FIRE-010, CONC-008), for every message request its target process, key
+  variable, message name, input variables, attempt limit and retry delay (TRANS-007), and for every inbox place its
+  kind: result, failure, timer or message, with the message name and the variables a message may write (DATA-007). If
+  the process declares a correlation variable (LANG-016), the description names it, and if it has a message start, the
+  description holds the message name and the variables that the start writes (TRANS-024). Both parts are fixed at
+  deployment (TRANS-002).
 - **EXEC-002** The state of an instance consists of its marking (NET-001), its instance data (DATA-001), its outbox
   entries with their state, the ids of the messages it has accepted, and whether it is complete.
 - **EXEC-003** A transition of a deployed process is enabled when it is enabled in the net with a binding (NET-002), its

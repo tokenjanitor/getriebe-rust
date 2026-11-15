@@ -52,5 +52,5 @@ Milestone, interleaved routing and critical section have no BPMN construct and a
 - The counters of partial and inclusive joins are places with more than one token, so the bound of one token per place
   of the model check becomes a capacity per place that the translation sets (EXEC-010, SOUND-006).
 - A partial join does not cancel the branches that arrive late; stopping them is the completion condition of
-  multi-instance, which stays deferred. Neither join is allowed in a cycle: late tokens of one round would be counted
-  in the next.
+  multi-instance, which stays deferred. Neither join is allowed in a cycle: late tokens of a partial join would be
+  counted in the next round, and dead-path elimination is defined for a block that runs once.

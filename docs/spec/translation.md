@@ -247,14 +247,17 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   split, real or empty, and for nothing that comes from elsewhere. The exact, non-local join that waits for every token
   that can still arrive is not part of the translation (ADR 0002).
 - **TRANS-025** An inclusive split is one transition for every set of its conditional edges that can hold together,
-  and one for the default edge, if it has one. Each consumes the token of the incoming edge, real or empty
-  (TRANS-026). The transition for a non-empty set *C* has the guard "the conditions of the edges in *C* hold and those
+  and one for the default edge, if it has one. Each consumes the real token of the incoming edge. The transition for a
+  non-empty set *C* has the guard "the conditions of the edges in *C* hold and those
   of the other conditional edges do not"; the transition of the default edge has the guard "no condition holds". It
   produces a real token on every edge of *C* (on the default edge alone, for the default) and an empty token on every
   other outgoing edge. So all conditions are evaluated in one firing on the same data (DATA-005), exactly one
   transition is enabled, and no transition has an effect of its own. Conditions that read only control data are
   evaluated for every combination of values as LANG-005 does, and a set that no combination satisfies gets no
-  transition (TRANS-033). A split with *n* conditional edges has at most 2^*n* − 1 transitions for sets plus the default.
+  transition (TRANS-033); above the 4096 combinations of LANG-005, every set gets one. A split with *n* conditional
+  edges has at most 2^*n* − 1 transitions for sets plus the default. A split in a branch of another inclusive block
+  has one more transition, the *empty case*: it consumes the empty token of its incoming edge (TRANS-026), has no guard
+  and produces an empty token on every outgoing skip edge.
 - **TRANS-026** Every edge that lies in a branch of an inclusive block, at any depth and also inside an `and` block
   in the branch, has a twin place, its *skip edge* (`a->b.skip`), which holds the empty token of the edge; a branch
   that has no node is one edge from *S* to *J*. Every node in a branch has, for each incoming edge, a *skip
@@ -271,21 +274,23 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   consumes *a* tokens of `real` and *b* − *a* of `skip` with weighted arcs and produces a real token on the outgoing
   edge. If the block lies in a branch of another inclusive block, one more transition consumes *b* tokens of `skip`
   and produces an empty token on the outgoing skip edge. Since the *b* arrivals fix *a*, exactly one of these
-  transitions is enabled once every branch has arrived, and none before. Afterwards both counters are empty again,
-  and they never hold more than *b* tokens.
+  transitions is enabled once every branch has arrived, and none before. Afterwards both counters are empty again, and
+  they never hold more than their capacity (TRANS-032).
 - **TRANS-028** A node *m* with `multi=parallel` (LANG-019) is translated into a *split*, *K* copies of its body and a
   *join*, with *K* at most 16 (`E-MULTI-SIZE`; the limit keeps the net and the state space of the model check in bounds,
   and is a constant of the translation). Copy *k* is the scheme of the body (TRANS-009 for a task, TRANS-016 for a call
-  activity, TRANS-015 for a sub-process) with all its places, transitions and variables named under `m.k.` (for
-  example `m.2.busy`, TRANS-001, DATA-008); its incoming edge is a place `m.k.in` and its outgoing edge a place
-  `m.k.out`, and every copy has the origin of the node. The split is one transition per incoming edge: it consumes the
-  incoming token, produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all copies
-  (DATA-008). The entry of copy *k* (the start transition of a task, the entry transition of a call activity or
+  activity, TRANS-015 for a sub-process) with all its places, transitions and variables named under `m.k.` (for example
+  `m.2.busy`, TRANS-001, DATA-008). The call activity of a copy is named `m.k`, so the variables of the called process
+  are the variables of the copy: its `out` variables need no copy back, and `index` and `count`, which the call may pass
+  as `in`, are `m.k.index` and `m.count` (DATA-008). The incoming edge of a copy is a place `m.k.in` and its outgoing
+  edge a place `m.k.out`, and every copy has the origin of the node. The split is one transition per incoming edge: it
+  consumes the incoming token, produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all
+  copies (DATA-008). The entry of copy *k* (the start transition of a task, the entry transition of a call activity or
   sub-process) writes `m.k.index` (DATA-008). The effect request of a task copy has the handler, attempt limit and lease
   of the node and gives the handler its inputs and results under the aliases of DATA-009. With a count that is a number
-  all *K* copies run, without guards. The join is one transition that consumes a token of every `m.k.out` and produces
-  a token on the outgoing edge of the node; if a partial join follows, there is no such transition and the copies
-  deliver to the join instead (TRANS-031).
+  all *K* copies run, without guards. The join is one transition that consumes a token of every `m.k.out` and produces a
+  token on the outgoing edge of the node; if a partial join follows, there is no such transition and the copies deliver
+  to the join instead (TRANS-031).
 - **TRANS-029** A node with `multi=sequential` is a chain of *K* copies of the body, named as in TRANS-028: the outgoing
   edge `m.k.out` of copy *k* is the incoming edge of copy *k* + 1, and the outgoing edge of copy *K* is the outgoing
   edge of the node. The node has an entry transition per incoming edge that consumes the incoming token, produces a
@@ -317,9 +322,12 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   remains. A later branch is not cancelled: it runs on, writes its results, and the instance completes only after its
   token has been consumed. A join with `wait` equal to *m* is a parallel join (TRANS-011) without any of these places.
 - **TRANS-032** The translation gives every place a capacity (EXEC-010). It is 1 for every place of the other schemes
-  and for the gate, copy and skip-edge places of these; the counters have *b* for `real` and `skip` of an inclusive
-  join of width *b*, *m* for `real` and *m* − *lo* for `skip` of a partial join (*lo* = 0 where a branch of an `and`
-  block is no copy), and *m* − *w* for `late`.
+  and for the gate, copy and skip-edge places of these. The counters of an inclusive join have the most that the
+  scheme can put there: `real` the largest number of real arrivals that the split can produce (TRANS-027), and `skip`
+  one less than the width *b* of the block (at least one arrival is real), or *b* if the block lies in a branch of
+  another inclusive block, where all of them can be empty. The counters of a partial join of width *m* have *m* for
+  `real`, *m* − *lo* for `skip` (only with copies that can be skipped; *lo* is the lower bound of the count, or 0 if
+  it is negative, LANG-019) and *m* − *w* for `late`.
 - **TRANS-033** The translation produces no transition that is dead by its own construction: no guard and no skip
   transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
   `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
