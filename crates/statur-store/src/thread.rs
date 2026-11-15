@@ -1,7 +1,7 @@
 //! The store thread (ADR 0006): it owns the only writing connection, takes every write from a bounded queue, and
 //! replies to a write only after the transaction that contains it has committed (STORE-004). The writes are those of
-//! the store interface: a deployment, the creation of an instance, a firing, a lease and an answer (a result, a
-//! failure or a timer token).
+//! the store interface: a deployment, the creation of an instance, a firing, a lease, an answer (a result, a
+//! failure or a timer token) and a message.
 //!
 //! With group commit, the thread takes the writes that wait in the queue when it starts a transaction, up to a
 //! limit, and runs them in that one transaction, each under its own savepoint, so that one sync commits them all.
@@ -21,11 +21,12 @@ use crate::data::Data;
 use crate::deploy::{Bundle, Deployment, ProcessId};
 use crate::model::ModelStore;
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, Store,
+    Accepted, Answer, Attempt, Commit, FireArgs, InstanceId, Message, OutboxEntry, OutboxId, Store,
     StoreError,
 };
 use statur_core::net::Timestamp;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -53,6 +54,8 @@ pub enum Write {
     },
     /// `Store::answer`.
     Answer { entry: OutboxId, answer: Answer },
+    /// `Store::message`.
+    Message { id: InstanceId, message: Message },
 }
 
 /// The reply to an accepted write, of the kind of the write.
@@ -83,6 +86,7 @@ pub fn apply<S: Store + ?Sized>(store: &mut S, write: &Write) -> Result<Reply, S
         Write::Answer { entry, answer } => {
             store.answer(*entry, answer.clone()).map(Reply::Accepted)
         }
+        Write::Message { id, message } => store.message(*id, message).map(Reply::Accepted),
     }
 }
 
@@ -262,7 +266,10 @@ fn run<S: GroupStore>(
     queue: Receiver<Job>,
     failed: &AtomicBool,
 ) -> Ended<S> {
-    // A panic of the store or of a respond function ends the thread without replies, like a commit error.
+    // A panic of the store or of a respond function ends the thread without replies, like a commit error. The writes
+    // and the replies catch it to set the flag before the replies waiting in the group are dropped (a caller that gets
+    // `Stopped` then sees `failed`); the guard sets it for any other panic, before the queue is dropped. What a
+    // panicking respond function holds itself is dropped while it unwinds, before the flag is set.
     struct OnPanic<'a>(&'a AtomicBool);
     impl Drop for OnPanic<'_> {
         fn drop(&mut self) {
@@ -298,12 +305,27 @@ fn run<S: GroupStore>(
                 }
             }
         }
-        let results = if config.group_commit {
-            store.write_group(&writes)
-        } else {
-            match apply(&mut store, &writes[0]) {
-                Err(e @ (StoreError::CommitFailed(_) | StoreError::Stopped)) => Err(e),
-                r => Ok(vec![r]),
+        let write = || {
+            let results = if config.group_commit {
+                store.write_group(&writes)
+            } else {
+                match apply(&mut store, &writes[0]) {
+                    Err(e @ (StoreError::CommitFailed(_) | StoreError::Stopped)) => Err(e),
+                    r => Ok(vec![r]),
+                }
+            };
+            if let Ok(results) = &results {
+                debug_assert_eq!(results.len(), writes.len());
+            }
+            results
+        };
+        let results = match panic::catch_unwind(AssertUnwindSafe(write)) {
+            Ok(results) => results,
+            // The flag is set before the waiting replies are dropped, so a caller that sees `Stopped` sees it.
+            Err(panic) => {
+                failed.store(true, Ordering::SeqCst);
+                drop(responds);
+                panic::resume_unwind(panic);
             }
         };
         match results {
@@ -311,10 +333,14 @@ fn run<S: GroupStore>(
                 stats.commits += 1;
                 stats.writes += writes.len() as u64;
                 stats.largest = stats.largest.max(writes.len());
-                debug_assert_eq!(results.len(), responds.len());
                 // STORE-004: the commit has returned; only now do the replies leave.
-                for (respond, result) in responds.into_iter().zip(results) {
-                    respond(result);
+                let mut replies = responds.into_iter().zip(results);
+                while let Some((respond, result)) = replies.next() {
+                    if let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| respond(result))) {
+                        failed.store(true, Ordering::SeqCst);
+                        drop(replies);
+                        panic::resume_unwind(panic);
+                    }
                 }
             }
             Err(error) => {

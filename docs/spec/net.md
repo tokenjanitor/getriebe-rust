@@ -5,11 +5,11 @@ and the lowest id not issued yet. A binding names, for each place, the tokens a 
 transition if it names, for each place, exactly as many distinct tokens of that place as the arc weight requires; a
 transition is enabled if such a binding exists. Firing removes the bound tokens and issues the ids of the produced
 tokens as one consecutive block, starting at the lowest unused id and going place by place. Besides the new marking, a
-firing hands the requests of its transition to the shell (effects and timers, NET-007). A transition may also reset
-places: its firing empties them (NET-010). The places may be inbox places (a *withdraw*, which takes back requests) or
-ordinary places (the places of a *scope*, which the translation computes, TRANS-005). The other change of a marking is
-a token written into an inbox place from outside (NET-009). The journal records both kinds of change; replaying it from
-the initial marking repeats them.
+firing hands the requests of its transition to the shell (effects, timers and messages, NET-007, NET-012). A transition
+may also reset places: its firing empties them (NET-010). The places may be inbox places (a *withdraw*, which takes back
+requests) or ordinary places (the places of a *scope*, which the translation computes, TRANS-005). The other change of a
+marking is a token written into an inbox place from outside (NET-009). The journal records both kinds of change;
+replaying it from the initial marking repeats them.
 The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), the statements in
 [proofs.rs](../../crates/statur-core/src/proofs.rs), and the executable net core in
 [net.rs](../../crates/statur-core/src/net.rs) is proven against the definitions.
@@ -24,7 +24,7 @@ The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), t
 - **NET-005** A firing gives every token it produces an id that no token of the process instance has had before, so no
   two tokens of an instance ever share an id.
 - **NET-006** A net names some of its places as inbox places. No transition has an arc into an inbox place: only the
-  environment writes tokens into them (results and failures of effects, expired timers, and later messages).
+  environment writes tokens into them (results and failures of effects, expired timers, and messages).
 - **NET-007** A transition may carry an ordered list of requests. An effect request names an inbox place for its result
   and a different one for its failure; a timer request names an inbox place and a duration. A firing hands over one
   output per request of its transition, in the order of the list, and the outputs are determined by the marking, the
@@ -51,6 +51,12 @@ The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), t
   fresh id, and so the ids of all later tokens, are those of the firing without the reset (NET-005). A transition
   without reset places fires as NET-003 says, and replay (FIRE-004) repeats a firing with its reset.
 
+- **NET-012** A transition's list of requests may also hold a *message request*. It names no inbox place and no
+  duration: nothing answers it into the marking, since the receiver of a message is another instance and the sender does
+  not wait (CONC-006). Like every request it gives one output at its position in the list (NET-007), determined by the
+  marking, the transition and its binding, and it neither changes the marking nor the time of the firing. What the
+  message carries (its target, key, name and values) belongs to the description (EXEC-001), not to the net core.
+
 A *scope* is a set of places that the translation determines for a part of a process model (TRANS-005); to the net core
 it is nothing but the set of places that a transition resets.
 
@@ -63,6 +69,8 @@ definitions in [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](stat
   firing adds no token to them. `Net::new` checks `well_formed`.
 - Requests (NET-007): `outputs` gives one output per request, and `lemma_outputs` shows that the outputs do not
   depend on the order of the binding and name inbox places only, with different result and failure places.
+- Message requests (NET-012): not proven yet. `Request` gets a third variant without places, `outputs` gives it an
+  output like the other two, and `lemma_outputs` is extended to it; NET-007 stays proven for effect and timer requests.
 - Timestamps (NET-008): `firing_time` is the latest timestamp a firing consumes, or the start time. `lemma_fire_times`
   shows what a firing does to timestamps, and `lemma_initial_is_marking` that the initial tokens carry the start time.
 - Inbox tokens (NET-009): `write_inbox` adds one token, `lemma_write_inbox` shows its effect, and
@@ -78,8 +86,9 @@ definitions in [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](stat
   `lemma_fire_without_reset` shows that a transition without reset places fires exactly as `fire`. So the proofs of
   NET-001 to NET-009 and FIRE-004 carry over unchanged. `step`, and so replay, and the executable `Marking::fire`
   fire with `fire_reset`; `Net::new` checks `reset_ok`. `Firing::withdrawn` holds the removed tokens in id order with
-  their timestamps: per reset place, its tokens before the firing that the binding does not consume. The store part of
-  NET-010 (closing the open entries, FIRE-012) is not implemented yet, which keeps NET-010 open.
+  their timestamps: per reset place, its tokens before the firing that the binding does not consume. The store
+  removes these tokens and closes the open entries that answer into reset inbox places (FIRE-012); its tests are the
+  evidence for that part of NET-010.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 

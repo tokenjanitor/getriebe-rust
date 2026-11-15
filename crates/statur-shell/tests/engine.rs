@@ -8,15 +8,15 @@ use statur_core::example;
 use statur_core::net::{Binding, Net, Token};
 use statur_shell::TestClock;
 use statur_shell::effects::Notice as EffectNotice;
-use statur_shell::engine::{Config, Embedding, Engine};
+use statur_shell::engine::{Config, Embedding};
 use statur_shell::handler::{Behaviour, Fake, Handlers};
 use statur_shell::machine::{self, Last, Notice, Plan};
 use statur_shell::read;
 use statur_store::driver::{self, Description};
 use statur_store::fault::{Durability, Kind};
 use statur_store::{
-    Answer, Data, Fault, Faulty, GroupStore, InstanceId, ModelStore, Profile, Reader, Record,
-    Reply, SqliteStore, Store, StoreError, Value, Write,
+    Answer, Fault, Faulty, GroupStore, InstanceId, ModelStore, Profile, Reader, Record, Reply,
+    SqliteStore, Store, StoreError, Value, Write,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -202,8 +202,7 @@ fn a_restart_finishes_every_instance_with_the_same_choices() {
         // Earlier work: instance i fired i - 1 times, with the shell's choice.
         for id in 1..=counts.len() as u64 {
             for _ in 1..id {
-                let p =
-                    read::prepare(&mut reader, &net, &plain(), id, Last::Unknown, None).unwrap();
+                let p = read::prepare(&mut reader, id, Last::Unknown, None).unwrap();
                 let Plan::Fire(fire) = p.plan else {
                     panic!("{p:?}")
                 };
@@ -658,6 +657,48 @@ fn effects_run_through_their_handlers() {
     );
 }
 
+// DATA-009, FIRE-010, FIRE-011: the handler sees the inputs under their aliases, not under the names of the variables,
+// and answers under the aliases of the results; the result lands in the variable behind its alias.
+#[test]
+fn a_handler_sees_the_aliases_of_its_variables() {
+    let scratch = Scratch::new("aliases");
+    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let reader = store.reader().unwrap();
+    let mut description = effect_description(1, 1000);
+    let spec = &mut description.transitions[0].effects[0];
+    spec.inputs = [("order".to_string(), "item".to_string())].into();
+    spec.results = [("receipt".to_string(), "slip".to_string())].into();
+    let fake = Fake::new(|call| {
+        assert_eq!(
+            call.inputs,
+            [("item".to_string(), Some(Value::Text("o-1".into())))].into()
+        );
+        Behaviour::Result([("slip".to_string(), Value::Text("paid".into()))].into())
+    });
+    let clock = TestClock::new(0);
+    let (engine, notices) = start_with(
+        store,
+        reader,
+        waiting(),
+        description,
+        config(1, 8),
+        Handlers::new().with("work", fake.clone()),
+        &clock,
+    );
+    let id = engine.create(&waiting_counts()).unwrap();
+    let mut seen = Vec::new();
+    wait_until(&notices, &mut seen, |seen| completed(seen).len() == 1);
+    engine.wait_idle().unwrap();
+    let mut store = engine.stop().store;
+    let instance = driver::check(&mut store, id).unwrap();
+    assert_eq!(
+        instance.data.get("receipt"),
+        Some(&Value::Text("paid".into()))
+    );
+    assert_eq!(instance.data.get("slip"), None);
+    assert_eq!(fake.calls().len(), 1);
+}
+
 // CONC-008, FIRE-007, TIME-001 (zombie worker): a hanging attempt is re-issued once the injected clock passes its
 // lease, with the same effect id and inputs; the late report of the hanging attempt is dropped, the next one accepted.
 #[test]
@@ -1005,52 +1046,4 @@ fn a_late_lease_reply_holds_back_every_attempt_but_the_last() {
         "{seen:?}"
     );
     engine.stop();
-}
-
-// STORE-013: the engine serves the net and the description of one process version. It refuses to create an instance
-// of a version with another net or description, and to start on a store that holds an instance of such a version.
-#[test]
-fn the_engine_serves_only_versions_of_its_net_and_description() {
-    let scratch = Scratch::new("serves_its_versions");
-    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let reader = store.reader().unwrap();
-    let own = deploy(&mut store, &countdown(), &[1, 0], &plain());
-    let same = deploy(&mut store, &countdown(), &[3, 0], &plain());
-    let other_net = deploy(&mut store, &fork(), &[1, 0, 0], &plain());
-    let other_description = deploy(
-        &mut store,
-        &waiting(),
-        &waiting_counts(),
-        &effect_description(2, 1000),
-    );
-    let (engine, _notices) = start(store, reader, countdown(), plain(), config(1, 8));
-    assert_eq!(engine.engine.create(own, Data::new()).unwrap(), 1);
-    assert_eq!(engine.engine.create(same, Data::new()).unwrap(), 2);
-    for p in [other_net, other_description] {
-        assert!(matches!(
-            engine.engine.create(p, Data::new()),
-            Err(StoreError::WrongNet)
-        ));
-    }
-    assert!(matches!(
-        engine.engine.create(99, Data::new()),
-        Err(StoreError::NoProcess(99))
-    ));
-    engine.wait_idle().unwrap();
-    let mut store = engine.stop().store;
-    // An instance of another version keeps an engine for the countdown from starting.
-    store.create(other_net, 0, &Data::new()).unwrap();
-    let reader = store.reader().unwrap();
-    let started = Engine::start(
-        store,
-        reader,
-        own,
-        Arc::new(TestClock::new(0)),
-        config(1, 8),
-        Embedding {
-            handlers: Handlers::new(),
-            observer: Box::new(|_| {}),
-        },
-    );
-    assert!(matches!(started, Err(StoreError::WrongNet)));
 }

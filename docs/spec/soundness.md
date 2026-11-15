@@ -28,7 +28,7 @@ The model check takes this definition and adapts it to the execution of a deploy
 | option to complete | `P-COMPLETE` (SOUND-005) |
 | proper completion | part of completion (EXEC-007): an end node consumes its token, so there is no marked sink to compare with; an instance is complete only when no token is left outside the message places, so a token left behind shows as a state from which completion is not reachable. A branch that ends while another still runs is not a flaw here |
 | no dead transitions | `P-LIVE` (SOUND-007) |
-| bounded (Theorem 11) | `P-SAFE` (SOUND-006), stricter: one token per place, not just a bound |
+| bounded (Theorem 11) | `P-SAFE` (SOUND-006), stricter: a bound for every place, by default one token, set by the translation |
 
 There is no sink place: the end nodes of a model consume their tokens (TRANS-008), and the instance is complete when
 nothing is left. The environment (answers of effects, timers, messages) takes part in the runs (SOUND-003), and data
@@ -51,17 +51,19 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   other data, and it does not keep the ids of accepted messages (EXEC-006).
 - **SOUND-003** The moves of the environment are the answer steps and message steps of execution.md (EXEC-005,
   EXEC-006). The assumptions are: every open effect entry may be answered with a result; every open timer entry may
-  expire, in any order of the open timers (the check computes with no durations); a message may arrive for every message
-  place that holds no token, as long as the instance is not complete (EXEC-006; the check does not track message ids, so
-  it lets a message of a name arrive again after it was consumed). A failure of an effect is a move of the environment
-  for a task whose failure place some transition consumes, which is a task with a catcher (TRANS-021): its open effect
-  entry may be answered with its failure in addition to its result, and the failure path is explored like any other. For
-  every other task a failure is not a move: it leaves the instance stuck (TRANS-010), which is the same for every such
-  task and no property of the model's control flow, so the check assumes that the effect gives a result and reports a
-  hint for each such task (`I-SOUND-FAILURE`). The cancel of a scope is no move of the environment but the firing of a
-  boundary event, an error end or a handler (EXEC-004); since the moves of the environment and the firings interleave
-  freely, a race between an answer and a cancel is explored in both orders (CONC-011). The assumptions are part of the
-  report.
+  expire, in any order of the open timers (the check computes with no durations); a message may arrive for every
+  message place that holds no token, as long as the instance is not complete (EXEC-006; the check does not track
+  message ids, so it lets a message of a name arrive again after it was consumed). A message entry has no place
+  (NET-012); the check takes it up with the messages between instances, as a move of the environment that closes the
+  entry as delivered or undeliverable (EXEC-009), at any time; until then the extension point is open. A failure of an
+  effect is a move of the environment for a task whose failure place some transition consumes, which is a task with a
+  catcher (TRANS-021): its open effect entry may be answered with its failure in addition to its result, and the
+  failure path is explored like any other. For every other task a failure is not a move: it leaves the instance stuck
+  (TRANS-010), which is the same for every such task and no property of the model's control flow, so the check assumes
+  that the effect gives a result and reports a hint for each such task (`I-SOUND-FAILURE`). The cancel of a scope is
+  no move of the environment but the firing of a boundary event, an error end or a handler (EXEC-004); since the moves
+  of the environment and the firings interleave freely, a race between an answer and a cancel is explored in both
+  orders (CONC-011). The assumptions are part of the report.
 - **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. At the
   creation of an instance, each control variable is unset or holds any value of its domain, since the start data may set
   it (DATA-007); each combination is an initial state. The values of all other variables are not kept. A guard is
@@ -74,7 +76,11 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   values that are not known, the environment chooses any value of its domain, and each choice is a move; it may also
   choose unset where a run can produce that: a copy of a variable that may be unset (DATA-003), and an effect result
   that does not write the variable and so leaves it as it was (FIRE-011). The abstraction is an over-approximation:
-  every run of the transition system, with the environment of SOUND-003, is a run of the abstract one.
+  every run of the transition system, with the environment of SOUND-003, is a run of the abstract one. The number of
+  copies of a multi-instance node is a control variable and so exact: the check explores every number in the range of
+  the count variable, each as an initial state, as it does for every control variable, and the copy `m.count`
+  (DATA-008) keeps that number for the guards of the copies (TRANS-030). The check therefore needs no abstraction of
+  the count.
 
 ## Properties
 
@@ -82,18 +88,23 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 
 - **SOUND-005** `P-COMPLETE` (option to complete): from every reachable state a complete state (EXEC-007, in which no
   transition is possibly enabled) is reachable. A reachable state from which none is reachable is a *stuck state*; the
-  counterexample is the shortest run to a stuck state in which the instance hangs, one without a move, and the diagnosis
-  names the node at which it waits (`E-SOUND-STUCK`). The report also gives the length of the shortest run to any stuck
-  state, the point from which completion is lost; where the whole model is doomed that is the creation, and a run to
-  it would show nothing. Where no state hangs, because steps remain possible but none leads to completion (a loop
-  without an exit), the counterexample is the shortest run to a stuck state, the diagnosis names the nodes that take
-  part in the loop, and the run may be the creation alone.
-- **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than the bound,
-  which is a parameter of the configuration with the default 1 (a message place holds at most one by EXEC-006). More
-  tokens than one in a place make the schemes of the translation unsound (TRANS-014, TRANS-015) and may make the state
-  space infinite, so the check reports them as a finding of their own. A state that violates the bound is not explored
-  further; if it exists, the verdicts of the other properties are *violated* if they found a flaw of their own and
-  *unknown* otherwise (SOUND-008). The counterexample is the shortest run to such a state (`E-SOUND-UNSAFE`).
+  counterexample is the shortest run to a stuck state in which the instance hangs, one that no step but the arrival of
+  a message can move, and the diagnosis names the node at which it waits (`E-SOUND-STUCK`). The report also gives the
+  length of the shortest run to any stuck state, the point from which completion is lost; where the whole model is
+  doomed that is the creation, and a run to it would show nothing. Where no state hangs, because steps remain
+  possible but none leads to completion (a loop without an exit), the counterexample is the shortest run to a stuck
+  state, the diagnosis names the nodes that take part in the loop, and the run may be the creation alone.
+- **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than its
+  capacity, which the description gives for every place (EXEC-010) and which is 1 unless a scheme of the translation
+  says otherwise: the counters of the partial and inclusive joins hold as many tokens as the join has branches
+  (TRANS-032), every other place one (a message place holds at most one by EXEC-006). The capacity is not a parameter
+  of the check but a statement of the translation, so that the check knows what it should find: a counter that holds
+  one token more than its branches can bring means that a branch has delivered twice, as an `xor` merge in front of a
+  join does. More tokens than the capacity make the schemes of the translation unsound (TRANS-014, TRANS-015,
+  TRANS-031) and may make the state space infinite, so the check reports them as a finding of their own. A state that
+  violates a capacity is not explored further; if it exists, the verdicts of the other properties are *violated* if
+  they found a flaw of their own and *unknown* otherwise (SOUND-008). The counterexample is the shortest run to such a
+  state and names the place (`E-SOUND-UNSAFE`).
 - **SOUND-007** `P-LIVE` (no dead transitions): every transition of the net is fired by some move of the explored graph.
   The finding names each transition that is never fired, with its node (`W-SOUND-DEAD`). It has no counterexample run.
   Because the explored graph over-approximates the runs (SOUND-004), a transition that is dead there is dead in every
@@ -101,7 +112,7 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 
 What a verdict says about real runs depends on how exact the abstraction is. With control data only and the assumptions
 of SOUND-003, it says what happens. Otherwise `P-SAFE` and `P-LIVE` are reliable in one direction (a place that cannot
-hold two tokens in the abstraction cannot in reality; a transition dead in the abstraction is dead in reality), and
+hold more than its capacity in the abstraction cannot in reality; a transition dead in the abstraction is dead in reality), and
 `P-COMPLETE` is a statement about the model under free choice of the conditions that are not control data: a stuck state
 may be unreachable for the real data, or an order of timers may be fixed by their durations. The counterexample shows
 the choices it relies on, so that a person can judge it.
@@ -120,15 +131,16 @@ more; a person reads the counterexample, whose answer step shows the result that
   creates. A property that is checked holds only if the exploration ended with every reachable state explored, and none
   was left out under SOUND-006. An exploration that creates exactly as many states as the budget allows and leaves none
   unexplored has ended. A violation found before the end stands, also when the exploration then runs out of budget: a
-  state that holds too many tokens, or a state with no move that is not complete, is a finding on its own. All that
+  state that holds too many tokens, or a state with no move that is not complete, is a finding on its own (a message
+  place that holds no token always gives a move, so such a state has every message place full). All that
   needs the whole graph (a run that goes on but never reaches completion, a transition that never fires) is *unknown*
   when the budget is reached. A property that is not checked under its policy (SOUND-010) has the verdict *not checked*.
   A verdict never reads *holds* because the budget ran out.
-- **SOUND-009** A configuration names a profile, which sets the budget, and may override single values (the budget and
-  the bound of SOUND-006). The profiles are `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2
-  000 000 states; these values are provisional until the measurement of the explorer fixes them. `quick` is the default
-  and must be enough for the example models, so that *unknown* is not routine. A configuration also names a mode of
-  exploration. The only mode is the exhaustive search; the parameter keeps room for others (SOUND-014).
+- **SOUND-009** A configuration names a profile, which sets the budget, and may override the budget. The profiles are
+  `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2 000 000 states; these values are
+  provisional until the measurement of the explorer fixes them. `quick` is the default and must be enough for the
+  example models, so that *unknown* is not routine. A configuration also names a mode of exploration. The only mode is
+  the exhaustive search; the parameter keeps room for others (SOUND-014).
 - **SOUND-010** A configuration gives each property a policy: `enforce`, `warn` or `skip`. The policy says what the
   caller does with a finding, not what the check computes, except that a property under `skip` is not evaluated and has
   the verdict *not checked*. Under `enforce`, a verdict other than *holds* makes the caller reject the model: *violated*
@@ -178,7 +190,7 @@ caller does with it (SOUND-010).
 | Code | Finding | Property |
 |---|---|---|
 | `E-SOUND-STUCK` | a reachable state from which completion is not reachable, with the shortest run | `P-COMPLETE` |
-| `E-SOUND-UNSAFE` | a reachable state in which a place holds more tokens than the bound, with the shortest run | `P-SAFE` |
+| `E-SOUND-UNSAFE` | a reachable state in which a place holds more tokens than its capacity, with the shortest run | `P-SAFE` |
 | `W-SOUND-DEAD` | a transition that no run fires, with its node | `P-LIVE` |
 | `I-SOUND-UNKNOWN` | the budget was reached before the property was decided, with the number of states | any |
 | `I-SOUND-FAILURE` | a task whose failure leaves the instance stuck, since there is no catcher (TRANS-010) | (assumption of SOUND-003) |
@@ -192,8 +204,14 @@ takes where a catcher exists (SOUND-003). They enter the check with their transl
 the catalogue. There is no property for what is left in a scope: after a firing with a reset, the places of the scope
 are empty (NET-011), and a place that the translation forgot in the place set of a scope (TRANS-005) shows up in the
 check of the whole instance as a token that blocks completion (`P-COMPLETE`) or as too many tokens (`P-SAFE`), and in
-the test of the place sets that every construct has. Constructs of later milestones (multi-instance, partial and
-inclusive joins) add steps to the stepper. The explorer takes its steps only from the stepper, so a new step enters the
-check there, together with the flawed models that show its findings and, where it adds a property, with that property
-marked experimental (SOUND-014). What the check does not do: it takes no user-written properties (temporal formulas),
-only these; it does not check data flow (a variable that is read before it is written); and it computes no durations.
+the test of the place sets that every construct has. Multi-instance nodes, partial joins and inclusive gateways add no
+step to the stepper: their schemes are ordinary firings with guards, data functions and counter places (TRANS-025 to
+TRANS-031), and the capacity of a counter is the bound that the check holds it to (SOUND-006). They enter the check with
+their translation, together with flawed models in the catalogue: a partial join whose branch can fail to deliver, a
+branch that delivers twice (a counter over its capacity), a multi-instance node whose body can reject. Structural flaws
+that the compiler rejects first (a partial join in a cycle, an inclusive block that is not closed) never reach the
+check. Constructs of later milestones that need a new step add it to the stepper. The explorer takes its steps only from
+the stepper, so a new step enters the check there, together with the flawed models that show its findings and, where it
+adds a property, with that property marked experimental (SOUND-014). What the check does not do: it takes no
+user-written properties (temporal formulas), only these; it does not check data flow (a variable that is read before it
+is written); and it computes no durations.

@@ -45,8 +45,8 @@ A reset of inbox places only. It takes back a timer or an effect that is no long
 _Avoid_: Cancel (reserved for scope cancel), reset (alone)
 
 **Request**:
-An entry in a transition's ordered list of effects and timers. A firing hands one output per request to the shell,
-which turns it into an outbox entry.
+An entry in a transition's ordered list of effects, timers and messages. A firing hands one output per request to the
+shell, which turns it into an outbox entry.
 _Avoid_: Call, action
 
 **Timestamp**:
@@ -88,12 +88,14 @@ _Avoid_: AST, syntax tree
 
 **Deployed process**:
 One version of a process model as the engine runs it: a net together with its description, that is the data schema,
-the guards and data functions of its transitions, the effect specs of its requests and the kind of each inbox place.
+the guards and data functions of its transitions, the capacity of each place, the effect specs of its requests and the
+kind of each inbox place.
 _Avoid_: Compiled model, definition
 
 **Description**:
-What a deployed process adds to its net: the data schema, the guard and data function of every transition, the effect
-spec of every effect request, and the kind of every inbox place (result, failure, timer, message).
+What a deployed process adds to its net: the data schema, the guard and data function of every transition, the capacity
+of every place, the effect spec of every effect request (with an alias for each input and result variable), and the kind
+of every inbox place (result, failure, timer, message).
 _Avoid_: Metadata, annotations
 
 **Stuck instance**:
@@ -128,9 +130,32 @@ instance from completing.
 _Avoid_: Mailbox, queue
 
 **Message**:
-An input from outside to one process instance, addressed by the instance id and a message name, with an id by which
-duplicates are dropped and optional values. (Messages between instances and correlation by key come later.)
+An input to one process instance, with a message name, an id by which duplicates are dropped and optional values. It
+comes from outside, addressed by the instance id, or from another instance, addressed by a process and a correlation
+key.
 _Avoid_: Event (alone), signal
+
+**Correlation key**:
+The value of the correlation variable of a process, which picks one instance of that process for messages from other
+instances. It is set when the instance is created and never changes. A key value belongs to one instance for ever, also
+after the instance has completed, until archiving.
+_Avoid_: Correlation id, client key (the key a client chooses to repeat a start safely, see Server)
+
+**Message start**:
+The start node of a process that a message can trigger: a message with the name of the start and a key that no instance
+has creates the instance, with the values of the message and the key as its correlation variable.
+_Avoid_: Start message
+
+**Message stream**:
+The messages of one sender instance to one process and key with one message name. A stream delivers in the order of the
+sender, one message after the other; there is no order between streams.
+_Avoid_: Channel, queue
+
+**Undeliverable**:
+The outcome of a message entry whose message was not accepted and never will be: the receiver is complete, has no place
+for the name, has used the key for another start, would not accept the values, or no instance had the key within the
+attempts. The entry stays closed in the store with this outcome and its reason, so the loss is visible.
+_Avoid_: Lost, dropped, failed
 
 **Scope**:
 A properly nested part of a process model (a sub-process, a called process, an event sub-process, or the process
@@ -179,8 +204,61 @@ cancels the rest of its sub-process and then runs; non-interrupting, it runs nex
 sub-process ends only after it.
 
 **Partial join**:
-A join that fires once a given number of its incoming branches have arrived and ignores the later ones.
+A join that fires once a given number of its incoming branches have arrived and ignores the later ones: they are
+consumed without effect, not cancelled, and the instance completes after them. It closes a block of an `and` split, or
+follows a parallel multi-instance node, whose copies are its branches. Only in acyclic blocks.
 _Avoid_: Discriminator (the special case n = 1), complex gateway
+
+**Multi-instance**:
+A node that runs its body once per copy, with a number of copies that is a whole number or the value of a `control`
+variable with a range. The translation unfolds the body as many times as the upper bound of the range, at most 16, and
+skips the copies above the number that runs. The copies are no instances: they are parts of one net, and each has its
+own variables.
+_Avoid_: Loop, instance (for a copy)
+
+**Copy**:
+One of the unfolded runs of the body of a multi-instance node. Its places, transitions and variables are named under
+the id of the node and its number (`review.2.approved`); inside the body, `index` is its number and `count` the number
+of copies that run.
+
+**Block**:
+An `and` or `or` split, the join that closes it and the branches between them: every outgoing edge of the split starts
+a branch that ends at an incoming edge of the join, and no edge crosses the border of a branch. The unit of the
+inclusive gateway and of the partial join.
+
+**Dead-path elimination**:
+The way an inclusive join learns that a branch was not taken: the split puts an *empty token* on the edge of every
+branch it does not take, a skip transition of each node carries it to the join, and the join counts one arrival per
+branch, real or empty.
+_Avoid_: Skipping (alone)
+
+**Empty token**:
+A token that stands for a branch that does not run. It lies in the skip edge of an edge, or in the skip counter of a
+join, and no node does anything with it.
+
+**Counter place**:
+A place that holds as many tokens as events have been counted, such as the arrivals at a join. A transition with a
+weighted arc consumes the right number of them at once. It has a capacity above 1.
+_Avoid_: Semaphore
+
+**Gate token**:
+The token that the opening split of a partial join puts in the gate place of the join. The join consumes it, so it fires
+once, however many branches arrive afterwards.
+
+**Late token**:
+A token that the partial join produces when it fires, one for each branch still to come. Each later arrival is consumed
+together with one of them.
+
+**Capacity**:
+The number of tokens a place holds at most in any run, as the translation intends it; 1 unless the translation says
+otherwise (a counter has the number of branches of its join). The description holds it for every place. Nothing
+enforces it while an instance runs; the model check reports a place that exceeds it.
+_Avoid_: Bound (alone)
+
+**Alias**:
+The name under which a handler sees an input variable or answers with a result variable of an effect request. It is the
+name of the variable, except in a copy of a multi-instance node, where the handler sees `index` and not
+`review.2.index`.
 
 ### Data
 
@@ -223,8 +301,8 @@ The rows written in a firing's transaction that describe external effects to run
 _Avoid_: Queue, event table
 
 **Outbox entry**:
-One row of the outbox: an effect, a timer or a user task (later a message) with its id, state, inbox places and, for an
-effect, its inputs, attempt and lease.
+One row of the outbox: an effect, a timer, a message or a user task (later) with its id, state and, for an effect, its
+inbox places, inputs, attempt and lease; for a message, its target, name, values, sequence number and delivery attempts.
 
 **User task entry**:
 The outbox entry of a task that a person carries out. It has no attempts and no lease and is open until its result
@@ -238,7 +316,7 @@ _Avoid_: Side task, callback
 **Effect id**:
 The id of an outbox entry, derived from the instance, the journal position of the firing that created it and the index
 of its request. Every attempt and every token that answers the entry carries it; the receiver deduplicates on it.
-_Avoid_: Request id, correlation id (reserved for messages)
+_Avoid_: Request id, correlation id (the correlation key picks an instance, the effect id names an entry)
 
 **Attempt**:
 One hand-out of an effect to its handler, numbered from 1. Only a result of the current attempt is accepted.
@@ -255,7 +333,8 @@ _Avoid_: Error token, exception
 
 **Journal**:
 The record of every change of a process instance's marking: fired transitions with their bindings and tokens written
-into inbox places, and at its end the completion, each written in the same transaction and used for audit.
+into inbox places, the closing of message entries, and at its end the completion, each written in the same transaction
+and used for audit.
 _Avoid_: Event log, history
 
 **Model store**:
@@ -286,13 +365,14 @@ _Avoid_: Verification (alone, ambiguous with the proofs of the net core), valida
 
 **Soundness**:
 The correctness a model is checked for: from every reachable state completion stays reachable, no place holds more than
-one token, and no transition is dead. After the soundness of workflow nets (van der Aalst), adapted to the execution of
+its capacity (by default one token), and no transition is dead. After the soundness of workflow nets (van der Aalst), adapted to the execution of
 a deployed process. A model that is not sound has defined behaviour: the instance stays stuck.
 _Avoid_: Correctness (alone), validity
 
 **Property**:
 A named evaluation on the explored graph of the model check, with a verdict (holds, violated, unknown, not checked), a
-maturity (stable or experimental) and a cost class. The properties are `P-COMPLETE`, `P-SAFE` and `P-LIVE`.
+maturity (stable or experimental) and a cost class. The properties are `P-COMPLETE`, `P-SAFE` (no place over its
+capacity) and `P-LIVE`.
 _Avoid_: Rule, invariant
 
 **Policy**:

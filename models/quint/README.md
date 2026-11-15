@@ -90,7 +90,9 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   place makes no difference).
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
   duplicates and accepts only the next sequence number of the sender; the sender's entry is closed in a separate
-  transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable.
+  transaction afterwards. A message to a completed instance is rejected and its entry closed as undeliverable. The
+  specification has moved on (CONC-006, CONC-007, STORE-016): order per sender, receiver and name, one message per name
+  in a place, waiting while the place is taken; the model still numbers per receiver and follows with the next change.
 - **Completion** is a step of its own, computed and committed like a firing when an instance has no token outside its
   message places, no waiting catch and no open entry; tokens in message places stay (FIRE-008, EXEC-007). The place
   `messages` of messages between instances still counts. Completion is one of the choices also while other firings are

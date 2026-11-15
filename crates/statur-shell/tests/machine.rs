@@ -364,7 +364,7 @@ fn the_scan_at_start_finds_every_instance() {
     assert_eq!(fire.transition, 0);
     store.fire(a, &fire).unwrap();
 
-    let scan = statur_shell::read::scan(&mut store, &fork_net, &plain(), true).unwrap();
+    let scan = statur_shell::read::scan(&mut store, true).unwrap();
     assert_eq!(scan.ready, vec![a, b]);
     let mut h = Harness::start_with(store, fork(), plain(), config(1, 8), scan);
     h.run(100);

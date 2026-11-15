@@ -1,33 +1,32 @@
 //! The reference stepper: the execution of a deployed process as one transition system (`docs/spec/execution.md`),
 //! written as functions on the state of an instance, without a store, a clock or a crash.
 //!
-//! A deployed process is a net and its description (EXEC-001). The state of an instance (EXEC-002) is its marking,
-//! its instance data, its outbox entries with their state, and whether it is complete. The steps are the creation
-//! (EXEC-008, [`State::create`]), a firing (EXEC-003, EXEC-004) and an answer (EXEC-005), each with the time and
-//! values it carries ([`Step`], [`step`]). The completion is part of the step that leaves an instance complete
-//! (EXEC-007). A step that is not possible returns the reason ([`Refusal`]) and changes nothing.
+//! A deployed process is a net, its description and the kinds of its inbox places (EXEC-001). The state of an instance
+//! (EXEC-002) is its marking, its instance data, its outbox entries with their state, the ids of the messages it has
+//! accepted, and whether it is complete. The steps are the creation (EXEC-008, [`State::create`]), a firing
+//! (EXEC-003, EXEC-004), an answer (EXEC-005) and a message (EXEC-006), each with the time and values it carries
+//! ([`Step`], [`step`]). A firing resets the places its transition names (NET-010) and closes the entries that answer
+//! into them with the outcome `withdrawn` (FIRE-012). The completion is part of the step that leaves an instance
+//! complete (EXEC-007); tokens in message places do not keep it from completing. A step that is not possible returns
+//! the reason ([`Refusal`]) and changes nothing.
 //!
 //! The model store keeps its instances as such states and runs its writes through [`State::create`],
-//! [`State::fire`] and [`State::answer`], with the writes and effect specs its caller computed; it adds what the
-//! stepper leaves out: versions and their check, leases and attempts, the journal and the instance ids.
+//! [`State::fire`], [`State::answer`] and [`State::message`], with the writes and effect specs its caller computed; it
+//! adds what the stepper leaves out: versions and their check, leases and attempts, the journal and the instance ids.
 //! `driver::check` replays the journal of a stored instance through the stepper and compares. The model check of a
 //! process (`statur-check`) explores the states this module reaches.
 //!
 //! The stepper names outbox entries as the stores do (FIRE-009), so it counts the records of the run
-//! ([`State::position`]: one per firing, per accepted token and the completion), and it keeps numbers in the range
-//! of the store (`MAX_STORED`), so that it refuses the same steps as the stores and in the same order.
-//!
-//! Not yet here: messages (EXEC-006) with the message places and the accepted message ids of a state, and the closing
-//! of the outbox entries that a firing withdraws (FIRE-012). A firing removes the tokens of withdrawn places through
-//! the net core (NET-010) already, but leaves their entries open; the stores do not handle withdraw yet either (the
-//! model store keeps the answered entries of withdrawn tokens, the SQLite store keeps the tokens), so no net with
-//! withdrawn places runs on a store.
+//! ([`State::position`]: one per firing, per accepted token or message and the completion), and it keeps numbers in
+//! the range of the store (`MAX_STORED`), so that it refuses the same steps as the stores and in the same order.
 
 use crate::data::{Data, DataError, DataSchema, Value, Writes, apply_writes};
+use crate::deploy::InboxKind;
 use crate::driver::Description;
 use crate::expr::EvalError;
 use crate::store::{
-    Attempt, EffectSpec, EntryState, InstanceId, MAX_STORED, OutboxId, Outcome, StoreError, Version,
+    Aliases, Attempt, EffectSpec, EntryState, InstanceId, MAX_STORED, Message, OutboxId, Outcome,
+    StoreError, Version,
 };
 use statur_core::net::{
     Binding, FireError, Firing, Id, InboxError, Marking, MarkingError, Net, Output, Timestamp,
@@ -35,6 +34,10 @@ use statur_core::net::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+/// The kinds of the inbox places of a deployed process, by place (EXEC-001): which places are message places, with
+/// their names and the variables a message may write.
+pub type Inbox = BTreeMap<usize, InboxKind>;
 
 /// The state of an instance (EXEC-002).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub struct State {
     pub data: Data,
     /// The outbox entries of the instance, open and closed, by id.
     pub entries: BTreeMap<OutboxId, Entry>,
+    /// The ids of the messages the instance has accepted (STORE-012).
+    pub messages: BTreeSet<String>,
     /// The number of records of the run so far: one per firing, per accepted token and for the completion
     /// (FIRE-004). The entries of a firing are named by the position it reaches (FIRE-009); a store keeps it as the
     /// version.
@@ -78,8 +83,9 @@ pub enum Kind {
     },
 }
 
-/// The effect of an outbox entry: its spec in the description (EXEC-001), its places, and the copy of its input
-/// variables after the writes of the firing that requested it (FIRE-010).
+/// The effect of an outbox entry: its spec in the description (EXEC-001), its places, the copy of its input variables
+/// after the writes of the firing that requested it, under their aliases (FIRE-010, DATA-009), and its result
+/// variables by their aliases: per alias the variable behind it (FIRE-011).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Effect {
     pub handler: String,
@@ -88,15 +94,17 @@ pub struct Effect {
     pub attempt_limit: Attempt,
     pub lease_duration: u64,
     pub inputs: BTreeMap<String, Option<Value>>,
-    pub results: BTreeSet<String>,
+    pub results: BTreeMap<String, String>,
 }
 
-/// A step of an instance that exists: a firing of a transition with a binding (EXEC-004), or an answer to one of its
-/// outbox entries (EXEC-005). The creation is [`State::create`].
+/// A step of an instance that exists: a firing of a transition with a binding (EXEC-004), an answer to one of its
+/// outbox entries (EXEC-005), or a message from outside with its name, id, time and values (EXEC-006). The creation is
+/// [`State::create`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Fire { transition: usize, binding: Binding },
     Answer { entry: OutboxId, reply: Reply },
+    Message(Message),
 }
 
 /// The token that answers an outbox entry (EXEC-005): the result of an effect at `time` with its values, the failure
@@ -125,18 +133,29 @@ impl Reply {
 pub enum Change {
     Fired(Fired),
     Answered(Answered),
+    Messaged(Messaged),
 }
 
 /// What a firing changed: the position it reached, the firing of the net core, the writes of its data function, the
-/// outbox entries it created, one per request in request order, and whether it completed the instance, with the
-/// completion at `position + 1` (EXEC-007).
+/// outbox entries it created, one per request in request order, the entries it closed with the outcome `withdrawn`, in
+/// id order (FIRE-012), and whether it completed the instance, with the completion at `position + 1` (EXEC-007).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Fired {
     pub position: Version,
     pub firing: Firing,
     pub writes: Writes,
     pub entries: Vec<OutboxId>,
+    pub withdrawn: Vec<OutboxId>,
     pub completed: bool,
+}
+
+/// What a message changed: the position it reached, the token it wrote with its place, and the values it wrote.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Messaged {
+    pub position: Version,
+    pub token: Token,
+    pub place: usize,
+    pub values: Data,
 }
 
 /// What an answer changed: the position it reached, the token it wrote, into which place and with which timestamp,
@@ -186,6 +205,12 @@ pub enum Refusal {
     WrongKind(OutboxId),
     /// The outbox entry is closed (STORE-010).
     EntryClosed(OutboxId),
+    /// The instance has accepted a message with this id (STORE-012).
+    Duplicate(String),
+    /// The process has no message place for this name (STORE-012).
+    NoMessagePlace(String),
+    /// The message place of this name holds a token (EXEC-006).
+    MessageWaiting(String),
 }
 
 impl fmt::Display for Refusal {
@@ -208,6 +233,9 @@ impl fmt::Display for Refusal {
             Refusal::NoEntry(e) => write!(f, "no outbox entry {e}"),
             Refusal::WrongKind(e) => write!(f, "the reply does not fit outbox entry {e}"),
             Refusal::EntryClosed(e) => write!(f, "outbox entry {e} is closed"),
+            Refusal::Duplicate(m) => write!(f, "message {m:?} has been accepted already"),
+            Refusal::NoMessagePlace(n) => write!(f, "no message place for the name {n:?}"),
+            Refusal::MessageWaiting(n) => write!(f, "a message {n:?} waits already"),
         }
     }
 }
@@ -235,6 +263,9 @@ impl From<Refusal> for StoreError {
             Refusal::NoEntry(e) => StoreError::NoEntry(e),
             Refusal::WrongKind(e) => StoreError::WrongKind(e),
             Refusal::EntryClosed(e) => StoreError::EntryClosed(e),
+            Refusal::Duplicate(m) => StoreError::Duplicate(m),
+            Refusal::NoMessagePlace(n) => StoreError::NoMessagePlace(n),
+            Refusal::MessageWaiting(n) => StoreError::MessageWaiting(n),
         }
     }
 }
@@ -277,18 +308,18 @@ fn bound(v: u64) -> Result<u64, Refusal> {
     }
 }
 
-/// The instance data after `writes`, if they pass the check (DATA-002): each write in name order must be declared by
-/// `schema` and, for an effect result, be one of `results` (FIRE-011); a value must have its declared type, lie in its
-/// domain and fit the limit of a value; an unset write checks only the declaration. Then, if anything is written, the
-/// values of the instance must fit the limit of an instance.
+/// The instance data after `writes`, if they pass the check (DATA-002): each write in name order must be one of
+/// `allowed` if given (the variables of a message name, DATA-007; `NotResult`) and be declared by `schema`; a value
+/// must have its declared type, lie in its domain and fit the limit of a value; an unset write checks only the
+/// declaration. Then, if anything is written, the values of the instance must fit the limit of an instance.
 pub fn check_writes(
     schema: &DataSchema,
     data: &Data,
     writes: &Writes,
-    results: Option<&BTreeSet<String>>,
+    allowed: Option<&BTreeSet<String>>,
 ) -> Result<Data, DataError> {
     for (name, value) in writes {
-        if results.is_some_and(|r| !r.contains(name)) {
+        if allowed.is_some_and(|r| !r.contains(name)) {
             return Err(DataError::NotResult(name.clone()));
         }
         let Some(variable) = schema.variables.get(name) else {
@@ -340,29 +371,38 @@ fn quiescent(net: &Net, description: &Description, m: &Marking, data: &Data) -> 
         .all(|t| m.lowest_binding(net, t).is_none() || evaluate(description, data, t).is_err())
 }
 
+/// Whether the marking `m` has no token outside the message places of `inbox` (EXEC-007).
+fn only_messages(inbox: &Inbox, m: &Marking) -> bool {
+    m.token_slice()
+        .iter()
+        .all(|k| matches!(inbox.get(&k.place), Some(InboxKind::Message { .. })))
+}
+
 /// The pure step: the state after `step` from `state`, with what it changed, or the reason why it is not possible.
 /// A firing takes the writes of the data function and the effect specs of `description`; see [`State::apply`].
 pub fn step(
     net: &Net,
     description: &Description,
+    inbox: &Inbox,
     state: &State,
     step: &Step,
 ) -> Result<(State, Change), Refusal> {
     let mut next = state.clone();
-    let change = next.apply(net, description, step)?;
+    let change = next.apply(net, description, inbox, step)?;
     Ok((next, change))
 }
 
 impl State {
     /// The creation step (EXEC-008): a state of instance `instance` with the initial marking of `counts`, every token
-    /// stamped with `start` (NET-005, NET-008), the start data `data` (DATA-007), no outbox entry, at position 0. If
-    /// that state is complete, the creation completes it, at position 1 (EXEC-007).
+    /// stamped with `start` (NET-005, NET-008), the start data `data` (DATA-007), no outbox entry and no message id,
+    /// at position 0. If that state is complete, the creation completes it, at position 1 (EXEC-007).
     ///
     /// Refuses, in this order: `WrongNet` and `IdsExhausted` from the net core; `OutOfRange` if the next id or `start`
     /// is above `MAX_STORED`; `Data` if the start data fail the check.
     pub fn create(
         net: &Net,
         description: &Description,
+        inbox: &Inbox,
         instance: InstanceId,
         counts: &[usize],
         start: Timestamp,
@@ -380,10 +420,11 @@ impl State {
             next: marking.next_id(),
             data,
             entries: BTreeMap::new(),
+            messages: BTreeSet::new(),
             position: 0,
             complete: false,
         };
-        if state.completable(net, description, &marking) {
+        if state.completable(net, description, inbox, &marking) {
             state.position = 1;
             state.complete = true;
         }
@@ -419,17 +460,24 @@ impl State {
         Ok((binding, evaluate(description, &self.data, t)?))
     }
 
-    /// Whether the state, with its marking `m`, is complete (EXEC-007): no token, no open outbox entry and no enabled
-    /// transition.
-    fn completable(&self, net: &Net, description: &Description, m: &Marking) -> bool {
-        m.token_slice().is_empty()
+    /// Whether the state, with its marking `m`, is complete (EXEC-007): no token outside the message places, no open
+    /// outbox entry and no enabled transition.
+    fn completable(
+        &self,
+        net: &Net,
+        description: &Description,
+        inbox: &Inbox,
+        m: &Marking,
+    ) -> bool {
+        only_messages(inbox, m)
             && self.entries.values().all(|e| e.state != EntryState::Open)
             && quiescent(net, description, m, &self.data)
     }
 
     /// Applies `step` in place; on a refusal the state is unchanged. A firing must be possible in the sense of
     /// EXEC-003 with the given binding: it computes its writes with the data function of `description` and takes the
-    /// effect specs of the transition from it (see [`State::fire`] for the rest). An answer is [`State::answer`].
+    /// effect specs of the transition from it (see [`State::fire`] for the rest). An answer is [`State::answer`], a
+    /// message [`State::message`].
     ///
     /// A firing refuses, in this order: `Complete`; `Malformed`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` for a new id; `Unevaluable` and `Guard` for the guard,
@@ -438,6 +486,7 @@ impl State {
         &mut self,
         net: &Net,
         description: &Description,
+        inbox: &Inbox,
         step: &Step,
     ) -> Result<Change, Refusal> {
         match step {
@@ -449,6 +498,7 @@ impl State {
                 self.fire_with(
                     net,
                     description,
+                    inbox,
                     t,
                     binding.clone(),
                     description.effects(t),
@@ -464,40 +514,54 @@ impl State {
             Step::Answer { entry, reply } => self
                 .answer(net, description, *entry, reply)
                 .map(Change::Answered),
+            Step::Message(message) => self
+                .message(net, description, inbox, message)
+                .map(Change::Messaged),
         }
     }
 
     /// The firing step (EXEC-004) with given effect specs and writes, as a store fires: transition `transition` with
     /// `binding` through the net core (NET-003, NET-010), the writes `writes` (DATA-003), one open outbox entry per
     /// request with the id `(instance, position + 1, index)` (FIRE-009) and, for an effect, its spec and the copy of
-    /// its input variables after the writes (FIRE-010). If the instance is complete then, the step completes it
-    /// (EXEC-007). The guards and data functions of `description` count only for that completion; its schema checks
-    /// the writes.
+    /// its input variables after the writes (FIRE-010). Every entry that was open before and answers into a place the
+    /// transition resets is closed with the outcome `withdrawn` (FIRE-012). If the instance is complete then, the step
+    /// completes it (EXEC-007). The guards and data functions of `description` count only for that completion; its
+    /// schema checks the writes.
     ///
     /// Refuses, in this order: `Complete`; `Malformed`; the errors of the net core (`NotEnabled`, `IdsExhausted`,
     /// `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED` or the position cannot grow; `WrongEffects`;
     /// `OutOfRange` if a deadline, a lease duration or the new position is above `MAX_STORED`; `Data` if the writes
     /// fail the check (DATA-002); `OutOfRange` if the position of the completion is above `MAX_STORED`.
+    #[allow(clippy::too_many_arguments)]
     pub fn fire(
         &mut self,
         net: &Net,
         description: &Description,
+        inbox: &Inbox,
         transition: usize,
         binding: Binding,
         effects: &[EffectSpec],
         writes: &Writes,
     ) -> Result<Fired, Refusal> {
-        self.fire_with(net, description, transition, binding, effects, |_| {
-            Ok(writes.clone())
-        })
+        self.fire_with(
+            net,
+            description,
+            inbox,
+            transition,
+            binding,
+            effects,
+            |_| Ok(writes.clone()),
+        )
     }
 
     /// The firing step, with the writes computed by `writes` from the instance data before the step, after the net
     /// core has accepted the binding.
+    #[allow(clippy::too_many_arguments)]
     fn fire_with(
         &mut self,
         net: &Net,
         description: &Description,
+        inbox: &Inbox,
         transition: usize,
         binding: Binding,
         effects: &[EffectSpec],
@@ -513,17 +577,19 @@ impl State {
         let writes = writes(&self.data)?;
         let position = self.position.checked_add(1).ok_or(Refusal::OutOfRange)?;
         // One spec per effect output, in order, each with at least one attempt and with declared variables only.
-        let declared =
-            |names: &BTreeSet<String>| names.iter().all(|n| schema.variables.contains_key(n));
+        let declared = |names: &Aliases| names.keys().all(|n| schema.variables.contains_key(n));
         let effect_outputs = firing
             .outputs
             .iter()
             .filter(|o| matches!(o, Output::Effect { .. }))
             .count();
         if effect_outputs != effects.len()
-            || effects
-                .iter()
-                .any(|s| s.attempt_limit < 1 || !declared(&s.inputs) || !declared(&s.results))
+            || effects.iter().any(|s| {
+                s.attempt_limit < 1
+                    || !declared(&s.inputs)
+                    || !declared(&s.results)
+                    || !s.aliases_valid()
+            })
         {
             return Err(Refusal::WrongEffects);
         }
@@ -562,9 +628,13 @@ impl State {
                             inputs: spec
                                 .inputs
                                 .iter()
-                                .map(|n| (n.clone(), written.get(n).cloned()))
+                                .map(|(n, alias)| (alias.clone(), written.get(n).cloned()))
                                 .collect(),
-                            results: spec.results.clone(),
+                            results: spec
+                                .results
+                                .iter()
+                                .map(|(n, alias)| (alias.clone(), n.clone()))
+                                .collect(),
                         }),
                     )
                 }
@@ -584,10 +654,21 @@ impl State {
         }
         bound(position)?;
         let data = check_writes(schema, &self.data, &writes, None).map_err(Refusal::Data)?;
-        // A firing closes no entry, so the open entries after it are those before it and those it creates.
+        // FIRE-012: the entries open before the firing that answer into a place it resets.
+        let reset = &net.transitions()[transition].withdraw;
+        let withdrawn: Vec<OutboxId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.state == EntryState::Open && e.answers_into(reset))
+            .map(|(id, _)| *id)
+            .collect();
+        // The open entries after the firing are those before it that it does not close, and those it creates.
         let completes = created.is_empty()
-            && marking.token_slice().is_empty()
-            && self.entries.values().all(|e| e.state != EntryState::Open)
+            && only_messages(inbox, &marking)
+            && self
+                .entries
+                .iter()
+                .all(|(id, e)| e.state != EntryState::Open || withdrawn.contains(id))
             && quiescent(net, description, &marking, &data);
         let completion = if completes {
             Some(bound(position.checked_add(1).ok_or(Refusal::OutOfRange)?)?)
@@ -598,6 +679,11 @@ impl State {
         self.tokens = marking.token_slice().to_vec();
         self.next = marking.next_id();
         self.data = data;
+        for id in &withdrawn {
+            if let Some(e) = self.entries.get_mut(id) {
+                e.state = EntryState::Closed(Outcome::Withdrawn);
+            }
+        }
         self.entries.extend(created);
         self.position = completion.unwrap_or(position);
         self.complete = completes;
@@ -606,6 +692,7 @@ impl State {
             firing,
             writes,
             entries: ids,
+            withdrawn,
             completed: completes,
         })
     }
@@ -653,7 +740,7 @@ impl State {
                 (e.result_place, *time, Outcome::Result, Some(&e.results))
             }
             (Kind::Effect(e), Reply::Failure { time }) => {
-                (e.failure_place, *time, Outcome::Failed, Some(&e.results))
+                (e.failure_place, *time, Outcome::Failed, None)
             }
             _ => return Err(Refusal::WrongKind(entry)),
         };
@@ -664,17 +751,26 @@ impl State {
         let write = marking.write_inbox(net, place, time)?;
         bound(marking.next_id())?;
         let position = bound(self.position.checked_add(1).ok_or(Refusal::OutOfRange)?)?;
-        let values = match reply {
-            Reply::Result { values, .. } => values.clone(),
-            _ => Data::new(),
+        // DATA-009: a result comes under aliases and is written into the variables behind them.
+        let writes = match (reply, results) {
+            (Reply::Result { values, .. }, Some(results)) => {
+                let mut writes = Writes::new();
+                for (alias, v) in values {
+                    let variable = results
+                        .get(alias)
+                        .ok_or_else(|| Refusal::Data(DataError::NotResult(alias.clone())))?;
+                    writes.insert(variable.clone(), Some(v.clone()));
+                }
+                writes
+            }
+            _ => Writes::new(),
         };
-        let data = check_writes(
-            &description.schema,
-            &self.data,
-            &as_writes(&values),
-            results,
-        )
-        .map_err(Refusal::Data)?;
+        let data =
+            check_writes(&description.schema, &self.data, &writes, None).map_err(Refusal::Data)?;
+        let values: Data = writes
+            .into_iter()
+            .filter_map(|(n, v)| v.map(|v| (n, v)))
+            .collect();
         self.tokens = marking.token_slice().to_vec();
         self.next = marking.next_id();
         self.data = data;
@@ -690,5 +786,87 @@ impl State {
             values,
             outcome,
         })
+    }
+
+    /// The place of the message name `name` in `inbox` and the variables a message of it writes, or `NoMessagePlace`.
+    fn message_place<'a>(
+        inbox: &'a Inbox,
+        name: &str,
+    ) -> Result<(usize, &'a BTreeSet<String>), Refusal> {
+        inbox
+            .iter()
+            .find_map(|(&p, k)| match k {
+                InboxKind::Message { name: n, writes } if n == name => Some((p, writes)),
+                _ => None,
+            })
+            .ok_or_else(|| Refusal::NoMessagePlace(name.to_string()))
+    }
+
+    /// The message step (EXEC-006, STORE-012): writes a token with the time of `message` into the message place of its
+    /// name (NET-009), writes its values (DATA-007) and remembers its id. A message never completes an instance: it
+    /// adds a token and enables no step that completes by itself (FIRE-008). The schema of `description` checks the
+    /// values, and a value of a variable that the message name does not write fails with `NotMessage`. A message whose
+    /// id was accepted before is no step, whatever else is the case, also on a complete instance.
+    ///
+    /// Refuses, in this order: `Duplicate` if the id has been accepted; `OutOfRange` if the time is above `MAX_STORED`;
+    /// `Complete`; `NoMessagePlace`; `MessageWaiting` if the place holds a token; `Malformed`; `WrongNet` or
+    /// `IdsExhausted` from the net core; `OutOfRange` if the new id or the new position is above `MAX_STORED`; `Data`
+    /// if the values fail the check (DATA-002, DATA-007).
+    pub fn message(
+        &mut self,
+        net: &Net,
+        description: &Description,
+        inbox: &Inbox,
+        message: &Message,
+    ) -> Result<Messaged, Refusal> {
+        if self.messages.contains(&message.id) {
+            return Err(Refusal::Duplicate(message.id.clone()));
+        }
+        bound(message.time)?;
+        if self.complete {
+            return Err(Refusal::Complete(self.instance));
+        }
+        let (place, writes) = Self::message_place(inbox, &message.name)?;
+        if self.tokens.iter().any(|k| k.place == place) {
+            return Err(Refusal::MessageWaiting(message.name.clone()));
+        }
+        let mut marking = self.marking(net)?;
+        let write = marking.write_inbox(net, place, message.time)?;
+        bound(marking.next_id())?;
+        let position = bound(self.position.checked_add(1).ok_or(Refusal::OutOfRange)?)?;
+        let data = check_writes(
+            &description.schema,
+            &self.data,
+            &as_writes(&message.values),
+            Some(writes),
+        )
+        .map_err(|e| match e {
+            DataError::NotResult(n) => Refusal::Data(DataError::NotMessage(n)),
+            e => Refusal::Data(e),
+        })?;
+        self.tokens = marking.token_slice().to_vec();
+        self.next = marking.next_id();
+        self.data = data;
+        self.position = position;
+        self.messages.insert(message.id.clone());
+        Ok(Messaged {
+            position,
+            token: write.token,
+            place,
+            values: message.values.clone(),
+        })
+    }
+}
+
+impl Entry {
+    /// Whether the entry answers into one of `places`: a timer into its place, an effect into its result or failure
+    /// place.
+    pub fn answers_into(&self, places: &[usize]) -> bool {
+        match &self.kind {
+            Kind::Timer { place, .. } => places.contains(place),
+            Kind::Effect(e) => {
+                places.contains(&e.result_place) || places.contains(&e.failure_place)
+            }
+        }
     }
 }

@@ -12,7 +12,7 @@ the server needs beyond today's library is listed under Consequences; it is not 
 bundle, start an instance, send a message, report the outcome of an attempt, claim and complete a user task) are
 separate from queries (models, instances, the journal of an instance, open attempts per handler name, the worklist,
 failures). Starting an instance carries a key chosen by the client, so a repeated start returns the same instance; a
-message carries its message id (CONC-006, TRANS-007). The answer to a command is derived from the reply of the store, so
+message carries its message id (CONC-006, STORE-012). The answer to a command is derived from the reply of the store, so
 it never states more than is committed (STORE-004). The event stream is a hint, not a log: the shell's notices feed it
 and can be missing after a stop, and a client that needs the whole history reads the journal. Encodings and the
 retention of keys are in [server.md](../server.md) and the OpenAPI document.

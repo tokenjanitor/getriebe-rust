@@ -4,10 +4,11 @@
 
 mod common;
 
-use common::{Scratch, data, names, sets};
+use common::{Scratch, data, sets};
 use statur_core::net::{Net, Request, Transition};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment, EvalError};
+use statur_store::{Aliases, own_names};
 use statur_store::{
     Answer, DataError, DataSchema, EffectSpec, EntryKind, FireArgs, ModelStore, Profile, Record,
     SqliteStore, Store, StoreError, Type, Value, Variable, Writes,
@@ -181,8 +182,8 @@ fn a_result_outside_the_domain_is_refused() {
         handler: "work".to_string(),
         attempt_limit: 1,
         lease_duration: 10,
-        inputs: names(&[]),
-        results: names(&["level", "state"]),
+        inputs: Aliases::new(),
+        results: own_names(["level", "state"]),
     };
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
@@ -263,8 +264,8 @@ fn an_unset_write_unsets_and_is_journaled() {
         handler: "work".to_string(),
         attempt_limit: 1,
         lease_duration: 10,
-        inputs: names(&["note", "level"]),
-        results: names(&[]),
+        inputs: own_names(["note", "level"]),
+        results: Aliases::new(),
     };
     let description = Description {
         schema: schema.clone(),

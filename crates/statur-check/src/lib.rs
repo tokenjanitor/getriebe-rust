@@ -20,11 +20,12 @@ mod report;
 pub use config::{Configuration, Cost, Maturity, Mode, Policy, Profile, Property};
 pub use explore::CheckError;
 pub use guard::{Abstract, Tri, Val, Write};
-pub use process::{Names, Process};
+pub use process::Names;
 pub use report::{
     Assumption, Counterexample, EndState, Exploration, Finding, Hint, OpenRequest, PropertyReport,
     Reason, Report, Step, StepKind, Verdict, Waiting,
 };
+pub use statur_store::deploy::Process;
 
 use statur_core::net::Request;
 
@@ -83,12 +84,13 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
 fn hints(process: &Process) -> Vec<Hint> {
     let caught = |place: usize| {
         process
+            .net
             .transitions
             .iter()
             .any(|t| t.pre.get(place).is_some_and(|w| *w > 0))
     };
     let mut hints = Vec::new();
-    for (transition, t) in process.transitions.iter().enumerate() {
+    for (transition, t) in process.net.transitions.iter().enumerate() {
         for (request, r) in t.requests.iter().enumerate() {
             if let Request::Effect { failure, .. } = r
                 && !caught(*failure)

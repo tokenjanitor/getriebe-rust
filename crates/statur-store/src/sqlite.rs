@@ -12,9 +12,9 @@ use crate::driver::{Description, TransitionSpec};
 use crate::expr::{self, Assignment};
 use crate::profile::{self, Profile};
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
-    Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
-    canonical, check_stored, is_complete, to_stored,
+    Accepted, Aliases, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState,
+    FireArgs, Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store,
+    StoreError, Version, canonical, check_stored, is_complete, to_stored,
 };
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::types::Value as SqlValue;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 
 /// The schema.
 ///
@@ -40,16 +40,17 @@ const SCHEMA_VERSION: i64 = 7;
 /// - `process`: one row per process version: its deployment and position in the bundle, its name and version of that
 ///   name (`UNIQUE`), the path of its source file, its place and transition counts, and the limits of its instance
 ///   data (DATA-002).
-/// - `place`: per place of the net its initial count, its name with node, file and line (TRANS-001), and for an inbox
-///   place its kind (`result`, `failure`, `timer` or `message` with the message name); `message_variable` holds the
-///   variables a message of that name may write (DATA-007).
+/// - `place`: per place of the net its initial count, its capacity (EXEC-010), its name with node, file and line
+///   (TRANS-001), and for an inbox place its kind (`result`, `failure`, `timer` or `message` with the message name);
+///   `message_variable` holds the variables a message of that name may write (DATA-007).
 /// - `transition`: per transition its name with node, file and line, and its guard in the stored form of `expr`
 ///   (DATA-005). `arc` holds the non-zero input (`pre`) and output (`post`) weights per transition and place,
-///   `withdraw` the withdrawn places of a transition in order (NET-010), and `assignment` its data function in order
+///   `withdraw` the places a transition resets, in order (NET-010), and `assignment` its data function in order
 ///   (DATA-003): a `set` with the stored form of its value, a `copy` with its source, or an `unset`.
 /// - `request`: the requests of a transition in order (NET-007): a timer with its place and duration, or an effect
 ///   with its result and failure place and its effect spec (handler, attempt limit, lease duration, CONC-008);
-///   `request_variable` holds the input and result variables of an effect spec (FIRE-010, FIRE-011).
+///   `request_variable` holds the input and result variables of an effect spec with their aliases (FIRE-010,
+///   FIRE-011, DATA-009); the aliases of one role are distinct.
 /// - `declaration`: the data schema (DATA-001): per variable its type, its domain (`any`, a `range` from `lo` to `hi`,
 ///   or `values` listed in `declaration_value`) and whether it is a control variable.
 ///
@@ -59,20 +60,24 @@ const SCHEMA_VERSION: i64 = 7;
 ///   `next_id` the lowest unused token id, `start` the start time of the instance, and `completed` whether its journal
 ///   ends with the completion record (FIRE-008). Its initial counts are those of its process version.
 /// - `start_value`: the start data of an instance (DATA-007), which replay starts from (DATA-004).
-/// - `token`: the live tokens with their timestamps (NET-008); a token written into an inbox place names the outbox
-///   entry it answers (`answers_position`, `answers_index`).
+/// - `token`: the live tokens with their timestamps (NET-008); a token that answers an outbox entry names it
+///   (`answers_position`, `answers_index`), and a token that a message wrote names the message id (`message`).
 /// - `journal`: the row with `seq = s` moved the instance from version `s - 1` to `s`. It is a firing (`kind =
-///   'fire'`: transition and binding), a token written into an inbox place (`kind = 'inbox'`: place, timestamp and
-///   the answered outbox entry) or the completion (`kind = 'complete'`, no other column), which is the last record.
+///   'fire'`: transition and binding), a token that answers an outbox entry (`kind = 'inbox'`: place, timestamp and
+///   the answered entry), an accepted message (`kind = 'message'`: place, timestamp, message name and message id,
+///   STORE-012) or the completion (`kind = 'complete'`, no other column), which is the last record. The unique
+///   partial index `journal_message` keeps the accepted message ids of an instance and lets each be accepted once.
 /// - `outbox`: one row per request of a committed firing, keyed by the instance, the journal position of the firing
 ///   and the index of the request (FIRE-009). A timer has its place and deadline; an effect its handler, result and
 ///   failure place, attempt limit, lease duration, current attempt (0 before the first lease) and the expiry of the
-///   current lease. The partial index `outbox_open` serves the outbox scan.
+///   current lease. A closed entry has its outcome as its state, `withdrawn` if a firing closed it (FIRE-012). The
+///   partial index `outbox_open` serves the outbox scan.
 /// - `variable`: the instance data, one row per set variable with its type and value (DATA-001).
 /// - `journal_value`: the values a journal record wrote: the writes of a firing, an unset write with type and value
 ///   both NULL, or the values of an effect result (DATA-004).
-/// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) with the copy of their values, type
-///   and value both NULL for an unset variable (FIRE-010), and its result variables (`role = 'result'`, FIRE-011).
+/// - `outbox_variable`: per effect entry its input variables (`role = 'input'`) under their aliases with the copy of
+///   their values, type and value both NULL for an unset variable (FIRE-010), and its result variables (`role =
+///   'result'`, FIRE-011) by their aliases, with the variable behind each (DATA-009).
 ///
 /// A value is stored in an `ANY` column as an integer (`bool` as 0 or 1, `int`), as text or as a blob (`bytes`); its
 /// `type` column names its type, and a CHECK keeps both in agreement.
@@ -105,6 +110,7 @@ CREATE TABLE place (
     process INTEGER NOT NULL REFERENCES process (id),
     idx INTEGER NOT NULL CHECK (idx >= 0),
     count INTEGER NOT NULL CHECK (count >= 0),
+    capacity INTEGER NOT NULL CHECK (capacity >= 1),
     name TEXT NOT NULL CHECK (name <> ''),
     node TEXT NOT NULL CHECK (node <> ''),
     file TEXT NOT NULL,
@@ -181,7 +187,9 @@ CREATE TABLE request_variable (
     request INTEGER NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('input', 'result')),
     name TEXT NOT NULL,
+    alias TEXT NOT NULL CHECK (alias <> ''),
     PRIMARY KEY (process, transition, request, role, name),
+    UNIQUE (process, transition, request, role, alias),
     FOREIGN KEY (process, transition, request) REFERENCES request (process, transition, idx)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE assignment (
@@ -247,37 +255,45 @@ CREATE TABLE token (
     time INTEGER NOT NULL CHECK (time >= 0),
     answers_position INTEGER,
     answers_index INTEGER,
+    message TEXT,
     PRIMARY KEY (instance, id),
     CHECK ((answers_position IS NULL) = (answers_index IS NULL)),
+    CHECK (answers_position IS NULL OR message IS NULL),
     FOREIGN KEY (instance, answers_position, answers_index) REFERENCES outbox (instance, position, idx)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE journal (
     instance INTEGER NOT NULL REFERENCES instance (id),
     seq INTEGER NOT NULL CHECK (seq >= 1),
-    kind TEXT NOT NULL CHECK (kind IN ('fire', 'inbox', 'complete')),
+    kind TEXT NOT NULL CHECK (kind IN ('fire', 'inbox', 'message', 'complete')),
     transition INTEGER CHECK (transition >= 0),
     binding TEXT,
     place INTEGER CHECK (place >= 0),
     time INTEGER CHECK (time >= 0),
     answers_position INTEGER,
     answers_index INTEGER,
+    name TEXT,
+    message TEXT,
     PRIMARY KEY (instance, seq),
+    CHECK ((kind = 'message') = (name IS NOT NULL) AND (kind = 'message') = (message IS NOT NULL)),
     CHECK (CASE kind
         WHEN 'fire' THEN transition IS NOT NULL AND binding IS NOT NULL AND place IS NULL AND time IS NULL
             AND answers_position IS NULL AND answers_index IS NULL
         WHEN 'inbox' THEN transition IS NULL AND binding IS NULL AND place IS NOT NULL AND time IS NOT NULL
             AND answers_position IS NOT NULL AND answers_index IS NOT NULL
+        WHEN 'message' THEN transition IS NULL AND binding IS NULL AND place IS NOT NULL AND time IS NOT NULL
+            AND answers_position IS NULL AND answers_index IS NULL
         ELSE transition IS NULL AND binding IS NULL AND place IS NULL AND time IS NULL
             AND answers_position IS NULL AND answers_index IS NULL
     END),
     FOREIGN KEY (instance, answers_position, answers_index) REFERENCES outbox (instance, position, idx)
 ) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX journal_message ON journal (instance, message) WHERE kind = 'message';
 CREATE TABLE outbox (
     instance INTEGER NOT NULL,
     position INTEGER NOT NULL CHECK (position >= 1),
     idx INTEGER NOT NULL CHECK (idx >= 0),
     kind TEXT NOT NULL CHECK (kind IN ('effect', 'timer')),
-    state TEXT NOT NULL CHECK (state IN ('open', 'result', 'failed', 'fired')),
+    state TEXT NOT NULL CHECK (state IN ('open', 'result', 'failed', 'fired', 'withdrawn')),
     place INTEGER CHECK (place >= 0),
     deadline INTEGER CHECK (deadline >= 0),
     handler TEXT,
@@ -290,10 +306,10 @@ CREATE TABLE outbox (
     PRIMARY KEY (instance, position, idx),
     FOREIGN KEY (instance, position) REFERENCES journal (instance, seq),
     CHECK (CASE kind
-        WHEN 'timer' THEN state IN ('open', 'fired') AND place IS NOT NULL AND deadline IS NOT NULL
+        WHEN 'timer' THEN state IN ('open', 'fired', 'withdrawn') AND place IS NOT NULL AND deadline IS NOT NULL
             AND handler IS NULL AND result_place IS NULL AND failure_place IS NULL AND attempt_limit IS NULL
             AND lease_duration IS NULL AND attempt IS NULL AND expiry IS NULL
-        ELSE state IN ('open', 'result', 'failed') AND place IS NULL AND deadline IS NULL
+        ELSE state IN ('open', 'result', 'failed', 'withdrawn') AND place IS NULL AND deadline IS NULL
             AND handler IS NOT NULL AND result_place IS NOT NULL AND failure_place IS NOT NULL
             AND attempt_limit IS NOT NULL AND lease_duration IS NOT NULL AND attempt IS NOT NULL
             AND (attempt = 0) = (expiry IS NULL) AND result_place <> failure_place
@@ -338,13 +354,14 @@ CREATE TABLE outbox_variable (
     idx INTEGER NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('input', 'result')),
     name TEXT NOT NULL,
+    variable TEXT,
     type TEXT,
     value ANY,
     PRIMARY KEY (instance, position, idx, role, name),
     FOREIGN KEY (instance, position, idx) REFERENCES outbox (instance, position, idx),
     CHECK (CASE role
-        WHEN 'result' THEN type IS NULL AND value IS NULL
-        ELSE (type IS NULL) = (value IS NULL)
+        WHEN 'result' THEN variable IS NOT NULL AND type IS NULL AND value IS NULL
+        ELSE variable IS NULL AND (type IS NULL) = (value IS NULL)
     END),
     CHECK (type IS NULL OR CASE type
         WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
@@ -541,6 +558,10 @@ impl Store for SqliteStore {
 
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         self.write_with(|conn, processes| answer_in(conn, processes, entry, &answer))
+    }
+
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        self.write_with(|conn, processes| message_in(conn, processes, id, message))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
@@ -846,7 +867,7 @@ fn read_load(
     let tx = read_tx(conn)?;
     let row = read_instance(&tx, id)?;
     let deployed = processes.get(&tx, row.process)?;
-    let (marking, answers) = read_marking(&tx, &deployed.net, &row)?;
+    let (marking, answers, messages) = read_marking(&tx, &deployed.net, &row)?;
     let data = read_data(&tx, row.stored_id)?;
     let start = read_values(&tx, "start_value", row.stored_id)?;
     tx.finish()?;
@@ -858,6 +879,7 @@ fn read_load(
         start,
         marking,
         answers,
+        messages,
         data,
         completed: row.completed,
     })
@@ -935,20 +957,26 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
     let tx = read_tx(conn)?;
     let row = read_instance(&tx, id)?;
     let mut stmt = tx.prepare(
-        "SELECT seq, kind, transition, binding, place, time, answers_position, answers_index
+        "SELECT seq, kind, transition, binding, place, time, answers_position, answers_index, name, message
          FROM journal WHERE instance = ?1 ORDER BY seq",
     )?;
     let rows = stmt
         .query_map([row.stored_id], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
+                (
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ),
+                (
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ),
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -956,7 +984,7 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
     let mut values = read_journal_values(&tx, row.stored_id)?;
     tx.finish()?;
     let mut journal = Vec::with_capacity(rows.len());
-    for (i, (seq, kind, transition, binding, place, time, position, index)) in
+    for (i, ((seq, kind, transition, binding, place, time, position, index), (name, message))) in
         rows.into_iter().enumerate()
     {
         if unsigned(seq, "journal seq")? != i as u64 + 1 {
@@ -966,6 +994,23 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
             )));
         }
         let written = values.remove(&seq).unwrap_or_default();
+        // The values of an answer or a message: set values only.
+        let set = |written: Writes| {
+            written
+                .into_iter()
+                .map(|(n, v)| v.map(|v| (n, v)))
+                .collect::<Option<Data>>()
+                .ok_or_else(|| {
+                    StoreError::Corrupt(format!(
+                        "journal record {seq} of instance {id} unsets a variable"
+                    ))
+                })
+        };
+        if kind != "message" && (name.is_some() || message.is_some()) {
+            return Err(StoreError::Corrupt(format!(
+                "journal record {seq} of instance {id} is malformed"
+            )));
+        }
         let record = match (kind.as_str(), transition, binding, place, time) {
             ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
                 transition: index_of(transition, "transition")?,
@@ -985,16 +1030,24 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
                         "journal record {seq} of instance {id} answers no entry"
                     ))
                 })?,
-                values: written
-                    .into_iter()
-                    .map(|(n, v)| v.map(|v| (n, v)))
-                    .collect::<Option<Data>>()
-                    .ok_or_else(|| {
-                        StoreError::Corrupt(format!(
-                            "journal record {seq} of instance {id} unsets a variable"
-                        ))
-                    })?,
+                values: set(written)?,
             },
+            ("message", None, None, Some(place), Some(time))
+                if position.is_none() && index.is_none() =>
+            {
+                let (Some(name), Some(message)) = (name, message) else {
+                    return Err(StoreError::Corrupt(format!(
+                        "journal record {seq} of instance {id} names no message"
+                    )));
+                };
+                Record::Message {
+                    place: index_of(place, "place")?,
+                    time: unsigned(time, "journal time")?,
+                    name,
+                    message,
+                    values: set(written)?,
+                }
+            }
             _ => {
                 return Err(StoreError::Corrupt(format!(
                     "journal record {seq} of instance {id} is malformed"
@@ -1059,6 +1112,9 @@ fn write_in(conn: &Connection, processes: &Processes, w: &Write) -> Result<Reply
         Write::Answer { entry, answer } => {
             answer_in(conn, processes, *entry, answer).map(Reply::Accepted)
         }
+        Write::Message { id, message } => {
+            message_in(conn, processes, *id, message).map(Reply::Accepted)
+        }
     }
 }
 
@@ -1103,7 +1159,14 @@ fn create_in(
         }
     }
     // FIRE-008, STORE-011, EXEC-007: an instance that starts complete is completed by its creation.
-    if is_complete(net, description, &marking, data, false) {
+    if is_complete(
+        net,
+        description,
+        &deployed.process.inbox,
+        &marking,
+        data,
+        false,
+    ) {
         complete_in(conn, id, 1)?;
     }
     Ok(id as InstanceId)
@@ -1131,7 +1194,7 @@ fn fire_in(
     let deployed = processes.get(tx, row.process)?;
     let (net, description) = (&*deployed.net, deployed.description());
     let schema = &description.schema;
-    let (mut marking, _) = read_marking(tx, net, &row)?;
+    let (mut marking, _, _) = read_marking(tx, net, &row)?;
     let consumed = &fire.binding;
     let firing = marking.fire(net, t, consumed.clone())?;
     check_stored(marking.next_id())?;
@@ -1151,20 +1214,49 @@ fn fire_in(
     )?;
     let stored_version = to_stored(new_version)?;
     check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
-    // FIRE-008, STORE-011, EXEC-007: whether the firing leaves the instance complete, with the guards of the
-    // description on the data after the writes. A firing closes no entry, so the open entries after it are those
-    // before it and those it creates.
-    let completes = entries.is_empty() && marking.token_slice().is_empty() && {
-        let mut after = data.clone();
-        apply_writes(&mut after, &fire.writes);
-        is_complete(
-            net,
-            description,
-            &marking,
-            &after,
-            has_open_entry(tx, instance)?,
-        )
+    // FIRE-012: the open entries of the instance that answer into a place the transition resets. The firing creates
+    // none of those (NET-010), so they are the ones open before it.
+    let reset = &net.transitions()[t].withdraw;
+    let open = if reset.is_empty() {
+        Vec::new()
+    } else {
+        read_entries(
+            tx,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM outbox WHERE instance = ?1 AND state = 'open' ORDER BY position, idx"
+            ),
+            params![instance],
+        )?
     };
+    let withdrawn: Vec<OutboxId> = open
+        .iter()
+        .filter(|e| match &e.kind {
+            EntryKind::Timer { place, .. } => reset.contains(place),
+            EntryKind::Effect(e) => {
+                reset.contains(&e.result_place) || reset.contains(&e.failure_place)
+            }
+        })
+        .map(|e| e.id)
+        .collect();
+    // FIRE-008, STORE-011, EXEC-007: whether the firing leaves the instance complete, with the guards of the
+    // description on the data after the writes. The open entries after the firing are those before it that it does
+    // not close, and those it creates.
+    let inbox = &deployed.process.inbox;
+    let completes = entries.is_empty()
+        && marking
+            .token_slice()
+            .iter()
+            .all(|k| matches!(inbox.get(&k.place), Some(InboxKind::Message { .. })))
+        && {
+            let mut after = data.clone();
+            apply_writes(&mut after, &fire.writes);
+            let still_open = if reset.is_empty() {
+                has_open_entry(tx, instance)?
+            } else {
+                open.len() > withdrawn.len()
+            };
+            is_complete(net, description, inbox, &marking, &after, still_open)
+        };
     let completion = if completes {
         Some(to_stored(
             new_version.checked_add(1).ok_or(StoreError::OutOfRange)?,
@@ -1172,10 +1264,11 @@ fn fire_in(
     } else {
         None
     };
-    // FIRE-002: consume, produce, instance data, journal, outbox, version.
+    // FIRE-002: consume, reset (NET-010), produce, instance data, journal, outbox, closing (FIRE-012), version.
     {
         let mut delete = tx.prepare("DELETE FROM token WHERE instance = ?1 AND id = ?2")?;
-        for token_id in consumed.consumed.iter().flatten() {
+        let reset_tokens = firing.withdrawn.iter().map(|k| &k.id);
+        for token_id in consumed.consumed.iter().flatten().chain(reset_tokens) {
             if delete.execute(params![instance, to_stored(*token_id)?])? != 1 {
                 return Err(StoreError::Corrupt(format!(
                     "token {token_id} of instance {id} vanished during the firing"
@@ -1197,6 +1290,19 @@ fn fire_in(
     for entry in &entries {
         insert_entry(tx, entry)?;
     }
+    for id in &withdrawn {
+        let key = entry_key(*id)?;
+        let closed = tx.execute(
+            "UPDATE outbox SET state = 'withdrawn'
+             WHERE instance = ?1 AND position = ?2 AND idx = ?3 AND state = 'open'",
+            params![key.0, key.1, key.2],
+        )?;
+        if closed != 1 {
+            return Err(StoreError::Corrupt(format!(
+                "outbox entry {id} changed during the firing"
+            )));
+        }
+    }
     set_version(tx, &row, stored_version, marking.next_id())?;
     if let Some(seq) = completion {
         complete_in(tx, instance, seq)?;
@@ -1205,6 +1311,7 @@ fn fire_in(
         version: new_version,
         firing,
         entries,
+        withdrawn,
         completed: completion.is_some(),
     })
 }
@@ -1284,24 +1391,24 @@ fn answer_in(
     let row = read_instance(tx, entry.instance)?;
     let deployed = processes.get(tx, row.process)?;
     let (net, schema) = (&*deployed.net, &deployed.description().schema);
-    let (mut marking, _) = read_marking(tx, net, &row)?;
+    let (mut marking, _, _) = read_marking(tx, net, &row)?;
     let write = marking.write_inbox(net, place, time)?;
     check_stored(marking.next_id())?;
     let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
     let stored_version = to_stored(new_version)?;
     let key = entry_key(entry)?;
-    let (values, results): (Writes, _) = match (answer, &current.kind) {
-        (Answer::Result { values, .. }, EntryKind::Effect(effect)) => (
-            values
-                .iter()
-                .map(|(n, v)| (n.clone(), Some(v.clone())))
-                .collect(),
-            Some(&effect.results),
-        ),
-        _ => (Writes::new(), None),
-    };
+    // DATA-009: the values come under the aliases of the result variables and are written into the variables.
+    let mut values = Writes::new();
+    if let (Answer::Result { values: v, .. }, EntryKind::Effect(effect)) = (answer, &current.kind) {
+        for (alias, value) in v {
+            let Some(variable) = effect.results.get(alias) else {
+                return Err(StoreError::Data(DataError::NotResult(alias.clone())));
+            };
+            values.insert(variable.clone(), Some(value.clone()));
+        }
+    }
     let data = read_data(tx, row.stored_id)?;
-    check_writes(schema, &data, &values, results).map_err(StoreError::Data)?;
+    check_writes(schema, &data, &values, None).map_err(StoreError::Data)?;
     // STORE-010, FIRE-011: token, values, journal record, version and the closing of the entry in one transaction.
     tx.execute(
         "INSERT INTO token (instance, id, place, time, answers_position, answers_index)
@@ -1354,6 +1461,96 @@ fn answer_in(
     })
 }
 
+fn message_in(
+    tx: &Connection,
+    processes: &Processes,
+    id: InstanceId,
+    message: &Message,
+) -> Result<Accepted, StoreError> {
+    let row = read_instance(tx, id)?;
+    // STORE-012: the accepted ids are those of the journal, read inside the transaction that writes. A message whose id
+    // was accepted is answered so, whatever else is the case.
+    let duplicate: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM journal WHERE instance = ?1 AND kind = 'message' AND message = ?2)",
+        params![row.stored_id, message.id],
+        |r| r.get(0),
+    )?;
+    if duplicate {
+        return Err(StoreError::Duplicate(message.id.clone()));
+    }
+    check_stored(message.time)?;
+    // STORE-011: a complete instance accepts no message.
+    if row.completed {
+        return Err(StoreError::Completed(id));
+    }
+    let deployed = processes.get(tx, row.process)?;
+    let (net, schema) = (&*deployed.net, &deployed.description().schema);
+    let (place, writes) = deployed
+        .process
+        .inbox
+        .iter()
+        .find_map(|(&p, k)| match k {
+            InboxKind::Message { name, writes } if *name == message.name => Some((p, writes)),
+            _ => None,
+        })
+        .ok_or_else(|| StoreError::NoMessagePlace(message.name.clone()))?;
+    let stored_place = to_stored(place as u64)?;
+    // EXEC-006: at most one message of a name waits.
+    let waiting: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM token WHERE instance = ?1 AND place = ?2)",
+        params![row.stored_id, stored_place],
+        |r| r.get(0),
+    )?;
+    if waiting {
+        return Err(StoreError::MessageWaiting(message.name.clone()));
+    }
+    let (mut marking, _, _) = read_marking(tx, net, &row)?;
+    let write = marking.write_inbox(net, place, message.time)?;
+    check_stored(marking.next_id())?;
+    let new_version = row.version.checked_add(1).ok_or(StoreError::OutOfRange)?;
+    let stored_version = to_stored(new_version)?;
+    let values: Writes = message
+        .values
+        .iter()
+        .map(|(n, v)| (n.clone(), Some(v.clone())))
+        .collect();
+    let data = read_data(tx, row.stored_id)?;
+    // DATA-007: only the variables of the message name, each checked like any write.
+    check_writes(schema, &data, &values, Some(writes)).map_err(|e| match e {
+        DataError::NotResult(n) => StoreError::Data(DataError::NotMessage(n)),
+        e => StoreError::Data(e),
+    })?;
+    // STORE-012: token, values, journal record with the id, and version in one transaction.
+    tx.execute(
+        "INSERT INTO token (instance, id, place, time, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            row.stored_id,
+            to_stored(write.token.id)?,
+            stored_place,
+            to_stored(message.time)?,
+            message.id
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO journal (instance, seq, kind, place, time, name, message)
+         VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6)",
+        params![
+            row.stored_id,
+            stored_version,
+            stored_place,
+            to_stored(message.time)?,
+            message.name,
+            message.id
+        ],
+    )?;
+    write_values(tx, row.stored_id, stored_version, &values)?;
+    set_version(tx, &row, stored_version, marking.next_id())?;
+    Ok(Accepted {
+        version: new_version,
+        token: write.token,
+    })
+}
+
 /// The instance row, decoded.
 struct Row {
     /// The instance id as stored.
@@ -1395,14 +1592,19 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
     })
 }
 
-/// The marking of the instance in `row`, checked by `Marking::from_parts`, and the entries its inbox tokens answer.
+/// The tokens of an instance: the marking, the entries its inbox tokens answer, and the ids of the messages of its
+/// message tokens.
+type Tokens = (Marking, Vec<(Id, OutboxId)>, Vec<(Id, String)>);
+
+/// The marking of the instance in `row`, checked by `Marking::from_parts`, the entries its inbox tokens answer and
+/// the message ids of its message tokens.
 fn read_marking(
     conn: &Connection,
     net: &statur_core::net::Net,
     row: &Row,
-) -> Result<(Marking, Vec<(Id, OutboxId)>), StoreError> {
+) -> Result<Tokens, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, place, time, answers_position, answers_index FROM token WHERE instance = ?1 ORDER BY id",
+        "SELECT id, place, time, answers_position, answers_index, message FROM token WHERE instance = ?1 ORDER BY id",
     )?;
     let rows = stmt
         .query_map([row.stored_id], |r| {
@@ -1412,13 +1614,15 @@ fn read_marking(
                 r.get::<_, i64>(2)?,
                 r.get::<_, Option<i64>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let instance = unsigned(row.stored_id, "instance id")?;
     let mut tokens = Vec::with_capacity(rows.len());
     let mut answers = Vec::new();
-    for (id, place, time, position, index) in rows {
+    let mut messages = Vec::new();
+    for (id, place, time, position, index, message) in rows {
         let id = unsigned(id, "token id")?;
         tokens.push(Token {
             id,
@@ -1428,10 +1632,14 @@ fn read_marking(
         if let Some(entry) = answered(instance, position, index)? {
             answers.push((id, entry));
         }
+        if let Some(message) = message {
+            messages.push((id, message));
+        }
     }
     Ok((
         Marking::from_parts(net, tokens, row.start, row.next)?,
         answers,
+        messages,
     ))
 }
 
@@ -1527,7 +1735,7 @@ fn read_entry_variables(
 ) -> Result<(), StoreError> {
     let key = entry_key(id)?;
     let mut stmt = conn.prepare(
-        "SELECT role, name, type, value FROM outbox_variable
+        "SELECT role, name, variable, type, value FROM outbox_variable
          WHERE instance = ?1 AND position = ?2 AND idx = ?3 ORDER BY role, name",
     )?;
     let rows = stmt
@@ -1536,20 +1744,21 @@ fn read_entry_variables(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
-                r.get::<_, SqlValue>(3)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, SqlValue>(4)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (role, name, ty, value) in rows {
-        match (role.as_str(), ty, value) {
-            ("input", None, SqlValue::Null) => {
+    for (role, name, variable, ty, value) in rows {
+        match (role.as_str(), variable, ty, value) {
+            ("input", None, None, SqlValue::Null) => {
                 effect.inputs.insert(name, None);
             }
-            ("input", Some(ty), value) => {
+            ("input", None, Some(ty), value) => {
                 effect.inputs.insert(name, Some(decode_value(&ty, value)?));
             }
-            ("result", None, SqlValue::Null) => {
-                effect.results.insert(name);
+            ("result", Some(variable), None, SqlValue::Null) => {
+                effect.results.insert(name, variable);
             }
             _ => {
                 return Err(StoreError::Corrupt(format!(
@@ -1608,6 +1817,7 @@ impl EntryRow {
             "result" => EntryState::Closed(Outcome::Result),
             "failed" => EntryState::Closed(Outcome::Failed),
             "fired" => EntryState::Closed(Outcome::Fired),
+            "withdrawn" => EntryState::Closed(Outcome::Withdrawn),
             _ => return Err(corrupt()),
         };
         let kind = match (self.kind.as_str(), self.place, self.deadline) {
@@ -1652,7 +1862,7 @@ impl EntryRow {
                     expiry,
                     // Read separately, from `outbox_variable`.
                     inputs: BTreeMap::new(),
-                    results: BTreeSet::new(),
+                    results: BTreeMap::new(),
                 })
             }
             _ => return Err(corrupt()),
@@ -1700,8 +1910,8 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                 ],
             )?;
             let mut insert = conn.prepare(
-                "INSERT INTO outbox_variable (instance, position, idx, role, name, type, value)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO outbox_variable (instance, position, idx, role, name, variable, type, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (name, value) in &e.inputs {
                 let (ty, value) = match value {
@@ -1711,15 +1921,25 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
                     }
                     None => (None, SqlValue::Null),
                 };
-                insert.execute(params![key.0, key.1, key.2, "input", name, ty, value])?;
+                insert.execute(params![
+                    key.0,
+                    key.1,
+                    key.2,
+                    "input",
+                    name,
+                    None::<&str>,
+                    ty,
+                    value
+                ])?;
             }
-            for name in &e.results {
+            for (alias, variable) in &e.results {
                 insert.execute(params![
                     key.0,
                     key.1,
                     key.2,
                     "result",
-                    name,
+                    alias,
+                    variable,
                     None::<&str>,
                     SqlValue::Null
                 ])?;
@@ -1805,8 +2025,8 @@ fn insert_process(
         ],
     )?;
     let mut place = conn.prepare(
-        "INSERT INTO place (process, idx, count, name, node, file, line, inbox, message)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO place (process, idx, count, capacity, name, node, file, line, inbox, message)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?;
     let mut message_variable =
         conn.prepare("INSERT INTO message_variable (process, place, name) VALUES (?1, ?2, ?3)")?;
@@ -1822,6 +2042,7 @@ fn insert_process(
             id,
             stored(p)?,
             stored(process.counts[p])?,
+            stored(process.capacities[p])?,
             origin.name,
             origin.node,
             origin.file,
@@ -1853,7 +2074,8 @@ fn insert_process(
          VALUES (?1, ?2, ?3, 'effect', ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut request_variable = conn.prepare(
-        "INSERT INTO request_variable (process, transition, request, role, name) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO request_variable (process, transition, request, role, name, alias)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     let mut assignment = conn.prepare(
         "INSERT INTO assignment (process, transition, idx, kind, target, source, value)
@@ -1906,11 +2128,11 @@ fn insert_process(
                         i64::from(spec.attempt_limit),
                         to_stored(spec.lease_duration)?
                     ])?;
-                    for v in &spec.inputs {
-                        request_variable.execute(params![id, t, i, "input", v])?;
+                    for (v, alias) in &spec.inputs {
+                        request_variable.execute(params![id, t, i, "input", v, alias])?;
                     }
-                    for v in &spec.results {
-                        request_variable.execute(params![id, t, i, "result", v])?;
+                    for (v, alias) in &spec.results {
+                        request_variable.execute(params![id, t, i, "result", v, alias])?;
                     }
                 }
             }
@@ -1996,23 +2218,24 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
         head;
     let places = index_of(places, "place count")?;
     let transition_count = index_of(transition_count, "transition count")?;
-    // Places: initial counts, origins and inbox kinds.
+    // Places: initial counts, capacities, origins and inbox kinds.
     let place_rows = rows(
         conn,
-        "SELECT idx, count, name, node, file, line, inbox, message FROM place WHERE process = ?1 ORDER BY idx",
+        "SELECT idx, count, capacity, name, node, file, line, inbox, message FROM place
+         WHERE process = ?1 ORDER BY idx",
         [pid],
         |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
+                (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
                 Origin {
-                    name: r.get(2)?,
-                    node: r.get(3)?,
-                    file: r.get(4)?,
-                    line: r.get(5)?,
+                    name: r.get(3)?,
+                    node: r.get(4)?,
+                    file: r.get(5)?,
+                    line: r.get(6)?,
                 },
-                r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         },
     )?;
@@ -2029,13 +2252,15 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
             .insert(v);
     }
     let mut counts = Vec::with_capacity(places);
+    let mut capacities = Vec::with_capacity(places);
     let mut place_origins = Vec::with_capacity(places);
     let mut inbox = BTreeMap::new();
-    for (i, (idx, count, origin, kind, message)) in place_rows.into_iter().enumerate() {
+    for (i, (idx, (count, capacity), origin, kind, message)) in place_rows.into_iter().enumerate() {
         if index_of(idx, "place")? != i {
             return Err(corrupt("its places are not numbered from 0"));
         }
         counts.push(index_of(count, "initial count")?);
+        capacities.push(index_of(capacity, "capacity")?);
         place_origins.push(origin);
         let writes = message_writes.remove(&i);
         let kind = match (kind.as_deref(), message, writes) {
@@ -2153,11 +2378,10 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
         }
         transitions[t].withdraw.push(place_of(p)?);
     }
-    let mut variables: BTreeMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)> =
-        BTreeMap::new();
-    for (t, request, role, v) in rows(
+    let mut variables: BTreeMap<(usize, usize), (Aliases, Aliases)> = BTreeMap::new();
+    for (t, request, role, v, alias) in rows(
         conn,
-        "SELECT transition, request, role, name FROM request_variable WHERE process = ?1",
+        "SELECT transition, request, role, name, alias FROM request_variable WHERE process = ?1",
         [pid],
         |r| {
             Ok((
@@ -2165,14 +2389,15 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         },
     )? {
         let key = (transition_of(t)?, index_of(request, "request")?);
         let (inputs, results) = variables.entry(key).or_default();
         match role.as_str() {
-            "input" => inputs.insert(v),
-            "result" => results.insert(v),
+            "input" => inputs.insert(v, alias),
+            "result" => results.insert(v, alias),
             _ => return Err(corrupt("a request variable has a malformed role")),
         };
     }
@@ -2357,6 +2582,7 @@ fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError
             transitions,
         },
         counts,
+        capacities,
         description: Description {
             schema: DataSchema {
                 variables: declared,
@@ -2525,6 +2751,7 @@ fn encode_outcome(outcome: Outcome) -> &'static str {
         Outcome::Result => "result",
         Outcome::Failed => "failed",
         Outcome::Fired => "fired",
+        Outcome::Withdrawn => "withdrawn",
     }
 }
 
@@ -2598,14 +2825,14 @@ fn new_entries(
         .count();
     let undeclared = |s: &EffectSpec| {
         s.inputs
-            .iter()
-            .chain(&s.results)
+            .keys()
+            .chain(s.results.keys())
             .any(|n| !schema.variables.contains_key(n))
     };
     if wanted != effects.len()
         || effects
             .iter()
-            .any(|s| s.attempt_limit == 0 || undeclared(s))
+            .any(|s| s.attempt_limit == 0 || undeclared(s) || !s.aliases_valid())
     {
         return Err(StoreError::WrongEffects);
     }
@@ -2628,12 +2855,17 @@ fn new_entries(
                     lease_duration: spec.lease_duration,
                     attempt: 0,
                     expiry: None,
+                    // DATA-009: the entry keeps its variables under their aliases.
                     inputs: spec
                         .inputs
                         .iter()
-                        .map(|n| (n.clone(), data.get(n).cloned()))
+                        .map(|(n, alias)| (alias.clone(), data.get(n).cloned()))
                         .collect(),
-                    results: spec.results.clone(),
+                    results: spec
+                        .results
+                        .iter()
+                        .map(|(n, alias)| (alias.clone(), n.clone()))
+                        .collect(),
                 };
                 (index, EntryKind::Effect(effect))
             }
@@ -2736,19 +2968,19 @@ fn answered_by(
     }
 }
 
-/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for an effect result, `results` are
-/// the result variables of its request (FIRE-011). Keeps the sum of the sizes as it goes; an unset write takes the
-/// size of the old value off it.
+/// Whether `writes` pass the check of DATA-002 against the instance data `data`; for a message, `allowed` are the
+/// variables its message name writes (DATA-007), and a write of another one is `NotResult`. Keeps the sum of the sizes
+/// as it goes; an unset write takes the size of the old value off it.
 fn check_writes(
     schema: &DataSchema,
     data: &Data,
     writes: &Writes,
-    results: Option<&BTreeSet<String>>,
+    allowed: Option<&BTreeSet<String>>,
 ) -> Result<(), DataError> {
     let mut total: usize = data.values().map(Value::size).sum();
     for (name, value) in writes {
-        if let Some(results) = results
-            && !results.contains(name)
+        if let Some(allowed) = allowed
+            && !allowed.contains(name)
         {
             return Err(DataError::NotResult(name.clone()));
         }

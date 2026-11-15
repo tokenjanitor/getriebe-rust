@@ -230,14 +230,7 @@ fn a_refused_timer_token_is_reported() {
 }
 
 /// The type of [`read::prepare`] on a reading connection.
-type Prepare = fn(
-    &mut Reader,
-    &Net,
-    &Description,
-    InstanceId,
-    Last,
-    Option<&Refused>,
-) -> Result<Prepared, StoreError>;
+type Prepare = fn(&mut Reader, InstanceId, Last, Option<&Refused>) -> Result<Prepared, StoreError>;
 
 // TIME-001: the state machine and the functions of the firing workers take no clock parameter: a clock added to any
 // of these signatures fails to compile here. (It does not stop code from reading the system time on its own; that is
@@ -247,8 +240,7 @@ fn the_firing_path_takes_no_clock() {
     let _start: fn(machine::Config, Scan) -> (Machine, Vec<Command>) = Machine::start;
     let _handle: fn(&mut Machine, Event) -> Vec<Command> = Machine::handle;
     let _prepare: Prepare = read::prepare::<Reader>;
-    let _scan: fn(&mut Reader, &Net, &Description, bool) -> Result<Scan, StoreError> =
-        read::scan::<Reader>;
+    let _scan: fn(&mut Reader, bool) -> Result<Scan, StoreError> = read::scan::<Reader>;
 }
 
 /// A clock that counts how often it is read.

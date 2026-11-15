@@ -11,8 +11,8 @@ use crate::data::{Data, DataSchema, Writes};
 use crate::exec::{self, Kind, Reply, State};
 use crate::expr::{self, Assignment, EvalError, Expr};
 use crate::store::{
-    Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxEntry,
-    OutboxId, Outcome, Record, Store, StoreError, is_complete,
+    Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, Message,
+    OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, is_complete,
 };
 use statur_core::net::{Binding, Id, Marking, Net};
 use std::collections::BTreeMap;
@@ -140,7 +140,8 @@ pub fn fire_next<S: Store + ?Sized>(
 }
 
 /// Checks the stored instance `id` and returns it. The check replays the journal through the reference stepper
-/// (`exec`), with the net and the description of the instance's process version as the store keeps them (STORE-013),
+/// (`exec`), with the net, the description and the inbox kinds of the instance's process version as the store keeps
+/// them (STORE-013),
 /// from the initial counts of the version and the start data, and compares the state it reaches with the stored
 /// instance:
 ///
@@ -150,18 +151,22 @@ pub fn fire_next<S: Store + ?Sized>(
 ///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open
 ///   entry that an earlier firing created, into the place that fits it, a timer with its deadline as the timestamp
 ///   (TIME-002), and writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010,
-///   DATA-003, EXEC-005);
+///   DATA-003, EXEC-005); each message record names the message place of its name, an id not accepted before, and
+///   only variables its name writes, and its place was empty (STORE-012, EXEC-006, DATA-007); a firing closes exactly
+///   the open entries that answer into the places it resets (FIRE-012, EXEC-004);
 /// - the stored marking, instance data and version are those of the stepper (FIRE-004, DATA-004), and the proven
 ///   replay of the net core yields the same marking;
 /// - the instance is complete exactly when the stepper completed it, with the completion as the last record, right
 ///   after the step that left the instance complete (FIRE-008, STORE-011, EXEC-007), with the guards and data
-///   functions of the description (EXEC-003); `store::is_complete` on the replayed marking agrees;
+///   functions of the description (EXEC-003) and tokens left in message places; `store::is_complete` on the replayed
+///   marking agrees;
 /// - the outbox entries of the instance are exactly those of the stepper, with the ids of FIRE-009, the places and
 ///   deadlines of the outputs, the handler, attempt limit, lease duration and result variables of the effect specs in
 ///   `description`, the inputs copied after the writes (FIRE-010), and the same state; an effect has an attempt at
 ///   most its attempt limit and a lease exactly from its first attempt, a result after at least one attempt and a
 ///   failure at the attempt limit (CONC-008);
-/// - the live inbox tokens name the entries their records answered;
+/// - the live inbox tokens name the entries their records answered, and the live message tokens the ids of their
+///   messages;
 /// - every firing was enabled when it fired (EXEC-003): on the replayed instance data before it, the guard of its
 ///   transition holds (DATA-005) and its data function evaluates to exactly the recorded writes (DATA-003), as the
 ///   stepper's firing step computes them.
@@ -189,7 +194,11 @@ fn check_with<S: Store + ?Sized>(
     let journal = store.journal(id)?;
     let outbox = store.outbox(id)?;
     let deployed = store.process(instance.process)?;
-    let (net, description) = (&*deployed.net, deployed.description());
+    let (net, description, inbox) = (
+        &*deployed.net,
+        deployed.description(),
+        &deployed.process.inbox,
+    );
     if journal.len() as u64 != instance.version {
         return Err(corrupt(format!(
             "version {} but {} journal records",
@@ -201,6 +210,7 @@ fn check_with<S: Store + ?Sized>(
     let mut state = State::create(
         net,
         description,
+        inbox,
         id,
         &instance.counts,
         start,
@@ -208,6 +218,7 @@ fn check_with<S: Store + ?Sized>(
     )
     .map_err(|r| corrupt(format!("the instance does not start: {r}")))?;
     let mut live: BTreeMap<Id, OutboxId> = BTreeMap::new();
+    let mut messages: BTreeMap<Id, String> = BTreeMap::new();
     for (i, record) in journal.iter().enumerate() {
         let position = i as u64 + 1;
         // FIRE-008: the step before left the instance complete; this record must be its completion.
@@ -237,18 +248,25 @@ fn check_with<S: Store + ?Sized>(
                         }
                     }
                 }
-                state
+                let fired = state
                     .fire(
                         net,
                         description,
+                        inbox,
                         *transition,
                         binding.clone(),
                         description.effects(*transition),
                         writes,
                     )
                     .map_err(|r| corrupt(format!("record {position} does not fire: {r}")))?;
-                for k in binding.consumed.iter().flatten() {
+                for k in binding
+                    .consumed
+                    .iter()
+                    .flatten()
+                    .chain(fired.firing.withdrawn.iter().map(|k| &k.id))
+                {
                     live.remove(k);
+                    messages.remove(k);
                 }
             }
             Record::Inbox {
@@ -260,9 +278,17 @@ fn check_with<S: Store + ?Sized>(
                 // The token that the record stands for: a timer's, or an effect's result or failure by its place.
                 let reply = match state.entries.get(answers).map(|e| &e.kind) {
                     Some(Kind::Timer { .. }) if values.is_empty() => Some(Reply::Timer),
+                    // The record holds the values under their variables; the result came under their aliases
+                    // (DATA-009). A variable without an alias keeps its name, and the step refuses it.
                     Some(Kind::Effect(e)) if e.result_place == *place => Some(Reply::Result {
                         time: *time,
-                        values: values.clone(),
+                        values: values
+                            .iter()
+                            .map(|(n, v)| {
+                                let alias = e.results.iter().find(|(_, var)| *var == n);
+                                (alias.map_or(n, |(a, _)| a).clone(), v.clone())
+                            })
+                            .collect(),
                     }),
                     Some(Kind::Effect(e)) if e.failure_place == *place && values.is_empty() => {
                         Some(Reply::Failure { time: *time })
@@ -284,6 +310,34 @@ fn check_with<S: Store + ?Sized>(
                     )));
                 }
                 live.insert(answered.token.id, *answers);
+            }
+            Record::Message {
+                place,
+                time,
+                name,
+                message,
+                values,
+            } => {
+                let messaged = state
+                    .message(
+                        net,
+                        description,
+                        inbox,
+                        &Message {
+                            name: name.clone(),
+                            id: message.clone(),
+                            time: *time,
+                            values: values.clone(),
+                        },
+                    )
+                    .map_err(|r| corrupt(format!("record {position} is refused: {r}")))?;
+                if messaged.place != *place {
+                    return Err(corrupt(format!(
+                        "record {position} writes into place {place}, message {name:?} into {}",
+                        messaged.place
+                    )));
+                }
+                messages.insert(messaged.token.id, message.clone());
             }
             Record::Complete => {
                 return Err(corrupt(format!(
@@ -310,7 +364,7 @@ fn check_with<S: Store + ?Sized>(
         .map_err(|r| corrupt(format!("the replayed marking: {r}")))?;
     // The same, read from the replayed marking alone, independently of the stepper.
     let open = outbox.iter().any(|e| e.state == EntryState::Open);
-    if instance.completed != is_complete(net, description, &m, &state.data, open) {
+    if instance.completed != is_complete(net, description, inbox, &m, &state.data, open) {
         return Err(corrupt(format!(
             "marked complete: {}, but complete in the net: {}",
             instance.completed, !instance.completed
@@ -351,6 +405,11 @@ fn check_with<S: Store + ?Sized>(
             "the inbox tokens name other entries than their records".to_string(),
         ));
     }
+    if instance.messages != messages.into_iter().collect::<Vec<_>>() {
+        return Err(corrupt(
+            "the message tokens name other messages than their records".to_string(),
+        ));
+    }
     Ok(instance)
 }
 
@@ -382,6 +441,7 @@ fn fits_entry(stored: &OutboxEntry, entry: &exec::Entry) -> bool {
                 EntryState::Closed(Outcome::Result) => s.attempt >= 1,
                 EntryState::Closed(Outcome::Failed) => s.attempt == s.attempt_limit,
                 EntryState::Closed(Outcome::Fired) => false,
+                EntryState::Closed(Outcome::Withdrawn) => true,
                 EntryState::Open => true,
             };
             same && lease && outcome

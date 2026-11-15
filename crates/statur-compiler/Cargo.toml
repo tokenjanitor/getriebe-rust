@@ -1,6 +1,6 @@
 [package]
 name = "statur-compiler"
-description = "Compiler of Statur: parses the text notation into a process graph and checks it."
+description = "Compiler of Statur: parses the text notation into a process graph, checks it and translates it into a net."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,10 @@ publish.workspace = true
 [[bin]]
 name = "staturc"
 path = "src/bin/staturc.rs"
+
+[dependencies]
+statur-core = { path = "../statur-core" }
+statur-store = { path = "../statur-store" }
 
 [lints]
 workspace = true

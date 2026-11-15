@@ -1,16 +1,22 @@
 //! The checks on the process graph of a bundle: data declarations, attributes, events, edges, gateways, types of the
 //! conditions (LANG-002), exhaustiveness over control data (LANG-005), the approximation of LANG-012, calls between
-//! the processes of the bundle (LANG-008) and the constructs of later milestones (LANG-011). Every check reads only
-//! the graph, never the text.
+//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`), partial
+//! joins (LANG-020, in `partial_join`), inclusive blocks (LANG-021, in `inclusive`) and the constructs of later
+//! milestones (LANG-011). Every check reads only the graph, never the text.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::diag::{Code, Diagnostic};
 use crate::expr::{self, Expr, Val};
 use crate::graph::{
-    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_seconds,
+    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_millis,
 };
 use crate::parse::is_id;
+
+mod boundary;
+pub(crate) mod inclusive;
+mod messages;
+pub(crate) mod partial_join;
 
 /// Above this number of value combinations, a split with conditions needs a default edge (LANG-005).
 pub const MAX_COMBINATIONS: u128 = 4096;
@@ -24,6 +30,8 @@ enum Form {
     Id,
     Ids,
     Count,
+    /// A whole number, or the name of a variable (`count` of a multi-instance node, LANG-019).
+    CountOrVariable,
     Duration,
     Condition,
     Handler,
@@ -35,11 +43,12 @@ impl Form {
         Some(match key {
             "handler" => Form::Handler,
             "in" | "out" => Form::Ids,
-            "attempts" | "count" | "wait" => Form::Count,
-            "lease" => Form::Duration,
+            "attempts" | "wait" => Form::Count,
+            "count" => Form::CountOrVariable,
+            "lease" | "retry" => Form::Duration,
             "loop" | "nonint" => Form::Flag,
             "while" => Form::Condition,
-            "process" | "over" => Form::Id,
+            "process" | "over" | "to" | "key" => Form::Id,
             "multi" => Form::OneOf(&["parallel", "sequential"]),
             _ => return None,
         })
@@ -51,6 +60,7 @@ impl Form {
             Form::Id => "one snake_case id".into(),
             Form::Ids => "a comma-separated list of variable names".into(),
             Form::Count => "a whole number of at least 1".into(),
+            Form::CountOrVariable => "a whole number of at least 1, or a variable".into(),
             Form::Duration => "one duration, for example `PT1M`".into(),
             Form::Condition => "a condition in parentheses, for example `(x < 3)`".into(),
             Form::Handler => "one name of letters, digits, `_`, `.` and `-`".into(),
@@ -61,7 +71,14 @@ impl Form {
 
 const LOOP_ATTRS: [&str; 5] = ["loop", "while", "multi", "over", "count"];
 
-fn allowed(kind: Kind) -> Vec<&'static str> {
+/// The attributes of a node. A node that sends a message to another instance (LANG-017) takes other ones than the
+/// same kind without a message.
+fn allowed(kind: Kind, event: &Option<Event>) -> Vec<&'static str> {
+    if matches!(kind, Kind::Throw | Kind::End | Kind::Send)
+        && matches!(event, Some(Event::Message(_)))
+    {
+        return vec!["in", "to", "key", "attempts", "retry"];
+    }
     let with_loop = |attrs: &[&'static str]| [attrs, &LOOP_ATTRS].concat();
     match kind {
         k if k.is_handler_task() => with_loop(&["handler", "in", "out", "attempts", "lease"]),
@@ -152,6 +169,8 @@ pub fn check(processes: &[Process], complete: bool) -> Vec<Diagnostic> {
         ck.process(p);
     }
     ck.calls(processes, complete);
+    ck.inclusive(processes);
+    ck.between_instances(processes, complete);
     ck.diagnostics
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     ck.diagnostics
@@ -232,6 +251,7 @@ impl<'a> Checker<'a> {
             self.block(p, b, owner, &owner_of);
         }
         self.messages(p, &blocks);
+        self.correlation(p);
     }
 
     fn data_decl(&mut self, p: &Process, d: &DataDecl) {
@@ -256,6 +276,9 @@ impl<'a> Checker<'a> {
             }
             Type::List(_) => self.not_yet(p, d.line, "The list type"),
             _ => {}
+        }
+        if d.correlation {
+            self.not_yet(p, d.line, "The correlation variable");
         }
         if d.control && !matches!(d.ty, Type::Bool | Type::Int(Some(_)) | Type::Enum(_)) {
             let message = format!(
@@ -314,7 +337,7 @@ impl<'a> Checker<'a> {
                     true
                 }
                 (Form::Duration, Value::Words(w)) if w.len() == 1 => {
-                    if duration_seconds(&w[0]).is_none() {
+                    if duration_millis(&w[0]).is_none() {
                         let message = format!("`{}` is not a duration of the allowed form.", w[0]);
                         self.report(p, a.line, Code::Duration, message, DURATION_HINT);
                     }
@@ -326,6 +349,12 @@ impl<'a> Checker<'a> {
                     w.len() == 1
                         && w[0].bytes().all(|b| b.is_ascii_digit())
                         && w[0].parse::<u32>().is_ok_and(|n| n >= 1)
+                }
+                (Form::CountOrVariable, Value::Words(w)) => {
+                    w.len() == 1
+                        && (is_id(&w[0])
+                            || (w[0].bytes().all(|b| b.is_ascii_digit())
+                                && w[0].parse::<u32>().is_ok_and(|n| n >= 1)))
                 }
                 (Form::Handler, Value::Words(w)) => w.len() == 1 && is_handler(&w[0]),
                 (Form::OneOf(values), Value::Words(w)) => {
@@ -361,9 +390,17 @@ impl<'a> Checker<'a> {
         let mut ins = vec![0usize; b.nodes.len()];
         // Whether a node has an outgoing edge at all, also one that is reported as unknown or crossing.
         let mut leaves = vec![false; b.nodes.len()];
+        // Likewise, whether a node has an incoming edge at all, and whether an edge names an unknown target, which may
+        // be the node meant.
+        let mut enters = vec![false; b.nodes.len()];
+        let mut lost = false;
         for e in &b.edges {
             if let Some(&f) = local.get(e.from.as_str()) {
                 leaves[f] = true;
+            }
+            match local.get(e.to.as_str()) {
+                Some(&t) => enters[t] = true,
+                None => lost = true,
             }
             match (local.get(e.from.as_str()), local.get(e.to.as_str())) {
                 (Some(&f), Some(&t)) => {
@@ -429,16 +466,17 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
+        self.boundaries(p, b, owner_of);
+        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
+        self.partial_joins(p, b, counted);
     }
 
     /// Kind, event and attributes of one node.
     fn node(&mut self, p: &Process, n: &Node, in_event_sub: bool, owner_of: &HashMap<&str, usize>) {
         let later = match n.kind {
-            Kind::Or => Some("The inclusive gateway (`or`)"),
             Kind::Throw => Some("The throw event"),
-            Kind::Boundary => Some("The boundary event"),
             Kind::EventSubprocess => Some("The event sub-process"),
             _ => None,
         };
@@ -462,6 +500,9 @@ impl<'a> Checker<'a> {
             (Kind::End, Some(Event::Error(_))) => self.not_yet(p, n.line, "The error end event"),
             (Kind::End, Some(Event::Message(_))) => {
                 self.not_yet(p, n.line, "The message end event")
+            }
+            (Kind::Send, Some(Event::Message(_))) => {
+                self.not_yet(p, n.line, "The send task with a message")
             }
             (_, Some(e)) => {
                 let message = format!("A `{kind}` node cannot have the event `{e}`.");
@@ -500,8 +541,20 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+        if let Some(Event::Message(m)) = &n.event
+            && m.is_empty()
+        {
+            let message = format!("The message name of `{}` is empty.", n.id);
+            self.report(
+                p,
+                n.line,
+                Code::Attr,
+                message,
+                "Name the message, for example `message \"payment\"`.",
+            );
+        }
         if let Some(Event::Timer(d)) = &n.event
-            && duration_seconds(d).is_none()
+            && duration_millis(d).is_none()
         {
             self.report(
                 p,
@@ -547,16 +600,20 @@ impl<'a> Checker<'a> {
         let allowed = if timer_catch {
             Vec::new()
         } else {
-            allowed(n.kind)
+            allowed(n.kind, &n.event)
         };
         let what = format!(
             "a `{kind}` node{}",
             if timer_catch { " with a timer" } else { "" }
         );
         self.attrs(p, &n.attrs, &allowed, &what);
-        for key in ["in", "out"] {
+        for key in ["in", "out", "key"] {
             for v in n.words(key) {
-                if is_id(v) && declared(p, v).is_none() {
+                // `index` and `count` are implicit in the body of a multi-instance node (LANG-019).
+                let implicit = key == "in"
+                    && n.attr("multi").is_some()
+                    && ["index", "count"].contains(&v.as_str());
+                if is_id(v) && !implicit && declared(p, v).is_none() {
                     let message = format!(
                         "`{v}` in `{key}=` of `{}` is not a declared variable.",
                         n.id
@@ -587,6 +644,23 @@ impl<'a> Checker<'a> {
         if let Some(message) = pointless {
             self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
         }
+        if matches!(n.kind, Kind::Throw | Kind::End | Kind::Send) && message_event {
+            for (key, hint) in [
+                (
+                    "to",
+                    "Write `to=<process id>`: the process that receives the message.",
+                ),
+                (
+                    "key",
+                    "Write `key=<variable>`: the variable that holds the key of the receiver.",
+                ),
+            ] {
+                if n.attr(key).is_none() {
+                    let message = format!("A message to another instance needs `{key}`.");
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
+        }
         if n.kind == Kind::Call && n.attr("process").is_none() {
             let hint = "Write `[process=<id>]`.";
             self.report(
@@ -612,9 +686,6 @@ impl<'a> Checker<'a> {
             .any(|k| n.attr(k).is_some())
         {
             self.not_yet(p, n.line, "Multi-instance");
-        }
-        if n.attr("wait").is_some() {
-            self.not_yet(p, n.line, "The partial join (`wait`)");
         }
     }
 
@@ -654,12 +725,11 @@ impl<'a> Checker<'a> {
         for e in outs.iter().filter(|e| e.cond != Cond::Always) {
             if !splits {
                 let message = format!(
-                    "Edge {} has a condition or is a default, but `{}` is no `xor` gateway.",
+                    "Edge {} has a condition or is a default, but `{}` is no `xor` or `or` gateway.",
                     edge(e),
                     n.id
                 );
-                let hint =
-                    "Conditions and defaults belong to the outgoing edges of an `xor` gateway.";
+                let hint = "Conditions and defaults belong to the outgoing edges of an `xor` or `or` gateway.";
                 self.report(p, e.line, Code::EdgeCond, message, hint);
                 well_formed = false;
             }
@@ -724,7 +794,12 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let has_default = outs.iter().any(|e| e.cond == Cond::Default);
-        if n.kind == Kind::Xor && well_formed && typed && !conditions.is_empty() && !has_default {
+        if matches!(n.kind, Kind::Xor | Kind::Or)
+            && well_formed
+            && typed
+            && !conditions.is_empty()
+            && !has_default
+        {
             self.exhaustive(p, n, &conditions);
         }
         if n.kind == Kind::EventGw {
@@ -752,6 +827,73 @@ impl<'a> Checker<'a> {
             let hint =
                 "A node with `loop` has exactly one outgoing edge; split after it with a gateway.";
             self.report(p, n.line, Code::LoopOut, message, hint);
+        }
+    }
+
+    /// LANG-012: a start node has no incoming edge, an end node no outgoing edge, and every other node an incoming
+    /// edge, except the nodes that are not reached by edges (boundary events and event sub-processes). The targets of
+    /// an event-based gateway have no other incoming edge (TRANS-014).
+    #[allow(clippy::too_many_arguments)]
+    fn ends(
+        &mut self,
+        p: &Process,
+        b: &Block,
+        outs: &[Vec<&Edge>],
+        ins: &[usize],
+        enters: &[bool],
+        lost: bool,
+        local: &HashMap<&str, usize>,
+    ) {
+        // Without a start node (`E-START-MISSING`) nothing is reached, a duplicated node (`E-ID-DUP`) gets no edges,
+        // and an edge to an unknown node (`E-NODE-UNKNOWN`) may have meant the node; none is reported again.
+        let started = b.nodes.iter().any(|n| n.kind == Kind::Start) && !lost;
+        for (i, n) in b.nodes.iter().enumerate() {
+            match n.kind {
+                Kind::Start if ins[i] > 0 => {
+                    let message = format!("Start node `{}` has an incoming edge.", n.id);
+                    let hint =
+                        "A start node begins its process or block; lead the edge to another node.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::Boundary if ins[i] > 0 => {
+                    let message = format!("Boundary event `{}` has an incoming edge.", n.id);
+                    let hint = "A boundary event starts its path when its trigger comes; lead the edge to its \
+                                host instead.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::End if !outs[i].is_empty() => {
+                    let message = format!("End node `{}` has an outgoing edge.", n.id);
+                    let hint = "An end node ends its path; let the edge leave the node before it.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::Start | Kind::Boundary | Kind::EventSubprocess => {}
+                _ if !enters[i] && started && local[n.id.as_str()] == i => {
+                    let message =
+                        format!("`{}` has no incoming edge, so no path reaches it.", n.id);
+                    let hint = "Connect it from the node before it, or remove it.";
+                    self.report(p, n.line, Code::FlowOrphan, message, hint);
+                }
+                _ => {}
+            }
+            if n.kind != Kind::EventGw {
+                continue;
+            }
+            let mut reported = HashSet::new();
+            for e in &outs[i] {
+                let t = local[e.to.as_str()];
+                if matches!(b.nodes[t].kind, Kind::Catch | Kind::Receive)
+                    && ins[t] > 1
+                    && reported.insert(t)
+                {
+                    let message = format!(
+                        "`{}` follows event-based gateway `{}` and has another incoming edge.",
+                        e.to, n.id
+                    );
+                    let hint = "The events after an event-based gateway are reached only from it; put a merge \
+                                before the gateway instead.";
+                    self.report(p, e.line, Code::EventGwTarget, message, hint);
+                }
+            }
         }
     }
 
@@ -857,9 +999,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// LANG-012: parallel branches from a node that produces several tokens meet in an `and` join before they reach
-    /// an end node of a block or called process, or an event-based gateway (also one inside a sub-process or called
-    /// process).
+    /// LANG-012: parallel branches from a node that produces several tokens (a node with several outgoing edges that is
+    /// no `xor`, `or` or event-based gateway, or a node with a non-interrupting boundary event) meet in an `and` join
+    /// before they reach an end node of a block or called process, an event-based gateway or a node with boundary
+    /// events (also one inside a sub-process or called process). The paths of a host go on along the edges of its
+    /// boundary events. Scopes with an event sub-process come with their translation.
     #[allow(clippy::too_many_arguments)]
     fn parallel(
         &mut self,
@@ -871,13 +1015,33 @@ impl<'a> Checker<'a> {
         ins: &[usize],
         local: &HashMap<&str, usize>,
     ) {
+        // The boundary events of each node of the block.
+        let mut attached: Vec<Vec<usize>> = vec![Vec::new(); b.nodes.len()];
+        for (j, m) in b.nodes.iter().enumerate() {
+            if m.kind == Kind::Boundary
+                && let Some(&k) = m.host.as_deref().and_then(|h| local.get(h))
+            {
+                attached[k].push(j);
+            }
+        }
+        let next = |j: usize| -> Vec<usize> {
+            std::iter::once(j)
+                .chain(attached[j].iter().copied())
+                .flat_map(|k| outs[k].iter().map(|e| local[e.to.as_str()]))
+                .collect()
+        };
         for (i, n) in b.nodes.iter().enumerate() {
-            if outs[i].len() < 2 || matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw) {
+            let nonint = attached[i]
+                .iter()
+                .any(|&j| b.nodes[j].attr("nonint").is_some());
+            let splits =
+                outs[i].len() >= 2 && !matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw);
+            if !splits && !nonint {
                 continue;
             }
             let mut seen = vec![false; b.nodes.len()];
-            let mut stack: Vec<usize> = outs[i].iter().map(|e| local[e.to.as_str()]).collect();
-            let (mut end, mut gateway) = (false, false);
+            let mut stack = next(i);
+            let (mut end, mut gateway, mut host) = (false, false, false);
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut seen[j], true) {
                     continue;
@@ -887,8 +1051,11 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 end |= m.kind == Kind::End;
-                gateway |= self.holds_eventgw(m, &mut HashSet::new());
-                stack.extend(outs[j].iter().map(|e| local[e.to.as_str()]));
+                gateway |= self.holds(m, &|k| k.kind == Kind::EventGw, &mut HashSet::new());
+                host |= !attached[j].is_empty()
+                    || (m.kind != Kind::Boundary
+                        && self.holds(m, &|k| k.kind == Kind::Boundary, &mut HashSet::new()));
+                stack.extend(next(j));
             }
             if end && counted {
                 let message = format!(
@@ -908,20 +1075,39 @@ impl<'a> Checker<'a> {
                 let hint = "An event-based gateway holds one token at a time: join the branches with an `and` gateway first.";
                 self.report(p, n.line, Code::EventGwParallel, message, hint);
             }
+            if host {
+                let message = format!(
+                    "Parallel branches from `{}` reach a node with boundary events without an `and` join.",
+                    n.id
+                );
+                let hint = if nonint {
+                    "A node with boundary events holds one token at a time. The branch of a non-interrupting \
+                     boundary event may never start, so an `and` join behind it can wait for ever: let that branch \
+                     end at an end node of its own."
+                } else {
+                    "A node with boundary events holds one token at a time: join the branches with an `and` \
+                     gateway first."
+                };
+                self.report(p, n.line, Code::HostParallel, message, hint);
+            }
         }
     }
 
-    fn holds_eventgw(&self, n: &Node, seen: &mut HashSet<String>) -> bool {
+    /// Whether `hit` holds for node `n` or for a node inside it: in the block of a sub-process or in a called process,
+    /// at any depth.
+    fn holds(&self, n: &Node, hit: &dyn Fn(&Node) -> bool, seen: &mut HashSet<String>) -> bool {
+        if hit(n) {
+            return true;
+        }
         match n.kind {
-            Kind::EventGw => true,
             Kind::Subprocess => n
                 .block
                 .as_ref()
-                .is_some_and(|b| b.nodes.iter().any(|m| self.holds_eventgw(m, seen))),
-            Kind::Call => match (n.words("process"), &self.by_id) {
-                ([target], by_id) => match by_id.get(target.as_str()) {
+                .is_some_and(|b| b.nodes.iter().any(|m| self.holds(m, hit, seen))),
+            Kind::Call => match n.words("process") {
+                [target] => match self.by_id.get(target.as_str()) {
                     Some(q) if seen.insert(target.clone()) => {
-                        q.body.nodes.iter().any(|m| self.holds_eventgw(m, seen))
+                        q.body.nodes.iter().any(|m| self.holds(m, hit, seen))
                     }
                     _ => false,
                 },
@@ -931,7 +1117,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// DATA-007: the catch nodes of one message name declare the same `out` variables.
+    /// DATA-007: the catch nodes and message boundary events of one message name declare the same `out` variables.
     fn messages(&mut self, p: &Process, blocks: &[(&Block, Option<&Node>)]) {
         let mut first: HashMap<&str, (Vec<&str>, &str)> = HashMap::new();
         for (b, _) in blocks {
@@ -939,7 +1125,7 @@ impl<'a> Checker<'a> {
                 let Some(Event::Message(name)) = &n.event else {
                     continue;
                 };
-                if !matches!(n.kind, Kind::Catch | Kind::Receive) {
+                if !matches!(n.kind, Kind::Catch | Kind::Receive | Kind::Boundary) {
                     continue;
                 }
                 let mut out: Vec<&str> = n.words("out").iter().map(String::as_str).collect();
@@ -956,8 +1142,8 @@ impl<'a> Checker<'a> {
                             out.join(","),
                             other.join(",")
                         );
-                        let hint =
-                            "All catch nodes of one message name declare the same `out` variables.";
+                        let hint = "All catch nodes and message boundary events of one message name declare the \
+                                    same `out` variables.";
                         self.report(p, n.line, Code::MsgOut, message, hint);
                     }
                     Some(_) => {}

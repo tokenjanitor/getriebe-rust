@@ -7,21 +7,27 @@
 //! and scans are under way; the channel of events is unbounded for that reason, and because the store thread, which
 //! sends the replies into it, must never wait for the machine thread, which may be sending to the store thread.
 //!
-//! The engine serves the net and the description of one process version, which it reads from the store at its start;
-//! every instance in the store belongs to a version with that net and description, and the start and every creation
-//! check that. (Serving every stored version at once is planned.)
+//! The engine serves every process version in the store at once (TRANS-002): each instance runs on the net and the
+//! description of the version it was created from, which a firing worker takes from its reading connection when it
+//! reads the instance ([`crate::read`]). So the scan at start and the periodic scan cover the instances of all versions,
+//! and a version deployed while the engine runs ([`Engine::deploy`]) is served from its first instance on, without a
+//! restart. Instances are started from a process name, which takes the latest version, or from a version
+//! ([`Engine::create`]).
 //!
 //! The effect worker's writes (leases, results, failure tokens) go to the store thread like the firings, and their
 //! replies come back as events. Attempts go to a pool of handler threads ([`crate::handler`]), whose reports and
 //! returns come back as events too.
 //!
-//! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], and on the
-//! machine thread: for the timer service and for watched leases, only while one of them waits for a time, right after
-//! every input and when the channel's wait ends; for every write of the effect worker (a lease, a result or failure
-//! token, TIME-003); and when it takes the reply to a lease, for the margin of CONC-010. The wait is bounded by the
-//! time left until the earliest wake-up, so a deadline or an expiry of the system clock is met as it comes, and a test
-//! clock that is set before [`Engine::wait_idle`] is seen before the machine counts as idle. The firing workers get no
-//! clock.
+//! A message from outside ([`Engine::message`]) goes to the store thread from the caller's thread, like a creation;
+//! once it is accepted, its instance gets the hint (CONC-009).
+//!
+//! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], for the token of
+//! a message in [`Engine::message`], and on the machine thread: for the timer service and for watched leases, only
+//! while one of them waits for a time, right after every input and when the channel's wait ends; for every write of the
+//! effect worker (a lease, a result or failure token, TIME-003); and when it takes the reply to a lease, for the margin
+//! of CONC-010. The wait is bounded by the time left until the earliest wake-up, so a deadline or an expiry of the
+//! system clock is met as it comes, and a test clock that is set before [`Engine::wait_idle`] is seen before the
+//! machine counts as idle. The firing workers get no clock.
 //!
 //! A reply of the store thread comes through a function that the thread calls after the commit. If the thread stops
 //! after a commit or sync error, it drops these functions without calling them; dropping one tells the machine that
@@ -35,16 +41,16 @@ use crate::effects;
 use crate::handler::{Handlers, Pool, Reply as HandlerReply};
 use crate::machine::{self, Command, Event, Last, Machine, Notice};
 use crate::outbox;
-use crate::read;
+use crate::read::{self, Stuck};
 use crate::timers;
-use statur_core::net::{Net, Timestamp};
-use statur_store::driver::Description;
+use statur_core::net::Timestamp;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, Data, Deployed, GroupStore, InstanceId, OutboxEntry, OutboxId, ProcessId,
-    Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
+    Accepted, Answer, Bundle, Data, DataError, Deployment, GroupStore, InstanceId, Message,
+    OutboxEntry, OutboxId, ProcessId, Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
+    deploy,
 };
-use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -85,6 +91,9 @@ enum Input {
     },
     /// Reply once the machine is idle, or with `Stopped` once it has stopped.
     WhenIdle(SyncSender<Result<(), StoreError>>),
+    /// Several inputs from one reply of the store thread, taken in order before the machine thread looks whether it
+    /// is idle: between the end of an effect's answer and the hint of its instance, the machine would look idle.
+    Batch(Vec<Input>),
 }
 
 /// The work of a firing worker.
@@ -97,11 +106,167 @@ enum Job {
     Scan,
 }
 
+/// What became of a message from outside (STORE-012).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The instance accepted it: the token in the message place of its name, with the time of the clock, and the
+    /// version it produced.
+    Accepted(Accepted),
+    /// The instance accepted a message with the same id before; this one changes nothing. A sender that sends a
+    /// message again after a lost reply learns that it got through, also once the instance has completed.
+    AlreadyAccepted,
+    /// The instance did not take it, for this reason; nothing changed.
+    Rejected(Rejection),
+}
+
+/// Why a message from outside was rejected (STORE-012, DATA-007).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// There is no instance with this id.
+    UnknownInstance,
+    /// The instance is complete and accepts no message.
+    Complete,
+    /// The process of the instance has no message place for the name.
+    NoMessagePlace,
+    /// A message of this name waits in its place and has not been consumed yet: at most one waits (EXEC-006).
+    Waiting,
+    /// The values fail the check: a variable the name does not write, or a value of the wrong type, outside its domain
+    /// or too large.
+    Data(DataError),
+}
+
+/// The process version an instance starts from (TRANS-002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// The latest version of the process with this name at the time of the start.
+    Latest(String),
+    /// This version.
+    Version(ProcessId),
+}
+
+/// Why a start failed; nothing was created.
+#[derive(Debug)]
+pub enum StartError {
+    /// No version of a process with this name is deployed.
+    UnknownProcess(String),
+    /// There is no process version with this id.
+    UnknownVersion(ProcessId),
+    /// The start data fail the check (DATA-007): a variable that is not declared, or a value of the wrong type,
+    /// outside its domain or too large.
+    Data(DataError),
+    /// The store could not take the creation: it has stopped (STORE-005), it cannot issue the ids, or a number is out
+    /// of its range.
+    Store(StoreError),
+}
+
+impl From<StoreError> for StartError {
+    fn from(e: StoreError) -> StartError {
+        match e {
+            StoreError::NoProcess(id) => StartError::UnknownVersion(id),
+            StoreError::Data(e) => StartError::Data(e),
+            e => StartError::Store(e),
+        }
+    }
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartError::UnknownProcess(name) => write!(f, "no process {name:?} is deployed"),
+            StartError::UnknownVersion(id) => write!(f, "no process version {id}"),
+            StartError::Data(e) => write!(f, "the start data fail the check: {e}"),
+            StartError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// Why a deployment was rejected; nothing was stored.
+#[derive(Debug)]
+pub enum DeployError {
+    /// The lease of an effect is not longer than the margin of the shell (LANG-009, CONC-010): no attempt but the
+    /// last could ever reach its handler. `lease` and `margin` are milliseconds; `transition` is the transition of the
+    /// process whose effect spec has the lease.
+    Lease {
+        process: String,
+        transition: usize,
+        lease: u64,
+        margin: u64,
+    },
+    /// The store rejected the bundle: the reason why it fails `Bundle::validate` (STORE-013).
+    Bundle(String),
+    /// The store could not take the deployment: it has stopped (STORE-005), or it failed.
+    Store(StoreError),
+}
+
+impl From<StoreError> for DeployError {
+    fn from(e: StoreError) -> DeployError {
+        match e {
+            StoreError::Bundle(reason) => DeployError::Bundle(reason),
+            e => DeployError::Store(e),
+        }
+    }
+}
+
+impl fmt::Display for DeployError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeployError::Lease {
+                process,
+                transition,
+                lease,
+                margin,
+            } => write!(
+                f,
+                "process {process:?}, transition {transition}: a lease of {lease} ms is not longer than its margin \
+                 of {margin} ms"
+            ),
+            DeployError::Bundle(reason) => write!(f, "the bundle cannot be stored: {reason}"),
+            DeployError::Store(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DeployError {}
+
+/// The margin of a lease of `lease` milliseconds (CONC-010): the time, in whole milliseconds, that must be left of it
+/// when an attempt would be handed out, `margin` percent of the lease (above 100 counts as 100), rounded up as the
+/// effect worker compares. A lease that is not longer than its margin leaves no millisecond between its write and the
+/// hand-out (LANG-009).
+pub fn lease_margin(lease: u64, margin: u64) -> u64 {
+    let share = u128::from(lease) * u128::from(margin.min(100));
+    // At most `lease`, so it fits.
+    share.div_ceil(100) as u64
+}
+
+/// Checks the leases of `bundle` against the margin of the shell (LANG-009): every lease must be longer than its
+/// margin. Returns the first that is not.
+pub fn check_leases(bundle: &Bundle, margin: u64) -> Result<(), DeployError> {
+    for process in &bundle.processes {
+        for (transition, spec) in process.description.transitions.iter().enumerate() {
+            for effect in &spec.effects {
+                let lease = effect.lease_duration;
+                let margin = lease_margin(lease, margin);
+                if lease <= margin {
+                    return Err(DeployError::Lease {
+                        process: process.name.clone(),
+                        transition,
+                        lease,
+                        margin,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The receiver of the notices of an engine. It runs on the machine thread: it must not block for long, and it must
-/// not call the engine and wait for it (`wait_idle`, `create`, `answer`), which would wait for itself.
+/// not call the engine and wait for it (`wait_idle`, `create`, `answer`, `message`), which would wait for itself.
 pub type Observer = Box<dyn FnMut(Notice) + Send>;
 
-/// What an embedding gives an engine besides its store, its net and its clock.
+/// What an embedding gives an engine besides its store and its clock.
 pub struct Embedding {
     /// The handlers of the effects, by name.
     pub handlers: Handlers,
@@ -111,10 +276,13 @@ pub struct Embedding {
 
 /// A running engine.
 pub struct Engine<S> {
-    /// The process version whose net and description the engine serves.
-    served: Arc<Deployed>,
-    /// A reading connection for the check of the process version of a creation.
+    /// A reading connection for the start by name.
     reader: Mutex<Reader>,
+    /// A reading connection for the query of the stuck instances, which reads every instance, so that it does not hold
+    /// up the starts by name.
+    queries: Mutex<Reader>,
+    /// The margin of the effect worker, in percent (CONC-010), for the check of a deployment (LANG-009).
+    margin: u64,
     clock: Arc<dyn Clock>,
     events: Sender<Input>,
     handle: StoreHandle,
@@ -124,33 +292,21 @@ pub struct Engine<S> {
 }
 
 impl<S: GroupStore + Send + 'static> Engine<S> {
-    /// Starts an engine on `store` for the net and the description of process version `process`, which `reader`
-    /// reads from the store; every instance in the store must be of a version with that net and description, else the
-    /// start fails with `WrongNet`. `reader` is a reading connection to the same database; the firing workers get
-    /// further ones from it. Before anything runs, the instances and the outbox are scanned through `reader`
-    /// (CONC-009, FIRE-006), so every open timer is taken up again, and every leased effect watched. `clock` is the
-    /// only source of time (TIME-001). The effects go to the handlers of `embedding`, and every notice to its
-    /// observer.
+    /// Starts an engine on `store` for every process version stored in it. `reader` is a reading connection to the
+    /// same database; the firing workers get further ones from it. Before anything runs, the instances of all versions
+    /// and the outbox are scanned through `reader` (CONC-009, FIRE-006), so every instance that may fire gets its hint,
+    /// every open timer is taken up again, and every leased effect watched. `clock` is the only source of time
+    /// (TIME-001). The effects go to the handlers of `embedding`, and every notice to its observer.
     pub fn start(
         store: S,
         mut reader: Reader,
-        process: ProcessId,
         clock: Arc<dyn Clock>,
         config: Config,
         embedding: Embedding,
     ) -> Result<Engine<S>, StoreError> {
-        let deployed = reader.process(process)?;
-        let net = Arc::clone(&deployed.net);
-        let description = Arc::new(deployed.description().clone());
-        let mut checked = BTreeSet::from([process]);
-        for id in reader.instances()? {
-            let version = reader.load(id)?.process;
-            if checked.insert(version) && !serves(&deployed, &*reader.process(version)?) {
-                return Err(StoreError::WrongNet);
-            }
-        }
-        let scan = read::scan(&mut reader, &net, &description, true)?;
+        let scan = read::scan(&mut reader, true)?;
         let own = reader.another()?;
+        let queries = reader.another()?;
         // First of the threads: if a later start fails, dropping the pool ends them.
         let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
@@ -169,8 +325,6 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         for (n, reader) in readers.into_iter().enumerate() {
             let worker = Worker {
                 reader,
-                net: Arc::clone(&net),
-                description: Arc::clone(&description),
                 queue: Arc::clone(&queue),
                 events: events.clone(),
             };
@@ -196,8 +350,9 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             .name("statur-shell".to_string())
             .spawn(move || driver.run(first, inputs))?;
         Ok(Engine {
-            served: deployed,
             reader: Mutex::new(own),
+            queries: Mutex::new(queries),
+            margin: config.machine.effects.margin,
             clock,
             events,
             handle,
@@ -209,19 +364,41 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 }
 
 impl<S> Engine<S> {
-    /// Creates an instance of process version `process` with the start data `data` (DATA-007), and wakes it. The
-    /// version must have the net and the description of the engine, else the creation fails with `WrongNet`; an
-    /// unknown version fails with `NoProcess`. Its start time is the time of the clock read for the transaction
-    /// (TIME-003). Returns its id after the commit.
-    pub fn create(&self, process: ProcessId, data: Data) -> Result<InstanceId, StoreError> {
-        let version = self
-            .reader
-            .lock()
-            .map_err(|_| StoreError::Stopped)?
-            .process(process)?;
-        if !serves(&self.served, &version) {
-            return Err(StoreError::WrongNet);
+    /// Deploys `bundle` (TRANS-002, STORE-013): every process of it becomes a new version of its name, stored with the
+    /// bundle in one transaction. Returns the versions it created, after the commit; the engine serves them from then
+    /// on. The whole bundle is rejected, and nothing stored, if the lease of an effect is not longer than its margin
+    /// (LANG-009, [`check_leases`]), or if the store rejects it (`Bundle::validate`). A deployment through
+    /// [`Engine::store`] bypasses the check of the leases.
+    pub fn deploy(&self, bundle: Bundle) -> Result<Deployment, DeployError> {
+        check_leases(&bundle, self.margin)?;
+        let write = Write::Deploy {
+            bundle: Arc::new(bundle),
+        };
+        match self.call(write)? {
+            Reply::Deployed(deployment) => Ok(deployment),
+            other => unreachable!("a deployment replied {other:?}"),
         }
+    }
+
+    /// Creates an instance of the process version `start` names, with the start data `data` (DATA-007), and wakes it.
+    /// A start by name takes the latest version of the name at the time this call reads the versions, so a deployment
+    /// that commits during the call may or may not be taken (TRANS-002). The instance stays on its version. Its start
+    /// time is the time of the clock read for the transaction (TIME-003). Returns its id after the commit.
+    pub fn create(&self, start: Start, data: Data) -> Result<InstanceId, StartError> {
+        let process = match start {
+            Start::Version(id) => id,
+            Start::Latest(name) => {
+                let versions = self
+                    .reader
+                    .lock()
+                    .map_err(|_| StoreError::Stopped)?
+                    .processes()?;
+                match deploy::latest(&versions, &name) {
+                    Some(v) => v.id,
+                    None => return Err(StartError::UnknownProcess(name)),
+                }
+            }
+        };
         let write = Write::Create {
             process,
             start: self.clock.now(),
@@ -234,6 +411,13 @@ impl<S> Engine<S> {
             }
             other => unreachable!("a creation replied {other:?}"),
         }
+    }
+
+    /// The stuck instances (TRANS-010): every token in a failure place without a catcher, with the task and the effect
+    /// id, in the order of instance and token id (see [`read::stuck`]). It reads committed state, every instance once.
+    pub fn stuck(&self) -> Result<Vec<Stuck>, StoreError> {
+        let mut reader = self.queries.lock().map_err(|_| StoreError::Stopped)?;
+        read::stuck(&mut *reader)
     }
 
     /// Writes the token `answer` for outbox entry `entry` (STORE-010) and wakes its instance: the token may enable a
@@ -252,6 +436,44 @@ impl<S> Engine<S> {
                 Ok(accepted)
             }
             Ok(other) => unreachable!("an answer replied {other:?}"),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes the message `name` with the id `message` and the values `values` for instance `id` (STORE-012, EXEC-006),
+    /// with the time of the clock read for its transaction as the time of its token (TIME-003), and wakes the instance:
+    /// the token may enable a transition (CONC-009). Returns what became of it after the commit; a duplicate id is
+    /// `AlreadyAccepted` whatever else is the case, also if the message has been consumed since or the instance has
+    /// completed. Fails only if the store cannot take the write (it has stopped, or a number is out of its range).
+    pub fn message(
+        &self,
+        id: InstanceId,
+        name: &str,
+        message: &str,
+        values: Data,
+    ) -> Result<Delivery, StoreError> {
+        let write = Write::Message {
+            id,
+            message: Message {
+                name: name.to_string(),
+                id: message.to_string(),
+                time: self.clock.now(),
+                values,
+            },
+        };
+        let rejected = |r| Ok(Delivery::Rejected(r));
+        match self.call(write) {
+            Ok(Reply::Accepted(accepted)) => {
+                let _ = self.events.send(Input::Event(Event::Messaged(id)));
+                Ok(Delivery::Accepted(accepted))
+            }
+            Ok(other) => unreachable!("a message replied {other:?}"),
+            Err(StoreError::Duplicate(_)) => Ok(Delivery::AlreadyAccepted),
+            Err(StoreError::NoInstance(_)) => rejected(Rejection::UnknownInstance),
+            Err(StoreError::Completed(_)) => rejected(Rejection::Complete),
+            Err(StoreError::NoMessagePlace(_)) => rejected(Rejection::NoMessagePlace),
+            Err(StoreError::MessageWaiting(_)) => rejected(Rejection::Waiting),
+            Err(StoreError::Data(e)) => rejected(Rejection::Data(e)),
             Err(e) => Err(e),
         }
     }
@@ -313,12 +535,6 @@ impl<S> Engine<S> {
     }
 }
 
-/// Whether the engine of process version `served` serves `other` too: both have the same net and description.
-fn serves(served: &Deployed, other: &Deployed) -> bool {
-    served.process.net == other.process.net
-        && served.process.description == other.process.description
-}
-
 /// The machine thread.
 struct Driver {
     machine: Machine,
@@ -359,19 +575,8 @@ impl Driver {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             };
-            match input {
-                None => {}
-                Some(Input::Event(event)) => {
-                    let commands = self.machine.handle(event);
-                    self.execute(commands);
-                }
-                Some(Input::Leased { entry, result }) => {
-                    let now = self.clock.now();
-                    let event = effects::Event::Leased { entry, result, now };
-                    let commands = self.machine.handle(Event::Effects(event));
-                    self.execute(commands);
-                }
-                Some(Input::WhenIdle(reply)) => self.waiting.push(reply),
+            if let Some(input) = input {
+                self.take(input);
             }
             self.tell_timers();
             self.tell_effects();
@@ -399,6 +604,23 @@ impl Driver {
         }
         for reply in self.waiting.drain(..) {
             let _ = reply.send(Err(StoreError::Stopped));
+        }
+    }
+
+    fn take(&mut self, input: Input) {
+        match input {
+            Input::Event(event) => {
+                let commands = self.machine.handle(event);
+                self.execute(commands);
+            }
+            Input::Leased { entry, result } => {
+                let now = self.clock.now();
+                let event = effects::Event::Leased { entry, result, now };
+                let commands = self.machine.handle(Event::Effects(event));
+                self.execute(commands);
+            }
+            Input::WhenIdle(reply) => self.waiting.push(reply),
+            Input::Batch(inputs) => inputs.into_iter().for_each(|i| self.take(i)),
         }
     }
 
@@ -656,9 +878,12 @@ type MakeInputs = Box<dyn FnOnce(Result<Reply, StoreError>) -> Vec<Input> + Send
 impl Back {
     fn send(mut self, result: Result<Reply, StoreError>) {
         if let Some(make) = self.make.take() {
-            for input in make(result) {
-                let _ = self.events.send(input);
-            }
+            let mut inputs = make(result);
+            let input = match inputs.len() {
+                1 => inputs.remove(0),
+                _ => Input::Batch(inputs),
+            };
+            let _ = self.events.send(input);
         }
     }
 }
@@ -671,11 +896,9 @@ impl Drop for Back {
     }
 }
 
-/// A firing worker.
+/// A firing worker. Its reading connection keeps the process versions it has read (see [`crate::read`]).
 struct Worker {
     reader: Reader,
-    net: Arc<Net>,
-    description: Arc<Description>,
     queue: Arc<Mutex<Receiver<Job>>>,
     events: Sender<Input>,
 }
@@ -691,21 +914,9 @@ impl Worker {
                 Err(_) => return,
                 Ok(Job::Read { id, last, refused }) => Event::Prepared {
                     id,
-                    result: read::prepare(
-                        &mut self.reader,
-                        &self.net,
-                        &self.description,
-                        id,
-                        last,
-                        refused.as_ref(),
-                    ),
+                    result: read::prepare(&mut self.reader, id, last, refused.as_ref()),
                 },
-                Ok(Job::Scan) => Event::Scanned(read::scan(
-                    &mut self.reader,
-                    &self.net,
-                    &self.description,
-                    false,
-                )),
+                Ok(Job::Scan) => Event::Scanned(read::scan(&mut self.reader, false)),
             };
             if self.events.send(Input::Event(event)).is_err() {
                 return;

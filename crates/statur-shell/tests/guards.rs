@@ -164,7 +164,7 @@ fn approval_description() -> Description {
                     attempt_limit: 1,
                     lease_duration: 1000,
                     inputs: Default::default(),
-                    results: ["approved".to_string()].into(),
+                    results: statur_store::own_names(["approved"]),
                 }],
                 ..TransitionSpec::default()
             },
@@ -245,7 +245,7 @@ fn a_guard_that_a_result_makes_false_keeps_its_transition_from_firing() {
     assert!(!instance.completed);
     assert_eq!(instance.marking.token_slice().len(), 1);
     // The scan passes the instance by: its only transition enabled in the net has a guard that does not hold.
-    let scan = statur_shell::read::scan(&mut h.store, &h.net, &h.description, false).unwrap();
+    let scan = statur_shell::read::scan(&mut h.store, false).unwrap();
     assert!(scan.ready.is_empty());
 }
 

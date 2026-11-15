@@ -51,6 +51,12 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **`driver::check` checks firings against the description.** It requires that the guard of every fired transition
   held and that its writes are exactly those of its data function, on the replayed data before the firing. A test that
   fires with writes of its own choosing fails that check; it uses `driver::check_stored`, which checks the rest.
+- **`Engine::wait_idle` does not wait for handlers.** An attempt that is with its handler counts as outside work, so
+  the engine can be idle before the handler reports and before its result or failure token is written. A test that
+  needs the token waits for the notice of the effect worker (`Accepted`, `Failed`) and then calls `wait_idle`.
+- **A `HandedOut` notice comes before the handler is called.** The machine thread tells the hand-out when it gives
+  the attempt to the pool, so a test that holds an attempt back with a hanging fake waits for the call
+  (`Fake::wait_calls`) before it takes the reply from `Fake::calls`.
 - **`Engine::wait_idle` has no timeout.** A defect in the shell that leaves an instance under way makes an engine test
   hang instead of fail. Reproduce it with the harness in `crates/statur-shell/tests/common`, which drives the state
   machine step by step over the model store.

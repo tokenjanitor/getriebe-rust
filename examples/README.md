@@ -4,14 +4,56 @@ Example process models live here as files in the text notation (see [the notatio
 They are compiled, and verified where possible, in CI. The documentation shows excerpts of these files and diagrams
 generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
-The introductory examples in `intro/` and the main examples in `main/` pass the checks of the compiler (`staturc check
-examples/intro/*.statur`, and a test in every gate); they cannot run yet, since the translation into nets is still
-missing. Until it is there, a test runs a main example as a net written by hand in Rust. The second main example needs
-boundary events and the cancel of a scope: the compiler reads it, and rejects it with `E-NOT-YET` until they are
-translated.
+The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
+the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
+them. The examples approval, parallel work and waiting are compiled from their files and run on the engine; the first
+main example still runs as a net written by hand in Rust. The drafts are the second main example, which needs boundary
+events and the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
+collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
+`ordering.statur` and `payment.statur`.
 
-Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
-same order-handling setting as the introductory ones. The first is here; the second and the fourth are drafted.
+Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
+examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
+setting. The first is here; the second, the third and the fourth are drafted.
+
+## Introductory examples
+
+Each introductory example claims that it ends in every case it is run in and leaves no token behind, except where an
+effect fails after its last attempt or a message comes too late, as its claim says. A test compiles the files, deploys
+them on the engine over the SQLite store and runs every case with fake handlers, a test clock and messages from outside.
+After each run the instance is complete, no token is left outside its message places, every outbox entry is closed, and
+its journal replays through the reference stepper with every firing checked against the stored description
+(`driver::check`).
+
+| Example | Claim | Evidence | Status |
+|---|---|---|---|
+| [Approval](intro/approval.statur) | An order ends as booked if the check approves it and as rejected otherwise, with no token left. A task whose effect fails after its last attempt leaves the order stuck on that task, and the engine lists it as stuck. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+| [Parallel work](intro/parallel.statur), [invoicing](intro/invoicing.statur) | Packing and invoicing run in parallel, and the order is ready to ship only when both are done, whichever ends first. The invoice that the called process writes comes back into the order. No token is left. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+| [Waiting](intro/waiting.statur) | A payment ends the wait as paid, whether it comes before the first deadline or after a reminder, and takes the deadline back; three deadlines without a payment send three reminders and end it as cancelled. A payment that comes with a deadline is not lost. No token is left, except a payment that arrives during the last reminder, which stays in its place; a payment after the end is rejected. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+
+**Approval.** The user task `check` gets the total and answers `approved`, a `control` variable; the exclusive gateway
+books the order if it is true and takes the default edge to the rejection otherwise. The test runs an order that the
+fake check approves and one it rejects, and checks which handler got the order and at which end it ended. In a third run
+booking fails on every attempt (three, the default of the compiler): its failure token stays in the failure place of
+`book`, which no transition takes from, so the order does not complete, and `Engine::stuck` lists it with the task and
+the failed effect; a rejected order next to it ends as usual. The example has no catcher for the failure (an error
+boundary event at the task), so such an order stays stuck.
+
+**Parallel work.** The parallel split starts the embedded sub-process `pack` (pick, then box) and the call of
+`invoicing`, which the compiler puts in place: the variables of the called process are named under the call node, the
+entry copies `order` into `invoice.order` and the exit copies `invoice.invoice` back into `invoice`. The test holds the
+boxing and the writing of the invoice back and lets them report in both orders; after the first report the join has not
+fired, after the second the order completes with the invoice from the call.
+
+**Waiting.** The event-based gateway requests a timer of seven days and waits for it or for the message `payment`,
+which writes `amount`. A payment withdraws the timer in the same firing (its entry is closed as `withdrawn`); a
+deadline sends a reminder, which counts `reminders` up, and the instance waits again with a new timer, until the third
+reminder ends it as cancelled. The test pays before the first deadline and after two reminders, lets three deadlines
+pass, and runs the race of the payment against the deadline: with the deadline first, the payment arrives while the
+reminder is out, waits in its place and is taken right after the reminder; at the same instant either may win, and the
+order ends as paid either way. A payment during the third reminder is accepted but taken by no catch: the instance ends
+as cancelled and the message stays in its place, which does not keep it from completing (EXEC-007). After the end a
+payment is rejected as complete, and the same payment sent again is told as accepted before.
 
 ## Main examples
 
@@ -21,6 +63,7 @@ Each main example makes a claim that a test checks.
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
 | [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives later is rejected. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. | - | draft |
+| [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. The model check finds the model sound. | - | draft |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
 **Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
@@ -44,7 +87,8 @@ and every pair (24 single and 312 double crashes) runs on the durable profile wi
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
-lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
+lost effect; the example has no catcher for it (an error boundary event at the task), so the order then stays stuck
+on the failed effect.
 
 **Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
 sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.
@@ -57,6 +101,18 @@ sub-process ends through its end node, which withdraws the timer of the boundary
 charged a payment that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come
 with the compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the
 model check must find the model sound.
+
+**Multi-approval.** A large order is released after two approvals. The reviewers are a multi-instance user task: the
+number of copies is the variable `reviewers`, a `control` variable with the range 2..5 that the start data set, so the
+translation builds five copies of the task and skips those above the number of reviewers (TRANS-030). Each copy is
+handed `total` and its own `index`, by which the application finds the reviewer, and writes its answer under its own
+name (`review.2.approved`, DATA-008, DATA-009). The partial join behind the node, `wait=2`, takes the real arrivals of
+the copies, fires with the second one, and leaves the other branches running: their tokens are consumed with the
+`late` tokens (TRANS-031), and the order completes after the last review. The lower bound of the range is 2 because a
+join that waits for two approvals must get two (`E-JOIN-WAIT`, LANG-020). The model has no reviewer who rejects: the
+join would then wait for ever, which is a case of the catalogue of the model check and not part of this example. The
+test, to come with the compiler, runs the engine with fake handlers through every order of arrival of three reviewers,
+with two to five reviewers and with crash points around the join, and the model check must find the model sound.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one
@@ -186,6 +242,51 @@ flowchart LR
     n_again ==>|"default"| n_cancelled
     classDef end_event stroke-width:4px
     class n_ok,n_cancelled end_event
+```
+<!-- end diagram -->
+
+### Collaboration
+
+[intro/ordering.statur](intro/ordering.statur) and [intro/payment.statur](intro/payment.statur): an order asks the
+process `payment` to charge it, and waits up to 14 days for the answer. The order number is the correlation key of both
+processes. The request, a message with the key, starts an instance of the payment process (a message start); the payment
+answers with a message to the order that has the same key. The order sends and goes on, and it ends as dropped if the
+deadline comes first; an answer that arrives after the order has completed stays as an undeliverable message, visible
+in its entry. A draft: the claim, the test and the status come with the example.
+
+<!-- diagram: intro/ordering.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    n_ask("Ask for payment (send message payment_request)")
+    n_wait{{"Payment or deadline"}}
+    n_paid((("Payment done (message payment_done)")))
+    n_late((("Deadline (timer P14D)")))
+    n_ship("Ship order (service)")
+    n_shipped(("Order shipped"))
+    n_dropped(("Order dropped"))
+    n_placed --> n_ask
+    n_ask --> n_wait
+    n_wait --> n_paid
+    n_paid --> n_ship
+    n_ship --> n_shipped
+    n_wait --> n_late
+    n_late --> n_dropped
+    classDef end_event stroke-width:4px
+    class n_shipped,n_dropped end_event
+```
+<!-- end diagram -->
+
+<!-- diagram: intro/payment.statur -->
+```mermaid
+flowchart LR
+    n_requested(("Payment requested (message payment_request)"))
+    n_charge("Charge the order (service)")
+    n_done(("Payment done (message payment_done)"))
+    n_requested --> n_charge
+    n_charge --> n_done
+    classDef end_event stroke-width:4px
+    class n_done end_event
 ```
 <!-- end diagram -->
 
