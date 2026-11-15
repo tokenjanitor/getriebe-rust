@@ -1,8 +1,9 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
 //! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
-//! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`):
-//! per process a net with its initial counts, its capacities and its description (EXEC-001), the kind of every inbox
-//! place, and the origin of every place and transition. The result is a bundle of the store
+//! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`;
+//! multi-instance nodes, TRANS-028 to TRANS-030, DATA-008, in `multi`): per process a net with its
+//! initial counts, its capacities and its description (EXEC-001), the kind of every inbox place, and the origin of every
+//! place and transition. The result is a bundle of the store
 //! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
@@ -32,12 +33,16 @@
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
 //! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
 //! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
+//! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), the places of copy `k` under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of copy `k` under `m.k.`, `m.k.skip` (count from a variable) |
+//! | `[multi=sequential …]` on `m` | `m.k.in` for `k` = 1, `m.k.out` for `k` < *K*, the places of copy `k` under `m.k.` | `m.entry`, the transitions of copy `k` under `m.k.`, `m.k.skip` (count from a variable) |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
 //! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
 //! input of its loop, for example `m.a` and `m.b`, or `check.start.s` and `check.start.loop`. The places and
 //! transitions of a called process carry the id of the call as a first part, and so does the name of its messages
-//! (TRANS-016); their origin keeps the node id as the file of the called process has it. A name that would be given
+//! (TRANS-016); their origin keeps the node id as the file of the called process has it. The places and transitions
+//! of a copy of a multi-instance node carry `m.k` in front of what the body would be named, and so do its variables
+//! (DATA-008); their origin is `m`, or the node of the block of a sub-process body. A name that would be given
 //! twice (two edges between the same nodes, say) gets `#2`, `#3` and so on; the names of a call itself (`c.entry`,
 //! `c.exit`, `c.return`) are given before those of the called process.
 
@@ -45,6 +50,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod boundary;
 mod inclusive;
+mod multi;
 mod partial_join;
 
 use statur_core::net::{Request, Transition};
@@ -141,20 +147,109 @@ struct TransitionDef {
     spec: TransitionSpec,
 }
 
-/// A process being translated, or a called process being inlined into it: its graph and the prefix of its names
-/// (empty, or the ids of the calls followed by `.`).
+/// A copy of a multi-instance node around the nodes being translated (DATA-008): the prefix of its names (`m.k.`), the
+/// name of the count of the node (`m.count`) and the body variables of the node.
+#[derive(Clone)]
+struct CopyOf {
+    prefix: String,
+    count: String,
+    body: BTreeSet<String>,
+    /// What conditions in the copy see besides the data of the process, as the checks do (`multi::view`): `index`
+    /// (no control data), `count` (control, *K*..*K*) and the variables of copies nested in the body under their
+    /// relative names.
+    implicit: Vec<DataDecl>,
+}
+
+/// A process being translated, or a called process being inlined into it, or a copy of a multi-instance node in one of
+/// them: its graph, the prefix of the names of its places and transitions (empty, or the ids of the calls and copies
+/// followed by `.`), the prefix of the variables of its process (the ids of the calls and of the copies they lie in),
+/// the prefix of their aliases (the same without the copies, DATA-009), and the copies around it, innermost last.
+#[derive(Clone)]
 struct Scope<'a> {
     process: &'a Process,
     prefix: String,
+    vars: String,
+    alias: String,
+    copies: Vec<CopyOf>,
+    /// The full names of all variables of the process: its declared ones and those of its copies.
+    known: BTreeSet<String>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    /// The scope of process `p`, with `prefix` for its names and variables and `alias` for its aliases.
+    fn new(p: &'a Process, prefix: String, alias: String) -> Scope<'a> {
+        let mut known: BTreeSet<String> = p
+            .data
+            .iter()
+            .map(|d| format!("{prefix}{}", d.name))
+            .collect();
+        known.extend(
+            multi::copy_vars(p)
+                .into_iter()
+                .map(|d| format!("{prefix}{}", d.name)),
+        );
+        Scope {
+            process: p,
+            vars: prefix.clone(),
+            prefix,
+            alias,
+            copies: Vec::new(),
+            known,
+        }
+    }
+
     fn name(&self, local: &str) -> String {
         format!("{}{local}", self.prefix)
     }
 
-    fn declared(&self, name: &str) -> Option<&DataDecl> {
-        self.process.data.iter().find(|d| d.name == name)
+    /// The variable that `v`, as written in the model, means here (DATA-008): inside a copy, `index`, `count` and the
+    /// body variables are those of the innermost copy, and a variable of a copy nested in it is named under it.
+    fn var(&self, v: &str) -> String {
+        self.resolve(v)
+            .unwrap_or_else(|| format!("{}{v}", self.vars))
+    }
+
+    /// The variable of a copy around this scope that `v` means, if any.
+    fn resolve(&self, v: &str) -> Option<String> {
+        for c in self.copies.iter().rev() {
+            match v {
+                "index" => return Some(format!("{}index", c.prefix)),
+                "count" => return Some(c.count.clone()),
+                _ if c.body.contains(v) => return Some(format!("{}{v}", c.prefix)),
+                _ => {}
+            }
+            let nested = format!("{}{v}", c.prefix);
+            if self.known.contains(&nested) {
+                return Some(nested);
+            }
+        }
+        None
+    }
+
+    /// The alias of `v` (DATA-009): the name written in the model, under the ids of the calls outside the copies.
+    fn alias(&self, v: &str) -> String {
+        match self.resolve(v) {
+            Some(_) => v.to_string(),
+            None => format!("{}{v}", self.alias),
+        }
+    }
+
+    /// The data that conditions here are evaluated over when the translation enumerates them (TRANS-025): that of
+    /// the innermost copy, the declared data of the process and the variables of its copies.
+    fn data(&self) -> Vec<DataDecl> {
+        let mut out = self
+            .copies
+            .last()
+            .map(|c| c.implicit.clone())
+            .unwrap_or_default();
+        out.extend(self.process.data.iter().cloned());
+        out.extend(multi::copy_vars(self.process));
+        out
+    }
+
+    /// Whether `n` names a variable here, rather than a value of an enum (DATA-006).
+    fn is_var(&self, n: &str) -> bool {
+        self.resolve(n).is_some() || self.known.contains(&self.var(n))
     }
 
     fn origin(&self, name: String, node: &str, line: u32) -> Origin {
@@ -286,27 +381,37 @@ impl<'a> Builder<'a> {
         self.transitions.last_mut().expect("just pushed")
     }
 
+    /// Declares the variables of the process of `sc` and of its copies (DATA-008) under the prefix of its variables.
+    /// A variable that means one of the copy around the scope (the `count` of a called body is `m.count`) is not
+    /// declared again.
     fn declare(&mut self, sc: &Scope) {
         for d in &sc.process.data {
-            let v = match &d.ty {
-                Type::Bool => Variable::new(DataType::Bool),
-                Type::Int(None) => Variable::new(DataType::Int),
-                Type::Int(Some((lo, hi))) => Variable::range(*lo, *hi),
-                Type::Text => Variable::new(DataType::Text),
-                Type::Enum(values) => Variable::values(values.iter().cloned()),
-                // `list` is rejected by the checks (`E-NOT-YET`); bytes would be its stored form.
-                Type::Bytes | Type::List(_) => Variable::new(DataType::Bytes),
-            };
-            let v = if d.control { v.control() } else { v };
-            self.variables.insert(sc.name(&d.name), v);
+            let name = format!("{}{}", sc.vars, d.name);
+            if sc.var(&d.name) == name {
+                self.declare_one(&name, d);
+            }
+        }
+        for d in &multi::copy_vars(sc.process) {
+            self.declare_one(&format!("{}{}", sc.vars, d.name), d);
         }
     }
 
-    fn process(&mut self, p: &'a Process) {
-        let sc = Scope {
-            process: p,
-            prefix: String::new(),
+    fn declare_one(&mut self, name: &str, d: &DataDecl) {
+        let v = match &d.ty {
+            Type::Bool => Variable::new(DataType::Bool),
+            Type::Int(None) => Variable::new(DataType::Int),
+            Type::Int(Some((lo, hi))) => Variable::range(*lo, *hi),
+            Type::Text => Variable::new(DataType::Text),
+            Type::Enum(values) => Variable::values(values.iter().cloned()),
+            // `list` is rejected by the checks (`E-NOT-YET`); bytes would be its stored form.
+            Type::Bytes | Type::List(_) => Variable::new(DataType::Bytes),
         };
+        let v = if d.control { v.control() } else { v };
+        self.variables.insert(name.to_string(), v);
+    }
+
+    fn process(&mut self, p: &'a Process) {
+        let sc = Scope::new(p, String::new(), String::new());
         self.declare(&sc);
         let layout = self.layout(&sc, &p.body);
         for &s in &layout.start {
@@ -357,6 +462,19 @@ impl<'a> Builder<'a> {
                     place,
                     gateway: Some(f),
                 });
+                continue;
+            }
+            // TRANS-008: the edge from a parallel multi-instance node to the partial join behind it has no place; the
+            // copies deliver to the counters of the join (TRANS-031).
+            if b.nodes[t].kind == Kind::And
+                && let Some(w) = crate::check::partial_join::wait(&b.nodes[t])
+                && let Some(crate::check::partial_join::Shape::Copies {
+                    node,
+                    copies: Some((k, _)),
+                }) = crate::check::partial_join::shape(sc.process, b, t)
+                && node == f
+                && w < k
+            {
                 continue;
             }
             let name = format!("{}->{}", sc.name(&e.from), sc.name(&e.to));
@@ -417,6 +535,15 @@ impl<'a> Builder<'a> {
                     String::new()
                 }
             };
+            // TRANS-028, TRANS-029: the node is a split or chain of copies of its body.
+            if let Some(m) = multi::multi(n, &sc.process.data) {
+                let join = multi::Behind {
+                    gate: joins.gate(i),
+                    counters: joins.after(i).copied(),
+                };
+                self.multi(sc, n, &m, join, &ins, &outs);
+                continue;
+            }
             match n.kind {
                 Kind::Start => {}
                 // TRANS-008, TRANS-015, TRANS-016
@@ -427,37 +554,7 @@ impl<'a> Builder<'a> {
                 }
                 // TRANS-009, TRANS-010, LANG-009, with its boundary events TRANS-017
                 k if k.is_handler_task() => {
-                    let busy = self.node_place(sc, n, "busy", None);
-                    let result = self.node_place(sc, n, "result", Some(InboxKind::Result));
-                    let failure = self.node_place(sc, n, "failure", Some(InboxKind::Failure));
-                    let host = self.host(sc, &b.nodes, layout, &attached[i]);
-                    let spec = self.effect(sc, n);
-                    for input in &ins {
-                        let mut post = vec![busy];
-                        post.extend(host.armed());
-                        let t = self.transition(
-                            sc,
-                            n,
-                            &["start", &from(input)],
-                            vec![input.place],
-                            post,
-                        );
-                        t.requests = vec![Request::Effect { result, failure }];
-                        t.requests.extend(host.requests());
-                        t.spec.effects = vec![spec.clone()];
-                    }
-                    for s in host.settles() {
-                        let mut pre = vec![busy, result];
-                        pre.extend(&s.pre);
-                        let t = self.transition(sc, n, &s.name(&["done"]), pre, outs.clone());
-                        t.withdraw = s.withdraw;
-                    }
-                    let task = boundary::Task {
-                        busy,
-                        result,
-                        failure,
-                    };
-                    self.task_boundaries(sc, &host, &task);
+                    self.task(sc, n, (&b.nodes, layout, &attached[i]), &[], &ins, &outs)
                 }
                 // TRANS-013, TRANS-014
                 Kind::Catch | Kind::Receive => match &n.event {
@@ -589,58 +686,11 @@ impl<'a> Builder<'a> {
                     }
                 }
                 // TRANS-015
-                Kind::Subprocess => {
-                    let inner = n.block.as_ref().expect("a sub-process has a block");
-                    let inner_layout = self.layout(sc, inner);
-                    for input in &ins {
-                        self.transition(
-                            sc,
-                            n,
-                            &["entry", &from(input)],
-                            vec![input.place],
-                            inner_layout.start.clone(),
-                        );
-                    }
-                    self.nodes(sc, inner, &inner_layout, &outs);
-                }
+                Kind::Subprocess => self.subprocess(sc, sc, n, &[], &ins, &outs),
                 // TRANS-016
                 Kind::Call => {
-                    let target = self.by_id[n.words("process")[0].as_str()];
-                    let callee = Scope {
-                        process: target,
-                        prefix: sc.name(&format!("{}.", n.id)),
-                    };
-                    self.declare(&callee);
-                    let exit_place = self.node_place(sc, n, "exit", None);
-                    let inner_layout = self.layout(&callee, &target.body);
-                    let mut entry: Vec<Assignment> = target
-                        .data
-                        .iter()
-                        .map(|d| Assignment::unset(&callee.name(&d.name)))
-                        .collect();
-                    entry.extend(
-                        n.words("in")
-                            .iter()
-                            .map(|v| Assignment::copy(&callee.name(v), &sc.name(v))),
-                    );
-                    for input in &ins {
-                        let t = self.transition(
-                            sc,
-                            n,
-                            &["entry", &from(input)],
-                            vec![input.place],
-                            inner_layout.start.clone(),
-                        );
-                        t.spec.data = entry.clone();
-                    }
-                    // the return before the nodes of the called process, so that it keeps its name
-                    let t = self.transition(sc, n, &["return"], vec![exit_place], outs.clone());
-                    t.spec.data = n
-                        .words("out")
-                        .iter()
-                        .map(|v| Assignment::copy(&sc.name(v), &callee.name(v)))
-                        .collect();
-                    self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
+                    let alias = format!("{}{}.", sc.alias, n.id);
+                    self.call(sc, n, alias, None, &[], &ins, &outs);
                 }
                 // Built with its host.
                 Kind::Boundary => {}
@@ -660,6 +710,134 @@ impl<'a> Builder<'a> {
         self.inclusive(sc, b, layout);
     }
 
+    /// The scheme of task `n` with its boundary events (TRANS-009, TRANS-017), given as the nodes and layout of its
+    /// block and their indices: a start transition per input, which also writes `entry`, and a completion that produces
+    /// a token on every place of `outs`.
+    fn task(
+        &mut self,
+        sc: &Scope,
+        n: &Node,
+        (nodes, layout, attached): (&[Node], &Layout, &[usize]),
+        entry: &[Assignment],
+        ins: &[Input],
+        outs: &[usize],
+    ) {
+        let many = ins.len() > 1;
+        let busy = self.node_place(sc, n, "busy", None);
+        let result = self.node_place(sc, n, "result", Some(InboxKind::Result));
+        let failure = self.node_place(sc, n, "failure", Some(InboxKind::Failure));
+        let host = &self.host(sc, nodes, layout, attached);
+        let spec = self.effect(sc, n);
+        for input in ins {
+            let mut post = vec![busy];
+            post.extend(host.armed());
+            let from = if many { input.from.as_str() } else { "" };
+            let t = self.transition(sc, n, &["start", from], vec![input.place], post);
+            t.requests = vec![Request::Effect { result, failure }];
+            t.requests.extend(host.requests());
+            t.spec.effects = vec![spec.clone()];
+            t.spec.data = entry.to_vec();
+        }
+        for s in host.settles() {
+            let mut pre = vec![busy, result];
+            pre.extend(&s.pre);
+            let t = self.transition(sc, n, &s.name(&["done"]), pre, outs.to_vec());
+            t.withdraw = s.withdraw;
+        }
+        let task = boundary::Task {
+            busy,
+            result,
+            failure,
+        };
+        self.task_boundaries(sc, host, &task);
+    }
+
+    /// The scheme of sub-process `n` (TRANS-015): its entry transitions are named in `sc` and write `entry`, the nodes
+    /// of its block are named in `inner`, and its end nodes produce a token on every place of `outs`.
+    #[allow(clippy::too_many_arguments)]
+    fn subprocess(
+        &mut self,
+        sc: &Scope,
+        inner: &Scope,
+        n: &Node,
+        entry: &[Assignment],
+        ins: &[Input],
+        outs: &[usize],
+    ) {
+        let many = ins.len() > 1;
+        let block = n.block.as_ref().expect("a sub-process has a block");
+        let layout = self.layout(inner, block);
+        for input in ins {
+            let from = if many { input.from.as_str() } else { "" };
+            let t = self.transition(
+                sc,
+                n,
+                &["entry", from],
+                vec![input.place],
+                layout.start.clone(),
+            );
+            t.spec.data = entry.to_vec();
+        }
+        self.nodes(inner, block, &layout, outs);
+    }
+
+    /// The scheme of call activity `n` (TRANS-016), with the called process named under `<n>.`, its aliases under
+    /// `alias`, and as the body of a copy of a multi-instance node with the copy `copy` around it, so that its `index`
+    /// and `count` are those of the copy (DATA-008). The entry also writes `extra`, after the rest. Copies between a
+    /// variable and itself are left out, and a variable of the copy that is not the called process's own is not unset.
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &mut self,
+        sc: &Scope,
+        n: &Node,
+        alias: String,
+        layer: Option<CopyOf>,
+        extra: &[Assignment],
+        ins: &[Input],
+        outs: &[usize],
+    ) {
+        let many = ins.len() > 1;
+        let target = self.by_id[n.words("process")[0].as_str()];
+        let mut callee = Scope::new(target, sc.name(&format!("{}.", n.id)), alias);
+        callee.copies.extend(layer);
+        self.declare(&callee);
+        let exit_place = self.node_place(sc, n, "exit", None);
+        let inner_layout = self.layout(&callee, &target.body);
+        let mut entry: Vec<Assignment> = target
+            .data
+            .iter()
+            .map(|d| callee.var(&d.name))
+            .filter(|v| v.starts_with(&callee.vars))
+            .map(|v| Assignment::unset(&v))
+            .collect();
+        let copy = |to: String, from: String| (to != from).then(|| Assignment::copy(&to, &from));
+        entry.extend(
+            n.words("in")
+                .iter()
+                .filter_map(|v| copy(callee.var(v), sc.var(v))),
+        );
+        entry.extend(extra.iter().cloned());
+        for input in ins {
+            let from = if many { input.from.as_str() } else { "" };
+            let t = self.transition(
+                sc,
+                n,
+                &["entry", from],
+                vec![input.place],
+                inner_layout.start.clone(),
+            );
+            t.spec.data = entry.clone();
+        }
+        // the return before the nodes of the called process, so that it keeps its name
+        let t = self.transition(sc, n, &["return"], vec![exit_place], outs.to_vec());
+        t.spec.data = n
+            .words("out")
+            .iter()
+            .filter_map(|v| copy(sc.var(v), callee.var(v)))
+            .collect();
+        self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
+    }
+
     /// The timer places of the gateway `gw` that a catch at node `catch` withdraws: those of every other timer catch.
     fn withdrawn(&self, gw: &Gateway, catch: usize) -> Vec<usize> {
         gw.timers
@@ -671,7 +849,7 @@ impl<'a> Builder<'a> {
 
     /// The effect spec of task `n` (TRANS-009, LANG-009): handler, input and result variables, and the attempt limit
     /// and lease duration of the task, else of the `effects` declaration of its process, else the defaults.
-    fn effect(&self, sc: &Scope, n: &Node) -> EffectSpec {
+    fn effect(&mut self, sc: &Scope, n: &Node) -> EffectSpec {
         let setting = |key: &str| -> Option<String> {
             match n.words(key) {
                 [w] => Some(w.clone()),
@@ -690,13 +868,40 @@ impl<'a> Builder<'a> {
             [h] => h.clone(),
             _ => n.id.clone(),
         };
-        // DATA-009: outside a copy of a multi-instance node, the handler sees a variable under its own name.
-        let vars = |key: &str| {
+        // DATA-009: the handler sees a variable under the name written in the model, which in a copy of a
+        // multi-instance node is the plain name.
+        let pairs = |key: &str| -> Vec<(String, String)> {
             n.words(key)
                 .iter()
-                .map(|v| (sc.name(v), sc.name(v)))
-                .collect::<BTreeMap<_, _>>()
+                .map(|v| (sc.var(v), sc.alias(v)))
+                .collect()
         };
+        let (ins, outs) = (pairs("in"), pairs("out"));
+        // DATA-009: the aliases of one request differ, and a variable has one alias. Inside a copy, two names in the
+        // model can mean one variable (`v` and `m.1.v`, `count` and `m.count`).
+        let mut alias_of: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut var_of: BTreeMap<&str, &str> = BTreeMap::new();
+        let clash = ins.iter().chain(&outs).any(|(v, a)| {
+            *alias_of.entry(v).or_insert(a) != a.as_str()
+                || *var_of.entry(a).or_insert(v) != v.as_str()
+        });
+        if clash {
+            let message = format!(
+                "Two names in `in=` or `out=` of `{}` mean one variable of its copy, or give two variables one name.",
+                // a copy names its body `m.k`; the model names it `m`
+                n.id.split('.').next().unwrap_or(&n.id)
+            );
+            self.diagnostics.push(Diagnostic {
+                code: Code::Attr,
+                file: sc.process.file.clone(),
+                line: n.line,
+                message,
+                hint: "Inside a multi-instance node, write `index`, `count` and the results by their plain names, \
+                       not by the names of the copy."
+                    .to_string(),
+            });
+        }
+        let (inputs, results) = (ins.into_iter().collect(), outs.into_iter().collect());
         EffectSpec {
             handler,
             attempt_limit: setting("attempts")
@@ -705,8 +910,8 @@ impl<'a> Builder<'a> {
             lease_duration: setting("lease")
                 .and_then(|w| duration_millis(&w))
                 .unwrap_or(DEFAULT_LEASE),
-            inputs: vars("in"),
-            results: vars("out"),
+            inputs,
+            results,
         }
     }
 
@@ -718,7 +923,7 @@ impl<'a> Builder<'a> {
             unreachable!("a catch without a timer and a message boundary event have a message");
         };
         let name = sc.name(local);
-        let writes: BTreeSet<String> = n.words("out").iter().map(|v| sc.name(v)).collect();
+        let writes: BTreeSet<String> = n.words("out").iter().map(|v| sc.var(v)).collect();
         if let Some((place, theirs, first)) = self.messages.get(&name) {
             if *theirs != writes {
                 let message = format!(
@@ -751,14 +956,14 @@ impl<'a> Builder<'a> {
         place
     }
 
-    /// The expression `e` of scope `sc` as the store evaluates it: a declared name is a variable under the prefix of
-    /// the scope, any other name a value of an enum (DATA-006).
+    /// The expression `e` of scope `sc` as the store evaluates it: a name of a variable is the variable it means in the
+    /// scope (DATA-008), any other name a value of an enum (DATA-006).
     fn expr(&self, sc: &Scope, e: &Expr) -> store_expr::Expr {
         match e {
             Expr::Bool(b) => store_expr::Expr::Lit(DataValue::Bool(*b)),
             Expr::Int(i) => store_expr::Expr::Lit(DataValue::Int(*i)),
             Expr::Text(t) => store_expr::Expr::Lit(DataValue::Text(t.clone())),
-            Expr::Name(n) if sc.declared(n).is_some() => store_expr::Expr::Var(sc.name(n)),
+            Expr::Name(n) if sc.is_var(n) => store_expr::Expr::Var(sc.var(n)),
             Expr::Name(n) => store_expr::Expr::Lit(DataValue::Text(n.clone())),
             Expr::Not(x) => store_expr::not(self.expr(sc, x)),
             Expr::Binary(op, l, r) => {

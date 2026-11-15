@@ -24,9 +24,9 @@ SIM_STEPS=${SIM_STEPS:-40}
 SIM_SAMPLES=${SIM_SAMPLES:-2000}
 # Mutants run in parallel in the simulator; each simulation is single-threaded.
 SIM_JOBS=${SIM_JOBS:-4}
-TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed withdraw gateway timers"}
+TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed withdraw gateway timers cancel cancelmsg scope"}
 # Liveness checking slows TLC down several times; by default only for the configurations where it stays affordable.
-TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects withdraw gateway timers"}
+TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects withdraw gateway timers cancel cancelmsg scope"}
 
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -34,7 +34,8 @@ fi
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-mutations() { grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$'; }
+# MUTANT_FILTER (an extended regular expression on the line of mutations.txt) narrows a run to some mutants.
+mutations() { grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$' | grep -E "${MUTANT_FILTER:-.}"; }
 
 quick() {
   echo "== mutants.qnt up to date"
@@ -45,11 +46,11 @@ quick() {
     "${QUINT[@]}" typecheck "$f" >/dev/null || fail "type check of $f"
   done
   echo "== scenarios"
-  for m in scenarios workflowScenarios messageScenarios; do
+  for m in scenarios workflowScenarios messageScenarios cancelScenarios; do
     "${QUINT[@]}" test scenarios.qnt --main="$m" --max-samples=1 || fail "scenarios of $m"
   done
   echo "== simulation"
-  for m in full effects messages mixed withdraw gateway timers; do
+  for m in full effects messages mixed withdraw gateway timers cancel cancelmsg scope; do
     "${QUINT[@]}" run checks.qnt --main="$m" --invariant=Safety \
       --max-steps="$SIM_STEPS" --max-samples="$SIM_SAMPLES" >/dev/null || fail "simulation of $m"
     echo "ok $m"
@@ -154,16 +155,28 @@ tlc() {
   done
 }
 
+# The module of one mutant, alone in a file of _tlc: `quint compile` serializes every module of its file, and the
+# whole of mutants.qnt is too big for that. gen-mutants.py writes every module with its closing brace alone in a line.
+mutant_file() {
+  local module=$1
+  awk -v m="module $module {" '$0 == m { p = 1 } p { print } p && $0 == "}" { exit }' mutants.qnt \
+    | sed 's#"\./protocol"#"../protocol"#' > "_tlc/$module.qnt"
+  [[ -s "_tlc/$module.qnt" ]] || { echo "FAIL: mutant $module not in mutants.qnt" >&2; return 1; }
+  echo "_tlc/$module.qnt"
+}
+
 mutants() {
   tla2tools; tla_library
+  [[ -n "$(mutations)" ]] || fail "no mutant matches MUTANT_FILTER=${MUTANT_FILTER:-}"
   while read -r name expected config; do
-    local module="${config}_$name"
+    local module="${config}_$name" file
+    file=$(mutant_file "$module") || exit 1
     if [[ "$expected" == terminal ]]; then
-      compile mutants.qnt "$module" Safety
+      compile "$file" "$module" Safety
       out=$(run_tlc "$module")
       grep -q 'Error: Deadlock reached' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: no unresolved terminal state"; }
     else
-      compile mutants.qnt "$module" "$expected"
+      compile "$file" "$module" "$expected"
       out=$(run_tlc "$module" -deadlock)
       grep -q 'Error: Invariant q_inv is violated' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: $expected holds"; }
     fi
