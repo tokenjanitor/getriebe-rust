@@ -480,10 +480,11 @@ module workflowScenarios {
       })
 
   /// W7. The lease of an attempt commits before the withdraw, and the shell
-  ///     hands the attempt out before it has seen the withdraw, also after its
-  ///     lease has run out: the attempt goes to its handler once, its result
-  ///     is dropped (STORE-010), and no further lease is written (FIRE-012,
-  ///     CONC-010).
+  ///     hands the attempt out before it has seen the withdraw: the attempt
+  ///     goes to its handler once, its result is dropped (STORE-010), and no
+  ///     further lease is written (FIRE-012, CONC-010). The hand-out comes
+  ///     after the lease has run out, which the model allows for every
+  ///     attempt (see dispatch); the ticks are there for the final expire.
   run leasedBeforeWithdrawTest =
     init
       .then(fire("a", "effect", ""))

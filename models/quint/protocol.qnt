@@ -388,13 +388,22 @@ module protocol {
 
   /// What the receiver does with message entry `id` (STORE-016): a message it
   /// accepted before is delivered, also when it has completed since; any other
-  /// message to a complete instance is undeliverable. Defect
-  /// complete_before_duplicate: completion is checked first.
+  /// message to a complete instance is undeliverable, but only once no earlier
+  /// entry of its stream is open. Otherwise the order of the stream is judged
+  /// by the receiver's counter: the model takes delivering and closing an
+  /// entry as two steps (a crash may come between), the store as one. Defects:
+  /// complete_before_duplicate checks completion first, no_order_check
+  /// ignores the order of the stream.
   def receiveStatus(id: Id): str = {
     val e = entryOf(id)
     val r = instOf(e.target)
     val expected = if (r.m.seqIn.keys().contains(e.owner)) r.m.seqIn.get(e.owner) else -1
+    val earlierOpen = db.outbox.keys().exists(k => {
+      val x = db.outbox.get(k)
+      x.kind == "message" and x.owner == e.owner and x.target == e.target and x.open and x.seq < e.seq
+    })
     if (e.kind != "message" or not(INSTANCES.contains(e.target))) "wait"
+    else if (r.m.done and earlierOpen and not(bug("no_order_check"))) "wait"
     else if (r.m.done and bug("complete_before_duplicate")) "undeliverable"
     else if (e.seq < expected and not(bug("no_dedup"))) "duplicate"
     else if (r.m.done) "undeliverable"

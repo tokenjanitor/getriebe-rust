@@ -92,7 +92,9 @@ The model describes the design, not the Rust code. Model-based tests (below) con
 - **Messages** are delivered by any number of delivery workers in any order. The receiver's transaction drops
   duplicates and accepts only the next sequence number of the sender; the sender's entry is closed in a separate
   transaction afterwards. A message the receiver accepted before counts as delivered, also after the receiver has
-  completed; any other message to a completed instance is rejected and its entry closed as undeliverable. The
+  completed; any other message to a completed instance is rejected and its entry closed as undeliverable, but only
+  once no earlier entry of its stream is open (rule 1 of STORE-016). Otherwise the order is judged by the receiver's
+  counter, since the model closes the entry in a step of its own and the store in the same transaction. The
   specification has moved on (CONC-006, CONC-007, STORE-016): order per sender, receiver and name, one message per name
   in a place, waiting while the place is taken; the model still numbers per receiver and follows with the next change.
 - **Completion** is a step of its own, computed and committed like a firing when an instance has no token outside its
@@ -138,9 +140,8 @@ Not modelled: the `dev` profile (which may lose the last commits on a power loss
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances or to names
 without a message place and messages whose values fail the check (rejected before any write), message start, the
 archiving of instances (the model keeps every instance, and with it its message ids), the one id space that message
-  ids from outside share with the ids of message entries (STORE-012; in the model the two kinds cannot meet), guards
-  and data functions
-(EXEC-003; the abstract firings have none), and versions of deployed nets.
+ids from outside share with the ids of message entries (STORE-012; in the model the two kinds cannot meet), guards and
+data functions (EXEC-003; the abstract firings have none), and versions of deployed nets.
 
 ## Properties
 
@@ -190,10 +191,10 @@ message that may never come. Message places may keep a token in a final state. T
 
 - `EventuallyResolved`: under weak fairness of the whole next-state relation (`WF_vars(step)` in the TLA+ output),
   every run reaches a final state and stays there. Every run of the model is finite, so in practice this adds to the
-  next check that no cycle avoids a final state. It runs on `effects`, `withdraw`, `gateway`, `timers` and `names`;
+  next check that no cycle avoids a final state. It runs on `effects`, `withdraw`, `gateway`, `timers`, `cancel`, `cancelmsg`, `scope` and `names`;
   for `messages` and `mixed` it is too slow (liveness checking slows TLC down several times).
 - Terminal states: the action `quiescent` stutters only in a final state, so a state in which nothing else is
-  enabled and that is not final is a deadlock, which TLC reports with a short counterexample. It runs on all seven
+  enabled and that is not final is a deadlock, which TLC reports with a short counterexample. It runs on all ten
   configurations and found a real defect while the model was written (see `close_without_hint`). It checks the
   wake-up rule of CONC-009.
 
