@@ -810,9 +810,12 @@ fn net_checks_withdrawn_places() {
         Net::new(6, vec![TIMER_A, TIMER_B], ts).map(|_| ())
     };
     let bad = |transition, index| Err(NetError::Withdraw { transition, index });
-    // Not an inbox place, or not a place at all.
-    assert_eq!(with_withdraw(TAKE_A, vec![TIMER_B, DONE_B]), bad(TAKE_A, 1));
+    // Not a place at all, or a place that the transition has an arc into (NET-010 for ordinary places).
+    assert_eq!(with_withdraw(TAKE_A, vec![TIMER_B, DONE_A]), bad(TAKE_A, 1));
     assert_eq!(with_withdraw(TAKE_A, vec![6]), bad(TAKE_A, 0));
+    // An ordinary place without an arc from the transition is fine, mixed with inbox places or alone.
+    assert_eq!(with_withdraw(TAKE_A, vec![TIMER_B, DONE_B]), Ok(()));
+    assert_eq!(with_withdraw(TAKE_A, vec![DONE_B]), Ok(()));
     // Listed twice.
     assert_eq!(
         with_withdraw(TAKE_A, vec![TIMER_B, TIMER_B]),
@@ -839,4 +842,152 @@ fn net_checks_withdrawn_places() {
     assert_eq!(effect(vec![1]), bad(0, 0));
     assert_eq!(effect(vec![2]), bad(0, 0));
     assert_eq!(effect(vec![]), Ok(()));
+}
+
+/// A scope: `A` and `B` are the places of a scope, `LATE` an inbox place that belongs to it, `OTHER` lies outside.
+/// `CANCEL` resets all three scope places, `REFILL` moves a token from `OTHER` into `A`.
+mod scope {
+    use super::*;
+
+    pub const TRIGGER: usize = 0;
+    pub const A: usize = 1;
+    pub const B: usize = 2;
+    pub const OTHER: usize = 3;
+    pub const DONE: usize = 4;
+    pub const LATE: usize = 5;
+
+    pub const CANCEL: usize = 0;
+    pub const REFILL: usize = 1;
+
+    fn places(ps: &[usize]) -> Vec<usize> {
+        let mut v = vec![0; 6];
+        for &p in ps {
+            v[p] = 1;
+        }
+        v
+    }
+
+    pub fn net() -> Net {
+        let ts = vec![
+            Transition {
+                pre: places(&[TRIGGER]),
+                post: places(&[DONE]),
+                requests: vec![],
+                withdraw: vec![A, B, LATE],
+            },
+            Transition {
+                pre: places(&[OTHER]),
+                post: places(&[A]),
+                requests: vec![],
+                withdraw: vec![],
+            },
+        ];
+        Net::new(6, vec![LATE], ts).unwrap()
+    }
+
+    pub fn counts() -> Vec<usize> {
+        let mut v = places(&[TRIGGER, B, OTHER]);
+        v[A] = 2;
+        v
+    }
+}
+
+// NET-010, NET-011, FIRE-004
+#[test]
+fn a_reset_empties_ordinary_places_and_leaves_the_others() {
+    use scope::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    // Ids are issued place by place: TRIGGER 0, A 1 and 2, B 3, OTHER 4.
+    let mut journal = vec![];
+    journal.push(m.write_inbox(&net, LATE, T0 + 7).unwrap().entry);
+    assert_eq!(m.next_id(), 6);
+    let before = m.token_slice().len();
+    let f = fire_lowest(&net, &mut m, CANCEL);
+    journal.push(f.entry.clone());
+    let token = |id, place, time| Token { id, place, time };
+    // The reset tokens are reported in id order with their timestamps, whatever place they were in.
+    assert_eq!(
+        f.withdrawn,
+        vec![
+            token(1, A, T0),
+            token(2, A, T0),
+            token(3, B, T0),
+            token(5, LATE, T0 + 7)
+        ]
+    );
+    // The firing consumed one token and produced one; the reset only removed.
+    assert_eq!(f.produced, vec![token(6, DONE, T0)]);
+    assert!(place(&m, A).is_empty() && place(&m, B).is_empty() && place(&m, LATE).is_empty());
+    assert_eq!(place(&m, OTHER), vec![4]);
+    assert_eq!(place(&m, DONE), vec![6]);
+    assert!(m.token_slice().len() <= before + f.produced.len());
+    // The ids of the removed tokens stay used: the next token is a new one.
+    assert_eq!(m.next_id(), 7);
+    let g = fire_lowest(&net, &mut m, REFILL);
+    journal.push(g.entry.clone());
+    assert_eq!(g.produced, vec![token(7, A, T0)]);
+    assert!(g.withdrawn.is_empty());
+    // Replay repeats the reset.
+    let r = Marking::replay(&net, &counts(), T0, &journal).unwrap();
+    assert_eq!(r, m);
+}
+
+// NET-011
+#[test]
+fn a_transition_without_reset_places_fires_as_before() {
+    use scope::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    let f = fire_lowest(&net, &mut m, REFILL);
+    assert!(f.withdrawn.is_empty());
+    assert_eq!(place(&m, A), vec![1, 2, 5]);
+    assert_eq!(place(&m, B), vec![3]);
+    assert_eq!(place(&m, TRIGGER), vec![0]);
+}
+
+// NET-010
+#[test]
+fn a_reset_of_an_empty_scope_removes_nothing() {
+    use scope::*;
+    let net = net();
+    let counts = vec![1, 0, 0, 0, 0, 0];
+    let mut m = Marking::initial(&net, &counts, T0).unwrap();
+    let f = fire_lowest(&net, &mut m, CANCEL);
+    assert!(f.withdrawn.is_empty());
+    assert_eq!(place(&m, DONE), vec![1]);
+}
+
+// NET-010
+#[test]
+fn an_ordinary_reset_place_that_is_also_an_input_reports_only_the_unconsumed_tokens() {
+    let ts = vec![Transition {
+        pre: vec![1, 0],
+        post: vec![0, 1],
+        requests: vec![],
+        withdraw: vec![0],
+    }];
+    let net = Net::new(2, vec![], ts).unwrap();
+    let mut m = Marking::initial(&net, &[3, 0], T0).unwrap();
+    let b = Binding {
+        consumed: vec![vec![1], vec![]],
+    };
+    let f = m.fire(&net, 0, b).unwrap();
+    assert_eq!(
+        f.withdrawn,
+        vec![
+            Token {
+                id: 0,
+                place: 0,
+                time: T0
+            },
+            Token {
+                id: 2,
+                place: 0,
+                time: T0
+            }
+        ]
+    );
+    assert_eq!(place(&m, 0), Vec::<u64>::new());
+    assert_eq!(place(&m, 1), vec![3]);
 }
