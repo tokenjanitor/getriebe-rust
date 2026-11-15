@@ -54,6 +54,8 @@ module protocol {
   /// besides its ordinary tokens, here the catches that wait. Empty in the
   /// configurations without cancel.
   const CANCEL_PLACES: Set[str]
+  /// A cancel leaves message places alone (TRANS-023, FIRE-012).
+  assume cancelLeavesMessages = CANCEL_PLACES.subseteq(Set("results", "timers"))
   /// Message places for messages from outside, one per message name
   /// (EXEC-006). Empty in the configurations without them.
   const MESSAGE_NAMES: Set[str]

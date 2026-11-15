@@ -254,7 +254,7 @@ module cancel {
 
 /// The cancel of a scope with a catch that waits for a message from outside:
 /// the message may come before or after the cancel. The cancel takes the
-/// waiting catch back and leaves the message places alone (F4). One timer in
+/// waiting catch back and leaves the message places alone (TRANS-023). One timer in
 /// the scope, no effect. For TLC.
 module cancelmsg {
   import protocol(
@@ -283,8 +283,8 @@ module cancelmsg {
 
 /// A scope that does not hold everything of its instance: the cancel resets
 /// the results of its effects, the timer lies outside and only a withdraw takes
-/// it back. The cancel must not close the timer's entry. One shell worker, two
-/// timers. For TLC.
+/// it back. The cancel must not close the timer's entry. One shell worker, one
+/// timer. For TLC.
 module scope {
   import protocol(
     INSTANCES = Set("a"),

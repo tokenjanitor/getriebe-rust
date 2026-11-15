@@ -156,25 +156,27 @@ tlc() {
 }
 
 # The module of one mutant, alone in a file of _tlc: `quint compile` serializes every module of its file, and the
-# whole of mutants.qnt is too big for that.
+# whole of mutants.qnt is too big for that. gen-mutants.py writes every module with its closing brace alone in a line.
 mutant_file() {
   local module=$1
   awk -v m="module $module {" '$0 == m { p = 1 } p { print } p && $0 == "}" { exit }' mutants.qnt \
     | sed 's#"\./protocol"#"../protocol"#' > "_tlc/$module.qnt"
-  [[ -s "_tlc/$module.qnt" ]] || fail "mutant $module not in mutants.qnt"
+  [[ -s "_tlc/$module.qnt" ]] || { echo "FAIL: mutant $module not in mutants.qnt" >&2; return 1; }
   echo "_tlc/$module.qnt"
 }
 
 mutants() {
   tla2tools; tla_library
+  [[ -n "$(mutations)" ]] || fail "no mutant matches MUTANT_FILTER=${MUTANT_FILTER:-}"
   while read -r name expected config; do
-    local module="${config}_$name"
+    local module="${config}_$name" file
+    file=$(mutant_file "$module") || exit 1
     if [[ "$expected" == terminal ]]; then
-      compile "$(mutant_file "$module")" "$module" Safety
+      compile "$file" "$module" Safety
       out=$(run_tlc "$module")
       grep -q 'Error: Deadlock reached' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: no unresolved terminal state"; }
     else
-      compile "$(mutant_file "$module")" "$module" "$expected"
+      compile "$file" "$module" "$expected"
       out=$(run_tlc "$module" -deadlock)
       grep -q 'Error: Invariant q_inv is violated' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: $expected holds"; }
     fi

@@ -54,7 +54,7 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   distinguish the tokens of several scopes; a scope is a set of places of the instance, which is all that the protocol
   sees of it. What it checks is that closing the entries, the late answers, the hand-outs and a crash around the
   cancel keep the contracts of withdraw (FIRE-012), also when several places go at once.
-- **A hand-out for a closed entry** (CONC-010, FIRE-012, F5 of the design): the lease and its hand-out are two steps,
+- **A hand-out for a closed entry** (CONC-010, FIRE-012): the lease and its hand-out are two steps,
   so a reset can commit between them. The shell sees the closing when it replies to the firing; from then on it hands
   out no attempt for the entry (`reply` drops the pending hand-outs of closed entries). Until then it may hand out the
   attempt whose lease committed before, once: a stale hand-out, which the ghost state `stale` records with the
@@ -160,8 +160,8 @@ Invariants, checked in every reachable state:
 | `CompleteMeansQuiet` | A completed instance has no token outside its message places, no waiting catch and no open outbox entry, and nothing is committed to it afterwards, also no message. | FIRE-008, EXEC-007, STORE-011, STORE-012 |
 | `ResetTakesBack` | After a firing resets inbox places (a withdraw of one place, the cancel of a scope), every entry of the instance created before it that answers into one of them is closed, and no token answering such an entry enters the place later; only a reset of the place an entry answers into, after its creation, closes it as withdrawn. | NET-010, FIRE-012, STORE-010 |
 | `NoAnswerAfterWithdrawn` | An entry closed as withdrawn has no answer in any journal: no result, failure or timer token. | FIRE-012, STORE-010 |
-| `ResetEmptiesPlaces` | After a withdraw or a cancel, the reset places are empty, a cancel leaves no waiting catch, and the rest of the marking is as before (message places included). | NET-010, NET-011, TRANS-023 |
-| `CancelledScopeCompletes` | An instance that was cancelled and has awaited nothing since has no catch that waits, so nothing the cancel took back keeps it from completing; with `ResetTakesBack` and the terminal check, it completes. | TRANS-005, FIRE-008 |
+| `ResetEmptiesPlaces` | After a withdraw or a cancel, the reset places are empty, a cancel leaves no waiting catch, and the rest of the marking is as before (message places included). | NET-010, TRANS-023 |
+| `CancelledScopeCompletes` | An instance that was cancelled and has awaited nothing since has no catch that waits, so nothing the cancel took back keeps it from completing. That the instance then completes comes from the terminal check (an unresolved final state is an error in TLC), together with `ResetTakesBack`. | TRANS-005 |
 | `AtMostOneStaleHandOut` | At most one attempt is handed out for an entry after a reset closed it. | CONC-010, FIRE-012 |
 | `NoHandOutAfterClosingSeen` | No attempt is handed out for an entry after the shell has replied to the firing that closed it. | CONC-010 |
 | `MessageAcceptedOnce` | An instance accepts each message id at most once, also across crashes. | STORE-012, EXEC-006 |
@@ -208,7 +208,7 @@ the protocol around a gateway, not that only one branch wins (TRANS-014). `cance
 `cancelmsg` (a timer and a catch that waits for a message from outside, which may come before or after the cancel) and `scope` (a scope that
 holds the effects but not the timer, a store error) cover the cancel. Timers together with messages between
 instances, withdraw of effects with two shell workers, and messages from outside together with effects are covered
-only by simulation (the configuration `full` has everything) and by short Apalache runs.
+only by simulation (the configuration `full` has everything; this holds for a cancel together with messages between instances and with two shell workers as well) and by short Apalache runs.
 
 ## Mutations
 
@@ -314,7 +314,7 @@ table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios`, `cancelScenarios` | 22, 15, 1 and 14 pass, all of them |
+| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios`, `cancelScenarios` | 22, 15, 1 and 15 pass, all of them |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers`, `cancel`, `cancelmsg`, `scope` | no violation of `Safety` |
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 25 min |
 | TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 24 min |
@@ -327,7 +327,7 @@ table when the model changes.
 | TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `scope`: one instance, one effect with two attempts and one timer; the cancel takes the effect, a withdraw the timer; one shell worker, one crash, one store error | no error; 2,429,719 distinct states, depth 34 |
 | Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 71 s, 29 s, 103 s. `full` takes about 20 min for 4 steps and is not checked by default; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 36 of 36 invariant mutants detected; the six terminal-state mutants need TLC |
-| mutants, TLC | as named in `mutations.txt` | 32 of 32 detected before the cancel (all but `withdraw_closes_all` and `busy_answered_as_already`, which the simulator detects); counterexamples of 2 to 22 states; 22 min. The nine mutants of the cancel and the three of `ResetTakesBack` that were renamed are detected on the current model, with counterexamples of 6 to 12 states |
+| mutants, TLC | as named in `mutations.txt` | 32 of 32 detected before the cancel (all but `withdraw_closes_all` and `busy_answered_as_already`, which the simulator detects); counterexamples of 2 to 22 states; 22 min. The eight mutants of the cancel and the three of `ResetTakesBack` that were renamed are detected on the current model, with counterexamples of 6 to 12 states |
 | model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
 
 The rows of `effects`, `messages` and `mixed` come from the run before withdraw and messages from outside were added:

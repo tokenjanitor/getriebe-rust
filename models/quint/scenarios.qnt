@@ -763,7 +763,7 @@ module cancelScenarios {
 
   /// C7. A lease commits and the scope is cancelled before the attempt is
   ///     handed out: the shell may still hand it out once, before it has seen
-  ///     the closing (CONC-010, F5); its result is rejected.
+  ///     the closing (CONC-010); its result is rejected.
   run staleHandOutTest =
     init
       .then(fire("a", "effect", ""))
@@ -831,13 +831,24 @@ module cancelScenarios {
       .expect(and { Safety, db.store.get("a").m.done })
 
   /// C12. A message is no part of the scope (TRANS-023): one that came before
-  ///      the cancel stays in its place, and so does one that comes after it;
-  ///      neither keeps the instance from completing.
+  ///      the cancel stays in its place and does not keep the instance from
+  ///      completing.
   run cancelKeepsMessagesTest =
     init
       .then(receiveMessage("a", "pay", 0))
       .then(fire("a", "await", ""))
       .then(fire("a", "cancel", ""))
+      .expect(and { Safety, inbox("pay").length() == 1, db.store.get("a").m.waiting == 0 })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1 })
+
+  /// C12b. A message that comes after the cancel is accepted (TRANS-023): its
+  ///       place is free again, and it stays there when the instance completes.
+  run messageAfterCancelTest =
+    init
+      .then(fire("a", "await", ""))
+      .then(fire("a", "cancel", ""))
+      .then(receiveMessage("a", "pay", 0))
       .expect(and { Safety, inbox("pay").length() == 1, db.store.get("a").m.waiting == 0 })
       .then(fire("a", "complete", ""))
       .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1 })
