@@ -136,7 +136,9 @@ LANG-012 rejects a host that could hold two.
   takes the armed or the done token of each such trigger away (settling, TRANS-017, TRANS-018), and for an event
   sub-process it needs one of the two, so that it waits for a handler that is running (TRANS-022). A trigger that must
   fire for every occurrence, as a timer cycle or a message after message does, is not supported; a later occurrence
-  stays where it is (a message in its place, TRANS-023).
+  stays where it is (a message in its place, TRANS-023). The branch of a non-interrupting boundary event runs next to
+  the rest of the process to end nodes of its own, and nothing waits for it but the completion of the instance; it
+  exists only at the top level of a process that no call activity calls (LANG-013).
 - **TRANS-020** A terminate end node is one transition per incoming edge. It consumes the token of its incoming edge and
   cancels the nearest enclosing scope (TRANS-005): it resets the place set of that scope, and the scope then ends as
   through an ordinary end, that is, the transition settles the node of the scope and produces a token on its outgoing
