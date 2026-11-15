@@ -288,14 +288,15 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   `m.2.busy`, TRANS-001, DATA-008). The call activity of a copy is named `m.k`, so the variables of the called process
   are the variables of the copy: its `out` variables need no copy back, and `index` and `count`, which the call may pass
   as `in`, are `m.k.index` and `m.count` (DATA-008). The incoming edge of a copy is a place `m.k.in` and its outgoing
-  edge a place `m.k.out`, and every copy has the origin of the node. The split is one transition per incoming edge: it
-  consumes the incoming token, produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all
-  copies (DATA-008). The entry of copy *k* (the start transition of a task, the entry transition of a call activity or
-  sub-process) writes `m.k.index` (DATA-008). The effect request of a task copy has the handler, attempt limit and lease
-  of the node and gives the handler its inputs and results under the aliases of DATA-009. With a count that is a number
-  all *K* copies run, without guards. The join is one transition that consumes a token of every `m.k.out` and produces a
-  token on the outgoing edge of the node; if a partial join follows, there is no such transition and the copies deliver
-  to the join instead (TRANS-031).
+  edge a place `m.k.out`, and every copy has the origin of the node, except that the nodes in the block of a sub-process
+  body keep their own, as in TRANS-015. The split is one transition per incoming edge: it consumes the incoming token,
+  produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all copies (DATA-008). The entry of
+  copy *k* (the start transition of a task, the entry transition of a call activity or sub-process) writes `m.k.index`
+  (DATA-008). The effect request of a task copy has the handler, attempt limit and lease of the node and gives the
+  handler its inputs and results under the aliases of DATA-009. With a count that is a number all *K* copies run,
+  without guards. The join is one transition that consumes a token of every `m.k.out` and produces a token on the
+  outgoing edge of the node; if a partial join follows, there is no such transition and the copies deliver to the join
+  instead (TRANS-031).
 - **TRANS-029** A node with `multi=sequential` is a chain of *K* copies of the body, named as in TRANS-028: the outgoing
   edge `m.k.out` of copy *k* is the incoming edge of copy *k* + 1, and the outgoing edge of copy *K* is the outgoing
   edge of the node. The node has an entry transition per incoming edge that consumes the incoming token, produces a
