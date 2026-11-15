@@ -15,13 +15,16 @@
 //! replies come back as events. Attempts go to a pool of handler threads ([`crate::handler`]), whose reports and
 //! returns come back as events too.
 //!
-//! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], and on the
-//! machine thread: for the timer service and for watched leases, only while one of them waits for a time, right after
-//! every input and when the channel's wait ends; for every write of the effect worker (a lease, a result or failure
-//! token, TIME-003); and when it takes the reply to a lease, for the margin of CONC-010. The wait is bounded by the
-//! time left until the earliest wake-up, so a deadline or an expiry of the system clock is met as it comes, and a test
-//! clock that is set before [`Engine::wait_idle`] is seen before the machine counts as idle. The firing workers get no
-//! clock.
+//! A message from outside ([`Engine::message`]) goes to the store thread from the caller's thread, like a creation;
+//! once it is accepted, its instance gets the hint (CONC-009).
+//!
+//! The engine reads the injected clock (TIME-001) for the start of an instance in [`Engine::create`], for the token of
+//! a message in [`Engine::message`], and on the machine thread: for the timer service and for watched leases, only
+//! while one of them waits for a time, right after every input and when the channel's wait ends; for every write of the
+//! effect worker (a lease, a result or failure token, TIME-003); and when it takes the reply to a lease, for the margin
+//! of CONC-010. The wait is bounded by the time left until the earliest wake-up, so a deadline or an expiry of the
+//! system clock is met as it comes, and a test clock that is set before [`Engine::wait_idle`] is seen before the
+//! machine counts as idle. The firing workers get no clock.
 //!
 //! A reply of the store thread comes through a function that the thread calls after the commit. If the thread stops
 //! after a commit or sync error, it drops these functions without calling them; dropping one tells the machine that
@@ -41,8 +44,8 @@ use statur_core::net::{Net, Timestamp};
 use statur_store::driver::Description;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, Data, Deployed, GroupStore, InstanceId, OutboxEntry, OutboxId, ProcessId,
-    Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
+    Accepted, Answer, Data, DataError, Deployed, GroupStore, InstanceId, Message, OutboxEntry,
+    OutboxId, ProcessId, Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
 };
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -97,8 +100,37 @@ enum Job {
     Scan,
 }
 
+/// What became of a message from outside (STORE-012).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The instance accepted it: the token in the message place of its name, with the time of the clock, and the
+    /// version it produced.
+    Accepted(Accepted),
+    /// The instance accepted a message with the same id before; this one changes nothing. A sender that sends a
+    /// message again after a lost reply learns that it got through.
+    AlreadyAccepted,
+    /// The instance did not take it, for this reason; nothing changed.
+    Rejected(Rejection),
+}
+
+/// Why a message from outside was rejected (STORE-012, DATA-007).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// There is no instance with this id.
+    UnknownInstance,
+    /// The instance is complete and accepts no message.
+    Complete,
+    /// The process of the instance has no message place for the name.
+    NoMessagePlace,
+    /// A message of this name waits in its place and has not been consumed yet: at most one waits (EXEC-006).
+    Waiting,
+    /// The values fail the check: a variable the name does not write, or a value of the wrong type, outside its domain
+    /// or too large.
+    Data(DataError),
+}
+
 /// The receiver of the notices of an engine. It runs on the machine thread: it must not block for long, and it must
-/// not call the engine and wait for it (`wait_idle`, `create`, `answer`), which would wait for itself.
+/// not call the engine and wait for it (`wait_idle`, `create`, `answer`, `message`), which would wait for itself.
 pub type Observer = Box<dyn FnMut(Notice) + Send>;
 
 /// What an embedding gives an engine besides its store, its net and its clock.
@@ -252,6 +284,45 @@ impl<S> Engine<S> {
                 Ok(accepted)
             }
             Ok(other) => unreachable!("an answer replied {other:?}"),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes the message `name` with the id `message` and the values `values` for instance `id` (STORE-012, EXEC-006),
+    /// with the time of the clock read for its transaction as the time of its token (TIME-003), and wakes the instance:
+    /// the token may enable a transition (CONC-009). Returns what became of it after the commit; a duplicate id is
+    /// `AlreadyAccepted`, also if the message has been consumed since, but a complete instance rejects every message,
+    /// a duplicate too. Fails only if the store cannot take the write (it has stopped, or a number is out of its
+    /// range).
+    pub fn message(
+        &self,
+        id: InstanceId,
+        name: &str,
+        message: &str,
+        values: Data,
+    ) -> Result<Delivery, StoreError> {
+        let write = Write::Message {
+            id,
+            message: Message {
+                name: name.to_string(),
+                id: message.to_string(),
+                time: self.clock.now(),
+                values,
+            },
+        };
+        let rejected = |r| Ok(Delivery::Rejected(r));
+        match self.call(write) {
+            Ok(Reply::Accepted(accepted)) => {
+                let _ = self.events.send(Input::Event(Event::Messaged(id)));
+                Ok(Delivery::Accepted(accepted))
+            }
+            Ok(other) => unreachable!("a message replied {other:?}"),
+            Err(StoreError::Duplicate(_)) => Ok(Delivery::AlreadyAccepted),
+            Err(StoreError::NoInstance(_)) => rejected(Rejection::UnknownInstance),
+            Err(StoreError::Completed(_)) => rejected(Rejection::Complete),
+            Err(StoreError::NoMessagePlace(_)) => rejected(Rejection::NoMessagePlace),
+            Err(StoreError::MessageWaiting(_)) => rejected(Rejection::Waiting),
+            Err(StoreError::Data(e)) => rejected(Rejection::Data(e)),
             Err(e) => Err(e),
         }
     }

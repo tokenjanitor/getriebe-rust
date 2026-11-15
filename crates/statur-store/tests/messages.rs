@@ -84,11 +84,11 @@ fn state_of(store: &mut dyn Store, entry: OutboxId) -> EntryState {
     outbox.iter().find(|e| e.id == entry).unwrap().state
 }
 
-// STORE-012, EXEC-006, DATA-007, DATA-004, TIME-003: a message is accepted into the message place of its name with the
-// time it carries and its values, journaled with its name and id, and the version grows; it is refused, changing
-// nothing, for an unknown instance, a time above the range of the store, an id accepted before (whatever its name), an
-// unknown name, a place that holds a message (at most one waits), and values its name does not write or of the wrong
-// type. After the waiting message has been consumed, the next one of the name is accepted.
+// STORE-012, EXEC-006, DATA-007, DATA-004, TIME-003, TRANS-007: a message is accepted into the message place of its
+// name with the time it carries and its values, journaled with its name and id, and the version grows; it is refused,
+// changing nothing, for an unknown instance, a time above the range of the store, an id accepted before (whatever its
+// name), an unknown name, a place that holds a message (at most one waits), and values its name does not write or of
+// the wrong type. After the waiting message has been consumed, the next one of the name is accepted.
 #[test]
 fn a_message_is_accepted_once_and_waits_alone() {
     both("a_message_is_accepted_once_and_waits_alone", |store| {

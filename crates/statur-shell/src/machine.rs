@@ -13,24 +13,30 @@
 //! holds for a transition whose guard or data function the worker could not evaluate (DATA-005): the read names it,
 //! and the machine reports it.
 //!
-//! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by
-//! every change that can enable one (`Event::Created` for a creation, `Event::Closed` for an inbox token, which in the
-//! store closes its outbox entry in the same transaction), by the scan at start and by the periodic scan (ADR 0004),
-//! and it is cleared when a worker is about to read the instance, before the read, never after it. A change committed
-//! after the clearing sets the hint again, so a worker that finds nothing to fire cannot lose it: the instance is read
-//! once more. A hint set while a worker holds the instance waits until the worker lets go.
+//! **Ready hints** (CONC-009). The hint of an instance says that it may have an enabled transition. It is set by every
+//! change that can enable one (`Event::Created` for a creation, `Event::Closed` for an inbox token, which in the store
+//! closes its outbox entry in the same transaction, `Event::Messaged` for a message from outside), by the scan at start
+//! and by the periodic scan (ADR 0004), and it is cleared when a worker is about to read the instance, before the read,
+//! never after it. A change committed after the clearing sets the hint again, so a worker that finds nothing to fire
+//! cannot lose it: the instance is read once more. A hint set while a worker holds the instance waits until the worker
+//! lets go.
 //!
 //! **Scheduling.** Instances with a hint wait in a queue, first come first served. A worker keeps an instance for a
 //! turn of at most `turn` firings, then the instance goes to the back of the queue if it may have more to fire
 //! (CONC-005). The choice within an instance is that of [`crate::choice`] (CONC-003, CONC-004). Everything depends
 //! only on the order of the events, so the machine is deterministic.
 //!
+//! **Withdraw** (FIRE-012). A firing that resets inbox places closes the open outbox entries that answer into them in
+//! its own transaction; its commit names them (`Commit::withdrawn`), and the machine drops them from the effect worker
+//! and the timer service, so neither hands out an attempt or asks for a timer token for them any more. A token or a
+//! lease that was under way for such an entry is refused by the store as closed, and the refusal is not told.
+//!
 //! **Completion** (FIRE-008). The store completes an instance in the transaction of the firing that leaves it without a
-//! token, an open outbox entry and an enabled transition, or of its creation (STORE-011). The machine tells the
-//! completion once: when the reply of that firing comes (`Commit::completed`), or, for an instance that its creation
-//! completed, when the first worker after `Event::Created` reads it complete at version 1. A worker sent by any other
-//! hint finds a complete instance with nothing to do. The machine then forgets the instance; the scans give it no hint.
-//! The notice is volatile; the completion is not.
+//! token outside its message places, an open outbox entry and an enabled transition, or of its creation (STORE-011).
+//! The machine tells the completion once: when the reply of that firing comes (`Commit::completed`), or, for an
+//! instance that its creation completed, when the first worker after `Event::Created` reads it complete at version 1. A
+//! worker sent by any other hint finds a complete instance with nothing to do. The machine then forgets the instance;
+//! the scans give it no hint. The notice is volatile; the completion is not.
 //!
 //! **Stop** (STORE-005). When the store thread stops after a commit or sync error (`Event::StoreStopped`), the
 //! machine stops: it issues no command any more and ignores every later event; only a restart, with its scan,
@@ -137,7 +143,8 @@ pub enum Notice {
         error: StoreError,
     },
     /// The store refused a timer token for outbox entry `entry`, with `error`; the entry is not tried again until the
-    /// engine restarts. The effect worker tells its refusals as `Notice::Effect`.
+    /// engine restarts. Not told for an entry that a withdraw has closed meanwhile (FIRE-012). The effect worker tells
+    /// its refusals as `Notice::Effect`.
     AnswerRefused { entry: OutboxId, error: StoreError },
     /// The instance is complete (FIRE-008): a firing or its creation has completed it in the store.
     Completed(InstanceId),
@@ -160,9 +167,14 @@ pub enum Event {
     /// enable a transition, and the open entry may have kept it from completing. The entry leaves the effect worker
     /// or the timer service. CONC-009
     Closed(OutboxId),
+    /// A message from outside was accepted for the instance (STORE-012). The instance gets its hint: the message token
+    /// may enable a transition. CONC-009
+    Messaged(InstanceId),
     /// The store refused a timer token for outbox entry `entry`, with `error` (the effect worker takes the replies to
-    /// its own tokens through `effects::Event::Answered`). The entry leaves the part that holds it and is not tried again until the engine restarts; the instance
-    /// gets no hint, since nothing changed.
+    /// its own tokens through `effects::Event::Answered`). The entry leaves the part that holds it and is not tried
+    /// again until the engine restarts; the instance gets no hint, since nothing changed. If the timer service no
+    /// longer holds the entry, because a firing that withdrew it has committed meanwhile (FIRE-012), the refusal is
+    /// expected and not told.
     AnswerRefused {
         entry: OutboxId,
         error: StoreError,
@@ -288,14 +300,16 @@ impl Machine {
                 self.created.insert(id);
                 self.wake(id);
             }
-            Event::Changed(id) => self.wake(id),
+            Event::Changed(id) | Event::Messaged(id) => self.wake(id),
             Event::Closed(entry) => {
                 self.wake(entry.instance);
                 self.outbox.close(entry);
             }
             Event::AnswerRefused { entry, error } => {
+                if self.outbox.timers.holds(entry) {
+                    out.push(Command::Notify(Notice::AnswerRefused { entry, error }));
+                }
                 self.outbox.close(entry);
-                out.push(Command::Notify(Notice::AnswerRefused { entry, error }));
             }
             Event::Prepared { id, result } => self.prepared(id, result, &mut out),
             Event::Fired { id, result } => self.fired(id, result, &mut out),
@@ -514,6 +528,13 @@ impl Machine {
         };
         match result {
             Ok(commit) => {
+                // FIRE-012: the entries the firing withdrew are closed; nothing is carried out for them any more.
+                for entry in &commit.withdrawn {
+                    self.outbox.close(*entry);
+                }
+                let Some(turn) = self.busy.get_mut(&id) else {
+                    return;
+                };
                 turn.fired += 1;
                 let more = turn.fired < self.config.turn;
                 out.push(Command::Notify(Notice::Fired {

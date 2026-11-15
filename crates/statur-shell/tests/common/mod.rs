@@ -10,8 +10,8 @@ use statur_shell::machine::{self, Command, Event, Machine, Notice, Scan};
 use statur_shell::{outbox, read, timers};
 use statur_store::driver::Description;
 use statur_store::{
-    Answer, Bundle, Data, EntryKind, InstanceId, ModelStore, OutboxId, Process, ProcessId, Store,
-    StoreError,
+    Accepted, Answer, Bundle, Data, DataSchema, EntryKind, InboxKind, InstanceId, Message,
+    ModelStore, OutboxId, Process, ProcessId, Store, StoreError, Type,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -350,6 +350,8 @@ pub struct Harness {
     pub hold: bool,
     /// The process version of the net and the description per initial counts, deployed on the first creation.
     pub versions: BTreeMap<Vec<usize>, ProcessId>,
+    /// Kinds of inbox places that the versions take instead of those of `Process::from_net`: message places.
+    pub inbox: BTreeMap<usize, InboxKind>,
 }
 
 impl Harness {
@@ -387,6 +389,7 @@ impl Harness {
             now: 0,
             hold: false,
             versions: BTreeMap::new(),
+            inbox: BTreeMap::new(),
         };
         h.take(commands);
         h
@@ -397,9 +400,31 @@ impl Harness {
         if let Some(&p) = self.versions.get(counts) {
             return p;
         }
-        let p = deploy(&mut self.store, &self.net, counts, &self.description);
+        let mut process = Process::from_net("test", &self.net, counts, (*self.description).clone());
+        process.inbox.extend(self.inbox.clone());
+        let p = self
+            .store
+            .deploy(&Bundle::of(vec![process]))
+            .unwrap()
+            .processes[0]
+            .id;
         self.versions.insert(counts.to_vec(), p);
         p
+    }
+
+    /// Writes `message` for instance `id` and, once it is accepted, wakes the instance, as `Engine::message` does.
+    pub fn message(&mut self, id: InstanceId, message: Message) -> Result<Accepted, StoreError> {
+        let accepted = self.store.message(id, &message)?;
+        self.event(Event::Messaged(id));
+        Ok(accepted)
+    }
+
+    /// Carries out the pending command at `index` (counted from the front) instead of the first one, and reports its
+    /// outcome: a test reorders what the engine would run concurrently.
+    pub fn step_at(&mut self, index: usize) {
+        let command = self.pending.remove(index).expect("a pending command");
+        let event = self.outcome(&command);
+        self.event(event);
     }
 
     /// A crash and a restart: the machine and everything not carried out yet are lost, the store keeps what it has
@@ -761,5 +786,97 @@ impl<S> Running<S> {
     /// As `Engine::stop`.
     pub fn stop(self) -> statur_store::Ended<S> {
         self.engine.stop()
+    }
+}
+
+// ---- An event-based gateway ----
+
+/// Places of [`gateway`].
+pub const G_START: usize = 0;
+pub const G_GATE: usize = 1;
+pub const G_TIMER: usize = 2;
+pub const G_PAID: usize = 3;
+pub const G_DONE: usize = 4;
+
+/// Transitions of [`gateway`].
+pub const G_OPEN: usize = 0;
+pub const G_PAY: usize = 1;
+pub const G_LATE: usize = 2;
+pub const G_END: usize = 3;
+
+/// The duration of the timer of the gateway.
+pub const G_DURATION: u64 = 50;
+
+/// The message name of the gateway.
+pub const G_NAME: &str = "paid";
+
+/// An event-based gateway with a message and a timer (FIRE-012, EXEC-006): `open` (0) takes the start token, puts a
+/// token on the gateway and requests a timer; `pay` (1) takes the gateway token and a message `paid` into `done` and
+/// withdraws the timer; `late` (2) takes the gateway token and the timer token into `done`, and a message that comes
+/// after it stays; `end` (3) takes the done token.
+pub fn gateway() -> Net {
+    let t = |pre: &[(usize, usize)], post: &[(usize, usize)], requests, withdraw| Transition {
+        withdraw,
+        ..transition(5, pre, post, requests)
+    };
+    Net::new(
+        5,
+        vec![G_TIMER, G_PAID],
+        vec![
+            t(
+                &[(G_START, 1)],
+                &[(G_GATE, 1)],
+                vec![Request::Timer {
+                    place: G_TIMER,
+                    duration: G_DURATION,
+                }],
+                vec![],
+            ),
+            t(
+                &[(G_GATE, 1), (G_PAID, 1)],
+                &[(G_DONE, 1)],
+                vec![],
+                vec![G_TIMER],
+            ),
+            t(&[(G_GATE, 1), (G_TIMER, 1)], &[(G_DONE, 1)], vec![], vec![]),
+            t(&[(G_DONE, 1)], &[], vec![], vec![]),
+        ],
+    )
+    .unwrap()
+}
+
+/// The description of the gateway: the variable `amount`, which a message writes.
+pub fn gateway_description() -> Description {
+    Description {
+        schema: DataSchema::new([("amount".to_string(), Type::Int)]),
+        transitions: vec![Default::default(); 4],
+    }
+}
+
+/// The kind of the message place of the gateway.
+pub fn gateway_inbox() -> BTreeMap<usize, InboxKind> {
+    BTreeMap::from([(
+        G_PAID,
+        InboxKind::Message {
+            name: G_NAME.to_string(),
+            writes: ["amount".to_string()].into(),
+        },
+    )])
+}
+
+/// The process of the gateway with `counts`, with its message place.
+pub fn gateway_process(counts: &[usize]) -> Process {
+    let mut process = Process::from_net("gateway", &gateway(), counts, gateway_description());
+    process.inbox.extend(gateway_inbox());
+    process
+}
+
+/// The message `paid` with the id `id` at `time`, writing `amount`.
+pub fn paid(id: &str, time: Timestamp, amount: i64) -> Message {
+    Message {
+        name: G_NAME.to_string(),
+        id: id.to_string(),
+        time,
+        values: [("amount".to_string(), statur_store::Value::Int(amount))].into(),
     }
 }

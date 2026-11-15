@@ -4,11 +4,12 @@
 //! transactions. It runs on the reference stepper (`exec`), which the SQLite store does not use: every instance is a
 //! state of the stepper, and every write that changes an instance is a step of it: a creation with its start data, a
 //! firing with the writes and effect specs of the caller, an answer, or a message. The stepper gets the net, the full
-//! description and the inbox kinds of the instance's process version, so it decides completion with the guards and
-//! data functions and without the message places (EXEC-003, EXEC-007). What the model store adds is its own reading of
-//! the rest of the store contract: deployments and process versions, instance ids, versions and their check, leases
-//! and attempts, the journal, the entries and messages of the inbox tokens, and the outbox scan. A write checks everything first and then replaces entries of its maps, or changes
-//! nothing, which makes atomicity and the version check evident.
+//! description and the inbox kinds of the instance's process version, so it decides completion with the guards and data
+//! functions and without the message places (EXEC-003, EXEC-007). What the model store adds is its own reading of the
+//! rest of the store contract: deployments and process versions, instance ids, versions and their check, leases and
+//! attempts, the journal, the entries and messages of the inbox tokens, and the outbox scan. A write checks everything
+//! first and then replaces entries of its maps, or changes nothing, which makes atomicity and the version check
+//! evident.
 
 use crate::data::Data;
 use crate::deploy::{

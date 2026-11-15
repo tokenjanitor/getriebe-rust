@@ -15,6 +15,11 @@
 //! `Event::AnswerRefused`, which drops it too. A token whose commit is lost in a crash is asked for again after the
 //! restart, because the scan finds the entry still open. Only the timer service writes timer tokens: `Engine::answer`
 //! refuses them, since the store knows no clock and would accept one before its deadline.
+//!
+//! A firing that withdraws a timer closes its entry (FIRE-012); its commit names the entry, and the machine drops it
+//! here (`Timers::close`), so the service passes over it: it asks for no token, and if it had asked already, the store
+//! refuses the token as closed (STORE-010). Either way, whichever commits first wins: the token, after which the
+//! firing that would have withdrawn it fails the version check and is computed again on the token, or the withdraw.
 
 use statur_core::net::Timestamp;
 use statur_store::OutboxId;
@@ -65,7 +70,7 @@ impl Timers {
         vec![Command::WakeAt(timer.deadline)]
     }
 
-    /// Drops entry `id`, which a token has closed or whose token the store refused.
+    /// Drops entry `id`, which a token or a withdraw has closed, or whose token the store refused.
     pub fn close(&mut self, id: OutboxId) {
         self.waiting.remove(&id);
         self.answering.remove(&id);
@@ -90,6 +95,11 @@ impl Timers {
             out.push(Command::WakeAt(next));
         }
         out
+    }
+
+    /// Whether it holds entry `id`: waits for its deadline or has asked for its token.
+    pub fn holds(&self, id: OutboxId) -> bool {
+        self.waiting.contains_key(&id) || self.answering.contains(&id)
     }
 
     /// The earliest deadline it waits for.

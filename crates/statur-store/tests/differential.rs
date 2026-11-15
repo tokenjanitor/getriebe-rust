@@ -460,10 +460,10 @@ fn random_net(rng: &mut Rng) -> Template {
 
 /// A random event-based gateway (EXEC-006, FIRE-012), for runs aimed at messages and resets. `open` (0) takes a start
 /// token, puts it on the gateway and requests a timer, now and then an effect too. Each event takes the gateway token:
-/// the message (1), the timer (2), the result (3) and the failure (4) of the effect, each into `done`, and each resets a
-/// random choice of the inbox places of the other events, so that it takes back their requests (or not, and their
-/// entries stay open). `end` (5) takes the done token. The initial counts put up to two tokens on the start, so that the
-/// gateway may hold two, and now and then one into an inbox place. The schema is random; the transitions have no
+/// the message (1), the timer (2), the result (3) and the failure (4) of the effect, each into `done`, and each resets
+/// a random choice of the inbox places of the other events, so that it takes back their requests (or not, and their
+/// entries stay open). `end` (5) takes the done token. The initial counts put up to two tokens on the start, so that
+/// the gateway may hold two, and now and then one into an inbox place. The schema is random; the transitions have no
 /// guard and no data function, and the message name writes some of the variables.
 fn gateway_net(rng: &mut Rng) -> Template {
     const START: usize = 0;
