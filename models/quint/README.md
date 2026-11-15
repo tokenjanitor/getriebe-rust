@@ -197,16 +197,16 @@ for Apalache and TLC; the scripts also use python3, curl, unzip and shasum or sh
 
 ## Results
 
-Checked on 2026-11-13 with Quint 0.33.1, Apalache 0.62.4 and TLC 1.7.4 (12-core Apple M3 Pro, Java 21). Update the
+Checked on 2026-11-15 (Apalache row: 2026-11-13) with Quint 0.33.1, Apalache 0.62.4 and TLC 1.7.4 (12-core Apple M3 Pro, Java 21). Update the
 table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios` | 19 of 19 pass |
+| scenarios (`quint test`) | `scenarios` | 22 of 22 pass |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed` | no violation of `Safety` |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 10,350,576 distinct states, depth 39, 21 min |
-| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 25 min |
-| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 81,518,530 distinct states, depth 49, 40 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 25 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 24 min |
+| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 50 min |
 | Apalache, bounded | `effects` and `full`, 4 steps | no violation of `Safety`, 3 min; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 19 of 19 invariant mutants detected; the four terminal-state mutants need TLC |
 | mutants, TLC | as named in `mutations.txt` | 23 of 23 detected; counterexamples of 2 to 22 states |
