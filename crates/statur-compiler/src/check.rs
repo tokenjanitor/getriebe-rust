@@ -1075,8 +1075,14 @@ impl<'a> Checker<'a> {
                     "Parallel branches from `{}` reach a node with boundary events without an `and` join.",
                     n.id
                 );
-                let hint = "A node with boundary events holds one token at a time: join the branches with an \
-                            `and` gateway first.";
+                let hint = if nonint {
+                    "A node with boundary events holds one token at a time. The branch of a non-interrupting \
+                     boundary event may never start, so an `and` join behind it can wait for ever: let that branch \
+                     end at an end node of its own."
+                } else {
+                    "A node with boundary events holds one token at a time: join the branches with an `and` \
+                     gateway first."
+                };
                 self.report(p, n.line, Code::HostParallel, message, hint);
             }
         }
@@ -1131,8 +1137,8 @@ impl<'a> Checker<'a> {
                             out.join(","),
                             other.join(",")
                         );
-                        let hint =
-                            "All catch nodes of one message name declare the same `out` variables.";
+                        let hint = "All catch nodes and message boundary events of one message name declare the \
+                                    same `out` variables.";
                         self.report(p, n.line, Code::MsgOut, message, hint);
                     }
                     Some(_) => {}

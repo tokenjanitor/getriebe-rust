@@ -1,7 +1,7 @@
 // Draft. Main example 1: crash and recovery. The order is settled at the end of the payment period: it ships once the
 // payment has come back and the deadline has passed. A deadline that cuts a payment short and the handling of a
-// failed effect need boundary events, which come later; until then a failed payment or shipment leaves the order
-// stuck on the failed effect, and the engine reports it.
+// failed effect would need boundary events, which this example leaves out: a failed payment or shipment leaves the
+// order stuck on the failed effect, and the engine reports it.
 process order_settlement
 
 data item: text                         // start data

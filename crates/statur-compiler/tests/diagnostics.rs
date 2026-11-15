@@ -968,6 +968,8 @@ fn boundary_host() {
         "receive a message \"m\"",
         "xor a",
         "boundary a timer \"PT1M\" on s",
+        "send a message \"m\" [to=p key=v]",
+        "service a [multi=parallel count=2]",
     ];
     for host in hosts {
         let text = with_boundary("timer \"PT1H\" on a").replace("service a", host);
@@ -1019,9 +1021,10 @@ fn host_parallel() {
     let after = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a [nonint]\n\
                  boundary d timer \"PT1H\" on c\nend e\nend g\ns -> a -> c -> e\nb -> c\nd -> g\n";
     assert_eq!(codes(after), [Code::HostParallel]);
-    // joined first, or only interrupting events: no finding
-    let joined = "process p\nstart s\nservice a\nservice c\nand j\nboundary b timer \"PT1H\" on a [nonint]\n\
-                  boundary d timer \"PT1H\" on c\nend e\nend g\ns -> a -> j\nb -> j\nj -> c -> e\nd -> g\n";
+    // joined first, or only interrupting events: no finding (a join behind a non-interrupting event would wait for a
+    // branch that may never start, so the parallel branches here come from an `and` split)
+    let joined = "process p\nstart s\nand f\nservice a\nservice x\nservice c\nand j\n\
+                  boundary d timer \"PT1H\" on c\nend e\nend g\ns -> f\nf -> a -> j\nf -> x -> j\nj -> c -> e\nd -> g\n";
     assert_eq!(codes(joined), []);
     let interrupting = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a\n\
                         boundary d timer \"PT1H\" on c\nend e\ns -> a -> c -> e\nb -> c\nd -> e\n";

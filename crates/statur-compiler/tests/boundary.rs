@@ -2,7 +2,7 @@
 //! compiled, deployed into the model store and run with `driver::fire_next` (or one chosen transition, for the other
 //! side of a race), with answers and messages set by the test; every run ends with `driver::check`. The place-set
 //! tests check, per construct, what each transition consumes, produces and withdraws, so that a place left out of a
-//! withdraw or a settle shows (F12 of the design notes: a forgotten place shows in the test of the scheme).
+//! withdraw or a settle shows.
 
 mod common;
 
@@ -395,7 +395,7 @@ fn a_failure_with_and_without_a_catcher() {
     let [pre, post, withdraw] = arcs(&process, "broken");
     assert_eq!(pre, set(&["pay.busy", "pay.failure"]));
     assert_eq!(post, set(&["broken->report"]));
-    assert_eq!(withdraw, set(&["pay.result"]));
+    assert_eq!(withdraw, set(&["pay.result", "pay.failure"]));
 
     let mut run = Run::new(&[("p.statur", CATCH_ALL)], "p", &[]);
     let i = run.run(|e| {
@@ -408,12 +408,12 @@ fn a_failure_with_and_without_a_catcher() {
     assert!(i.completed);
     assert_eq!(run.log, ["pay", "report"]);
 
-    // without the catcher the instance stays with the busy and the failure token
-    let text = "process p\nstart s\nservice pay [attempts=2]\nend paid\ns -> pay -> paid\n";
-    let mut run = Run::new(&[("p.statur", text)], "p", &[]);
+    // with a boundary event that is no catcher, the instance stays with the busy and the failure token
+    let text = CATCH_ALL.replace("error on pay", "message \"stop\" on pay");
+    let mut run = Run::new(&[("p.statur", &text)], "p", &[]);
     let i = run.run(|_| common::Reply::Failure);
     assert!(!i.completed);
-    let process = bundle(&[("p.statur", text)]).processes.remove(0);
+    let process = bundle(&[("p.statur", &text)]).processes.remove(0);
     let left = named(&process, i.marking.token_slice().iter().map(|t| t.place));
     assert_eq!(left, set(&["pay.busy", "pay.failure"]));
 }
@@ -429,7 +429,9 @@ fn a_deadline_takes_a_failed_task() {
     run.settle();
     let i = run.check();
     assert!(!i.completed);
-    assert_eq!(i.marking.token_slice().len(), 2);
+    let process = bundle(&[("p.statur", DEADLINE)]).processes.remove(0);
+    let left = named(&process, i.marking.token_slice().iter().map(|t| t.place));
+    assert_eq!(left, set(&["pay.busy", "pay.failure"]));
     let timer = open(&mut run, false);
     run.answer_timer(&timer);
     assert_eq!(next(&mut run).as_deref(), Some("late"));
@@ -509,7 +511,7 @@ fn a_non_interrupting_deadline_lets_the_task_go_on() {
 }
 
 // TRANS-019, TRANS-023: a non-interrupting message boundary event fires at most once per run of its host; a second
-// message waits in its place and is dropped when the instance completes.
+// message waits in its place and does not keep the instance from completing (FIRE-008).
 #[test]
 fn a_non_interrupting_message_fires_once() {
     let text = NUDGE.replace(
@@ -525,6 +527,12 @@ fn a_non_interrupting_message_fires_once() {
     assert_eq!(next(&mut run).as_deref(), Some("remind.start"));
     message(&mut run, "ping", "m2").unwrap();
     assert_eq!(next(&mut run), None);
+    let process = bundle(&[("p.statur", &text)]).processes.remove(0);
+    let waiting = named(
+        &process,
+        run.check().marking.token_slice().iter().map(|t| t.place),
+    );
+    assert!(waiting.contains("message \"ping\""), "{waiting:?}");
     lease(&mut run, &effect);
     result(&mut run, &effect).unwrap();
     assert_eq!(next(&mut run).as_deref(), Some("pay.done.nudge"));
@@ -533,7 +541,7 @@ fn a_non_interrupting_message_fires_once() {
     assert_eq!(run.log, ["remind"]);
 }
 
-// TRANS-017, TRANS-019 (F12): the place set of every transition of a task with all kinds of boundary events. A place
+// TRANS-009, TRANS-017, TRANS-019: the place set of every transition of a task with all kinds of boundary events. A place
 // that a withdraw or a settle leaves out shows here.
 #[test]
 fn the_places_of_a_task_with_boundary_events() {
@@ -620,26 +628,13 @@ broken -> e4
             set(&timers)
         ]
     );
-    // an interrupting event withdraws result and failure and settles; its own timer token it consumes
-    for (event, trigger, out, withdraw) in [
-        (
-            "late",
-            "late.timer",
-            "late->e1",
-            vec!["pay.result", "pay.failure", "nudge.timer"],
-        ),
-        (
-            "stop",
-            "message \"stop\"",
-            "stop->e3",
-            vec!["pay.result", "pay.failure", "late.timer", "nudge.timer"],
-        ),
-        (
-            "broken",
-            "pay.failure",
-            "broken->e4",
-            vec!["pay.result", "late.timer", "nudge.timer"],
-        ),
+    // an interrupting event withdraws result and failure and settles; its trigger it consumes as well
+    // every interrupting event withdraws the same places: result, failure and all timers
+    let withdraw = ["pay.result", "pay.failure", "late.timer", "nudge.timer"];
+    for (event, trigger, out) in [
+        ("late", "late.timer", "late->e1"),
+        ("stop", "message \"stop\"", "stop->e3"),
+        ("broken", "pay.failure", "broken->e4"),
     ] {
         for (variant, token) in [
             (event.to_string(), "nudge.armed"),
@@ -691,4 +686,60 @@ fn every_combination_of_non_interrupting_events_has_a_variant() {
     }
     let [pre, _, _] = arcs(&process, "c.b");
     assert_eq!(pre, set(&["pay.busy", "c.timer", "a.armed", "b.done"]));
+}
+
+// TRANS-016, TRANS-017: a host in a called process has its names under the call; a host with two incoming edges arms
+// and requests in each start; an interrupting event may lead back to its host, which starts a new run with a new timer.
+#[test]
+fn boundary_events_in_a_call_and_with_several_inputs() {
+    let called = "process q\nstart s\nservice pay\nboundary late timer \"PT1H\" on pay\n\
+                  boundary stop message \"stop\" on pay\nend e\nend f\nend g\ns -> pay -> e\nlate -> f\nstop -> g\n";
+    let caller = "process p\nstart s\ncall k [process=q]\nend e\ns -> k -> e\n";
+    let process = bundle(&[("p.statur", caller), ("q.statur", called)])
+        .processes
+        .remove(0);
+    let names = places(&process);
+    for name in ["k.late.timer", "message \"k.stop\""] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    let names = transitions(&process);
+    for name in ["k.pay.done", "k.late", "k.stop"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+
+    let text = "process p\ndata again: bool\nstart s\nxor x\nservice pay [out=again]\n\
+                boundary late timer \"PT1H\" on pay\nxor y\nend e\n\
+                s -> x -> pay -> y\nlate -> x\ny -[again]-> x\ny ==> e\n";
+    let process = bundle(&[("p.statur", text)]).processes.remove(0);
+    let start = &process.net.transitions[transition(&process, "pay.start")];
+    assert_eq!(start.requests.len(), 2);
+    // the deadline twice, then the result: three runs, three timers, the last one withdrawn
+    let mut run = Run::new(&[("p.statur", text)], "p", &[]);
+    for _ in 0..2 {
+        run.settle();
+        let timer = open(&mut run, false);
+        run.answer_timer(&timer);
+        assert_eq!(next(&mut run).as_deref(), Some("late"));
+    }
+    let i = run.run(|_| common::Reply::Result(data(&[("again", Value::Bool(false))])));
+    assert!(i.completed);
+    assert_eq!(run.log, ["timer", "timer", "pay"]);
+    let outcomes: Vec<EntryState> = run
+        .store
+        .outbox(run.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.state)
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            EntryState::Closed(Outcome::Withdrawn),
+            EntryState::Closed(Outcome::Fired),
+            EntryState::Closed(Outcome::Withdrawn),
+            EntryState::Closed(Outcome::Fired),
+            EntryState::Closed(Outcome::Result),
+            EntryState::Closed(Outcome::Withdrawn),
+        ]
+    );
 }

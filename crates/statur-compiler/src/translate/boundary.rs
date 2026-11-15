@@ -101,15 +101,10 @@ impl Host<'_> {
             .collect()
     }
 
-    /// The variants of a transition that ends a run of the host and consumes the places of `consumed` already: each
-    /// withdraws every timer place except those of `consumed`, and consumes, for every non-interrupting event, its
-    /// armed token if it has not fired and its done token if it has.
-    pub fn settles(&self, consumed: &[usize]) -> Vec<Settle> {
-        let withdraw: Vec<usize> = self
-            .timers()
-            .into_iter()
-            .filter(|p| !consumed.contains(p))
-            .collect();
+    /// The variants of a transition that ends a run of the host: each withdraws every timer place, and consumes, for
+    /// every non-interrupting event, its armed token if it has not fired and its done token if it has.
+    pub fn settles(&self) -> Vec<Settle> {
+        let withdraw = self.timers();
         let nonint: Vec<(&Node, usize, usize)> = self
             .events
             .iter()
@@ -181,10 +176,9 @@ impl<'a> Builder<'a> {
     /// token and its trigger, and produces the busy token again, its done token and a token on its outgoing edges.
     pub(super) fn task_boundaries(&mut self, sc: &Scope, host: &Host, task: &Task) {
         for e in &host.events {
-            let (trigger, own_timer) = match e.trigger {
-                Trigger::Timer(place, _) => (place, Some(place)),
-                Trigger::Message(place) => (place, None),
-                Trigger::CatchAll => (task.failure, None),
+            let trigger = match e.trigger {
+                Trigger::Timer(place, _) | Trigger::Message(place) => place,
+                Trigger::CatchAll => task.failure,
             };
             if let Some((armed, done)) = e.nonint {
                 let mut post = vec![task.busy, done];
@@ -192,16 +186,11 @@ impl<'a> Builder<'a> {
                 self.transition(sc, e.node, &[], vec![task.busy, armed, trigger], post);
                 continue;
             }
-            // The failure place is consumed by a catch-all and needs no withdraw.
-            let taken: Vec<usize> = [task.result, task.failure]
-                .into_iter()
-                .filter(|&p| p != trigger)
-                .collect();
-            let consumed: Vec<usize> = own_timer.into_iter().collect();
-            for s in host.settles(&consumed) {
+            // A reset place may also be consumed (NET-010): the timer or failure token of the trigger.
+            for s in host.settles() {
                 let mut pre = vec![task.busy, trigger];
                 pre.extend(&s.pre);
-                let mut withdraw = taken.clone();
+                let mut withdraw = vec![task.result, task.failure];
                 withdraw.extend(&s.withdraw);
                 let t = self.transition(sc, e.node, &s.name(&[]), pre, e.outs.clone());
                 t.withdraw = withdraw;

@@ -5,9 +5,10 @@
 //! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
-//! start node or out of an end node, known nodes, call targets in the bundle, no cycle of calls, constructs of later
-//! milestones rejected). It reports only what shows after inlining: two catch nodes of one message name that declare
-//! different variables (`E-MSG-OUT`).
+//! start node or a boundary event or out of an end node, known nodes, call targets in the bundle, no cycle of calls,
+//! boundary events only at task hosts, constructs of later milestones rejected). It reports only what shows after
+//! inlining: two catch nodes or message boundary events of one message name that declare different variables
+//! (`E-MSG-OUT`).
 //!
 //! # Names (TRANS-001)
 //!
@@ -427,7 +428,7 @@ impl<'a> Builder<'a> {
                         t.requests.extend(host.requests());
                         t.spec.effects = vec![spec.clone()];
                     }
-                    for s in host.settles(&[]) {
+                    for s in host.settles() {
                         let mut pre = vec![busy, result];
                         pre.extend(&s.pre);
                         let t = self.transition(sc, n, &s.name(&["done"]), pre, outs.clone());
@@ -682,11 +683,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The message place of the message name of catch or receive node `n` (TRANS-013), named under the prefix of its
-    /// scope (TRANS-016), with the `out` variables of `n` as the variables a message writes (DATA-007).
+    /// The message place of the message name of catch, receive or message boundary node `n` (TRANS-013, TRANS-017),
+    /// named under the prefix of its scope (TRANS-016), with the `out` variables of `n` as the variables a message
+    /// writes (DATA-007).
     fn message(&mut self, sc: &Scope, n: &Node) -> usize {
         let Some(Event::Message(local)) = &n.event else {
-            unreachable!("a catch without a timer has a message, by the checks");
+            unreachable!("a catch without a timer and a message boundary event have a message");
         };
         let name = sc.name(local);
         let writes: BTreeSet<String> = n.words("out").iter().map(|v| sc.name(v)).collect();
@@ -703,8 +705,8 @@ impl<'a> Builder<'a> {
                     file: sc.process.file.clone(),
                     line: n.line,
                     message,
-                    hint: "All catch nodes of one message name declare the same `out` variables; the messages of a \
-                           called process are named under the id of the call."
+                    hint: "All catch nodes and message boundary events of one message name declare the same `out` \
+                           variables; the messages of a called process are named under the id of the call."
                         .to_string(),
                 });
             }

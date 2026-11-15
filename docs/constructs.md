@@ -269,7 +269,7 @@ flowchart LR
   in(("s->t")) --> tstart["t.start"] --> busy(("t.busy"))
   tstart --> armed(("nudge.armed"))
   tstart -.->|"timer PT10M"| timer((("nudge.timer")))
-  res((("t.result")))
+  tstart -.->|"effect t"| res((("t.result")))
   busy & armed & timer --> nudge["nudge"]
   nudge --> busy
   nudge --> done(("nudge.done"))

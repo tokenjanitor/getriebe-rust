@@ -29,6 +29,22 @@ impl Checker<'_> {
         let mut codes: HashSet<(&str, &str)> = HashSet::new();
         let mut catch_all: HashSet<&str> = HashSet::new();
         for n in b.nodes.iter().filter(|n| n.kind == Kind::Boundary) {
+            let message_event = matches!(n.event, Some(Event::Message(_)));
+            if n.attr("out").is_some() && !message_event {
+                let message = format!(
+                    "`out` belongs to a boundary event with a message, not to `{}`.",
+                    n.id
+                );
+                self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
+            }
+            if matches!(n.event, Some(Event::Error(_))) && n.attr("nonint").is_some() {
+                let message = format!(
+                    "Error boundary event `{}` cannot be non-interrupting.",
+                    n.id
+                );
+                let hint = "An error always interrupts its host; remove `nonint`.";
+                self.report(p, n.line, Code::Attr, message, hint);
+            }
             let Some(h) = n.host.as_deref() else { continue };
             if !owner_of.contains_key(h) {
                 continue;
@@ -62,25 +78,9 @@ impl Checker<'_> {
                     "The boundary event at a sub-process or call activity",
                 );
             }
-            let message_event = matches!(n.event, Some(Event::Message(_)));
-            if n.attr("out").is_some() && !message_event {
-                let message = format!(
-                    "`out` belongs to a boundary event with a message, not to `{}`.",
-                    n.id
-                );
-                self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
-            }
             let Some(Event::Error(code)) = &n.event else {
                 continue;
             };
-            if n.attr("nonint").is_some() {
-                let message = format!(
-                    "Error boundary event `{}` cannot be non-interrupting.",
-                    n.id
-                );
-                let hint = "An error always interrupts its host; remove `nonint`.";
-                self.report(p, n.line, Code::Attr, message, hint);
-            }
             match code {
                 Some(c) if !scope => {
                     let message = format!(
