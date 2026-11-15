@@ -22,6 +22,14 @@ page names each construct as core, deferred or dropped. The translation scheme o
 | Message start, throw, error and message end, boundary events | error catcher resolved statically | open |
 | Message flow between processes, correlation | outbox and inbox; correlation by key fields | open |
 
+## Model check
+
+The model check ([soundness.md](spec/soundness.md)) covers every construct that the compiler translates, as it explores
+the translation. It finds, among others, an exclusive split whose branches end in a parallel join (the join waits for
+ever), a parallel split whose branches meet in an exclusive merge (two tokens on the outgoing edge), a loop without an
+exit, and a branch whose condition over control data never holds. Constructs of later milestones become part of the
+check with their steps in the reference stepper.
+
 ## Deferred
 
 | Construct | Reason |

@@ -91,6 +91,20 @@ names is checked in review.
 | EXEC-006 | execution.md | open | - |
 | EXEC-007 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
 | EXEC-008 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs |
+| SOUND-001 | soundness.md | open | - |
+| SOUND-002 | soundness.md | open | - |
+| SOUND-003 | soundness.md | open | - |
+| SOUND-004 | soundness.md | open | - |
+| SOUND-005 | soundness.md | open | - |
+| SOUND-006 | soundness.md | open | - |
+| SOUND-007 | soundness.md | open | - |
+| SOUND-008 | soundness.md | open | - |
+| SOUND-009 | soundness.md | open | - |
+| SOUND-010 | soundness.md | open | - |
+| SOUND-011 | soundness.md | open | - |
+| SOUND-012 | soundness.md | open | - |
+| SOUND-013 | soundness.md | open | - |
+| SOUND-014 | soundness.md | open | - |
 | LANG-001 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::eventgw_target, crates/statur-compiler/tests/diagnostics.rs::id_dup, crates/statur-compiler/tests/diagnostics.rs::attr |
 | LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type |
 | LANG-003 | notation.md | tested | crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/diagram.rs, scripts/diagrams.sh, examples/README.md |
