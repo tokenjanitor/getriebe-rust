@@ -880,3 +880,210 @@ pub mod gateway {
         }
     }
 }
+
+// ---- A net with a scope that a boundary timer cancels ----
+
+/// A scope with two tasks and a timer on its boundary, as the translation of a sub-process with an interrupting
+/// boundary timer lays it out (TRANS-005, TRANS-018): `enter` (0) takes the start token, marks the scope active, starts
+/// task A (its busy token and its effect) and readies task B, and requests the timer; `start_b` (1) starts task B with
+/// its effect. Each task ends on its result (`a_ok` 2, `b_ok` 4) or its failure (`a_failed` 3, `b_failed` 5) in its
+/// done place. `leave` (6) ends the scope normally: it takes the active token and both done tokens and withdraws the
+/// timer. `cancel` (7) is the boundary event: it takes the active token and the timer token and resets every place of
+/// the scope, ordinary ones (ready, busy, done) and the result and failure places of both tasks, so that it closes the
+/// entries of the effects that are still open (NET-010, FIRE-012). Both go on to `exit`, which `end` (8) takes.
+pub mod scope {
+    use super::*;
+
+    pub const START: usize = 0;
+    pub const ACTIVE: usize = 1;
+    pub const READY_B: usize = 2;
+    pub const BUSY_A: usize = 3;
+    pub const BUSY_B: usize = 4;
+    pub const DONE_A: usize = 5;
+    pub const DONE_B: usize = 6;
+    pub const RESULT_A: usize = 7;
+    pub const FAILURE_A: usize = 8;
+    pub const RESULT_B: usize = 9;
+    pub const FAILURE_B: usize = 10;
+    pub const TIMER: usize = 11;
+    pub const EXIT: usize = 12;
+    pub const PLACES: usize = 13;
+
+    pub const ENTER: usize = 0;
+    pub const START_B: usize = 1;
+    pub const A_OK: usize = 2;
+    pub const A_FAILED: usize = 3;
+    pub const B_OK: usize = 4;
+    pub const B_FAILED: usize = 5;
+    pub const LEAVE: usize = 6;
+    pub const CANCEL: usize = 7;
+    pub const END: usize = 8;
+
+    /// The places of the scope: what `cancel` resets.
+    pub const SCOPE: [usize; 9] = [
+        READY_B, BUSY_A, BUSY_B, DONE_A, DONE_B, RESULT_A, FAILURE_A, RESULT_B, FAILURE_B,
+    ];
+
+    /// The duration of the boundary timer.
+    pub const DURATION: u64 = 100;
+
+    /// The attempt limit of both effects.
+    pub const ATTEMPTS: Attempt = 2;
+
+    /// The initial counts: one start token.
+    pub fn counts() -> Vec<usize> {
+        let mut counts = vec![0; PLACES];
+        counts[START] = 1;
+        counts
+    }
+
+    pub fn net() -> Net {
+        let row = |places: &[usize]| {
+            let mut w = vec![0; PLACES];
+            for &p in places {
+                w[p] += 1;
+            }
+            w
+        };
+        let t = |pre: &[usize], post: &[usize], requests: Vec<Request>, withdraw: Vec<usize>| {
+            Transition {
+                pre: row(pre),
+                post: row(post),
+                requests,
+                withdraw,
+            }
+        };
+        let effect = |result, failure| Request::Effect { result, failure };
+        Net::new(
+            PLACES,
+            vec![RESULT_A, FAILURE_A, RESULT_B, FAILURE_B, TIMER],
+            vec![
+                t(
+                    &[START],
+                    &[ACTIVE, BUSY_A, READY_B],
+                    vec![
+                        Request::Timer {
+                            place: TIMER,
+                            duration: DURATION,
+                        },
+                        effect(RESULT_A, FAILURE_A),
+                    ],
+                    vec![],
+                ),
+                t(
+                    &[READY_B],
+                    &[BUSY_B],
+                    vec![effect(RESULT_B, FAILURE_B)],
+                    vec![],
+                ),
+                t(&[BUSY_A, RESULT_A], &[DONE_A], vec![], vec![]),
+                t(&[BUSY_A, FAILURE_A], &[DONE_A], vec![], vec![]),
+                t(&[BUSY_B, RESULT_B], &[DONE_B], vec![], vec![]),
+                t(&[BUSY_B, FAILURE_B], &[DONE_B], vec![], vec![]),
+                t(&[ACTIVE, DONE_A, DONE_B], &[EXIT], vec![], vec![TIMER]),
+                t(&[ACTIVE, TIMER], &[EXIT], vec![], SCOPE.to_vec()),
+                t(&[EXIT], &[], vec![], vec![]),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The description: `enter` writes the note `entered`, and the effect `a` receives it and may write `reply`; the
+    /// effect `b` receives nothing and writes nothing. Each end of a task writes its outcome, `leave` writes `left`,
+    /// and `cancel` sets `cancelled`; nothing undoes what the scope wrote before.
+    pub fn description() -> Description {
+        let mut transitions = vec![TransitionSpec::default(); 9];
+        let effect = |handler: &str, inputs: &[&str], results: &[&str]| EffectSpec {
+            handler: handler.to_string(),
+            attempt_limit: ATTEMPTS,
+            lease_duration: 1000,
+            inputs: own_names(inputs.iter()),
+            results: own_names(results.iter()),
+        };
+        transitions[ENTER].effects = vec![effect("a", &["note"], &["reply"])];
+        transitions[ENTER].data = vec![Assignment::set("note", expr::text("entered"))];
+        transitions[START_B].effects = vec![effect("b", &[], &[])];
+        for (t, outcome) in [
+            (A_OK, "a ok"),
+            (A_FAILED, "a failed"),
+            (B_OK, "b ok"),
+            (B_FAILED, "b failed"),
+            (LEAVE, "left"),
+        ] {
+            transitions[t].data = vec![Assignment::set("outcome", expr::text(outcome))];
+        }
+        transitions[CANCEL].data = vec![Assignment::set("cancelled", expr::boolean(true))];
+        Description {
+            schema: DataSchema::new([
+                ("note".to_string(), Type::Text),
+                ("reply".to_string(), Type::Text),
+                ("outcome".to_string(), Type::Text),
+                ("cancelled".to_string(), Type::Bool),
+            ]),
+            transitions,
+        }
+    }
+
+    /// The process `scope` with one start token.
+    pub fn process() -> Process {
+        Process::from_net("scope", &net(), &counts(), description())
+    }
+
+    /// Deploys the scope.
+    pub fn deploy<S: Store + ?Sized>(store: &mut S) -> ProcessId {
+        store
+            .deploy(&Bundle::of(vec![process()]))
+            .unwrap()
+            .processes[0]
+            .id
+    }
+
+    /// The entries that `enter` creates at version 1: the timer and the effect of task A.
+    pub fn entered(id: InstanceId) -> (OutboxId, OutboxId) {
+        let entry = |index| OutboxId {
+            instance: id,
+            position: 1,
+            index,
+        };
+        (entry(0), entry(1))
+    }
+
+    /// The arguments of a firing of `t` on `instance` with its lowest binding, the writes of the description on its
+    /// data and the effect specs of the description; `None` if `t` is not enabled.
+    pub fn args(instance: &Instance, t: usize) -> Option<FireArgs> {
+        let binding = instance.marking.lowest_binding(&net(), t)?;
+        let description = description();
+        Some(FireArgs {
+            version: instance.version,
+            transition: t,
+            binding,
+            effects: description.effects(t).to_vec(),
+            writes: description.writes(t, &instance.data).unwrap(),
+        })
+    }
+
+    /// Fires `t` on instance `id`, as `args` says, at its current version.
+    pub fn fire<S: Store + ?Sized>(
+        store: &mut S,
+        id: InstanceId,
+        t: usize,
+    ) -> Result<Commit, StoreError> {
+        let instance = store.load(id)?;
+        let args = args(&instance, t).ok_or(StoreError::NotEnabled)?;
+        store.fire(id, &args)
+    }
+
+    /// The result of an effect at `attempt` and `time`; for task A it writes `reply`.
+    pub fn result(entry: OutboxId, attempt: Attempt, time: Timestamp) -> Answer {
+        let a = entry.position == 1;
+        Answer::Result {
+            attempt,
+            time,
+            values: if a {
+                data(&[("reply", Value::Text(format!("reply {}", entry.instance)))])
+            } else {
+                Data::new()
+            },
+        }
+    }
+}

@@ -1,8 +1,10 @@
 //! Differential tests: random sequences of store calls on random nets with random schemas run against the model store
 //! and the SQLite store; after every call both return the same result and hold the same process versions (each as it
-//! was deployed), instances, markings, instance data, journals and outbox entries. A second test injects a commit or
-//! sync error into one accepted write and checks both outcomes after a restart. The same sequences of writes run through the store thread, with and without group
-//! commit, and with a commit or sync error in a full group.
+//! was deployed), instances, markings, instance data, journals and outbox entries. Runs aimed at messages take random
+//! event-based gateways, runs aimed at the cancel of a scope random scopes with a boundary timer. A second test injects
+//! a commit or sync error into one accepted write and checks both outcomes after a restart. The same sequences of
+//! writes run through the store thread, with and without group commit, and with a commit or sync error in a full
+//! group.
 
 mod common;
 
@@ -16,9 +18,9 @@ use statur_store::expr::{self, Assignment, Expr};
 use statur_store::fault::{self, Durability, Fault, Faulty};
 use statur_store::{
     Answer, Bundle, Config, Data, DataSchema, DeploymentId, Domain, EffectSpec, EntryKind,
-    EntryState, FireArgs, InboxKind, InstanceId, Limits, Message, ModelStore, OutboxEntry,
-    OutboxId, Process, ProcessId, Profile, SqliteStore, Store, StoreError, StoreThread, Type,
-    Value, Variable, Write,
+    EntryState, FireArgs, InboxKind, Instance, InstanceId, Limits, Message, ModelStore,
+    OutboxEntry, OutboxId, Outcome, Process, ProcessId, Profile, SqliteStore, Store, StoreError,
+    StoreThread, Type, Value, Variable, Write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
@@ -317,6 +319,9 @@ struct Template {
     inbox: Option<BTreeMap<usize, InboxKind>>,
     /// Whether the run aims at messages and resets (see `random_net`): it sends messages more often.
     focus: bool,
+    /// A transition that a valid random firing takes in half the cases where it is enabled: the cancel of a scope,
+    /// so that it often comes before the ends of the tasks it races with.
+    prefer: Option<usize>,
 }
 
 impl Template {
@@ -511,6 +516,7 @@ fn random_net(rng: &mut Rng) -> Template {
         },
         inbox: Some(kinds),
         focus: false,
+        prefer: None,
     }
 }
 
@@ -603,6 +609,154 @@ fn gateway_net(rng: &mut Rng) -> Template {
         },
         inbox: Some(kinds),
         focus: true,
+        prefer: None,
+    }
+}
+
+/// A random scope with a boundary timer (NET-010, FIRE-012, TRANS-005), for runs aimed at the cancel of a scope.
+/// Places: `start` (0), `active` (1), `exit` (2), the timer place (3), then per task a ready place (for a task that starts
+/// later), a busy place, a done place, and its result and failure places. `enter` (0) takes the start token, marks the
+/// scope active, starts some of one to three tasks (their busy tokens and effects) and readies the others, and requests
+/// the timer. A task that starts later has a transition of its own that requests its effect; each task ends on its
+/// result or its failure. `leave` takes the active token and every done token and withdraws the timer; `cancel` takes
+/// the active token and the timer token and resets every place of the scope, ordinary ones and the result and failure
+/// places, in random order, now and then all but one of them; `end` takes the exit token. The schema is random; the
+/// transitions have no guard and no data function.
+fn scope_net(rng: &mut Rng) -> Template {
+    const START: usize = 0;
+    const ACTIVE: usize = 1;
+    const EXIT: usize = 2;
+    const TIMER: usize = 3;
+    let schema = random_schema(rng);
+    let tasks = 1 + rng.index(3);
+    // Per task: ready place (if it starts later), busy, done, result, failure.
+    let mut next = 4;
+    let mut place = || {
+        next += 1;
+        next - 1
+    };
+    let layout: Vec<(Option<usize>, usize, usize, usize, usize)> = (0..tasks)
+        .map(|i| {
+            let ready = (i > 0 && rng.chance(60)).then(&mut place);
+            (ready, place(), place(), place(), place())
+        })
+        .collect();
+    let places = next;
+    let row = |arcs: &[usize]| {
+        let mut w = vec![0; places];
+        for &p in arcs {
+            w[p] += 1;
+        }
+        w
+    };
+    let effect = |i: usize, rng: &mut Rng| {
+        let (inputs, results) = some_aliases(rng, &schema);
+        EffectSpec {
+            handler: format!("h{i}"),
+            attempt_limit: 1 + rng.index(3) as u32,
+            lease_duration: rng.below(1000),
+            inputs,
+            results,
+        }
+    };
+    let mut transitions = Vec::new();
+    let mut specs = Vec::new();
+    // enter
+    let mut post = vec![ACTIVE];
+    let mut requests = vec![Request::Timer {
+        place: TIMER,
+        duration: rng.below(100),
+    }];
+    let mut effects = Vec::new();
+    for (i, &(ready, busy, _, result, failure)) in layout.iter().enumerate() {
+        match ready {
+            Some(r) => post.push(r),
+            None => {
+                post.push(busy);
+                requests.push(Request::Effect { result, failure });
+                effects.push(effect(i, rng));
+            }
+        }
+    }
+    transitions.push(Transition {
+        pre: row(&[START]),
+        post: row(&post),
+        requests,
+        withdraw: vec![],
+    });
+    specs.push(TransitionSpec {
+        effects,
+        ..TransitionSpec::default()
+    });
+    for (i, &(ready, busy, done, result, failure)) in layout.iter().enumerate() {
+        if let Some(r) = ready {
+            transitions.push(Transition {
+                pre: row(&[r]),
+                post: row(&[busy]),
+                requests: vec![Request::Effect { result, failure }],
+                withdraw: vec![],
+            });
+            specs.push(TransitionSpec {
+                effects: vec![effect(i, rng)],
+                ..TransitionSpec::default()
+            });
+        }
+        for answer in [result, failure] {
+            transitions.push(Transition {
+                pre: row(&[busy, answer]),
+                post: row(&[done]),
+                requests: vec![],
+                withdraw: vec![],
+            });
+            specs.push(TransitionSpec::default());
+        }
+    }
+    let dones: Vec<usize> = layout.iter().map(|l| l.2).collect();
+    transitions.push(Transition {
+        pre: row(&[&[ACTIVE][..], &dones].concat()),
+        post: row(&[EXIT]),
+        requests: vec![],
+        withdraw: vec![TIMER],
+    });
+    let mut scope: Vec<usize> = layout
+        .iter()
+        .flat_map(|&(ready, busy, done, result, failure)| {
+            ready.into_iter().chain([busy, done, result, failure])
+        })
+        .collect();
+    rng.shuffle(&mut scope);
+    if rng.chance(15) {
+        scope.pop();
+    }
+    let cancel = transitions.len();
+    transitions.push(Transition {
+        pre: row(&[ACTIVE, TIMER]),
+        post: row(&[EXIT]),
+        requests: vec![],
+        withdraw: scope,
+    });
+    transitions.push(Transition {
+        pre: row(&[EXIT]),
+        post: row(&[]),
+        requests: vec![],
+        withdraw: vec![],
+    });
+    specs.resize(transitions.len(), TransitionSpec::default());
+    let mut kinds = BTreeMap::from([(TIMER, InboxKind::Timer)]);
+    for &(_, _, _, result, failure) in &layout {
+        kinds.insert(result, InboxKind::Result);
+        kinds.insert(failure, InboxKind::Failure);
+    }
+    let inbox: Vec<usize> = kinds.keys().copied().collect();
+    Template {
+        net: Net::new(places, inbox, transitions).unwrap(),
+        description: Description {
+            schema,
+            transitions: specs,
+        },
+        inbox: Some(kinds),
+        focus: true,
+        prefer: Some(cancel),
     }
 }
 
@@ -844,6 +998,17 @@ fn outcome_name(r: &Result<String, StoreError>) -> String {
     }
 }
 
+/// The instance of a firing, lease or answer and its outbox before the call, for the coverage of resets; `None` for
+/// another call or an instance that does not exist.
+fn before_reset(call: &Call, model: &mut ModelStore) -> Option<(Instance, Vec<OutboxEntry>)> {
+    let id = match call {
+        Call::Fire { id, .. } => *id,
+        Call::Lease { entry, .. } | Call::Answer { entry, .. } => entry.instance,
+        _ => return None,
+    };
+    Some((model.load(id).ok()?, model.outbox(id).ok()?))
+}
+
 /// An instance id: mostly an existing one, sometimes one that does not exist.
 fn some_instance(rng: &mut Rng, ids: &[InstanceId]) -> InstanceId {
     if ids.is_empty() || rng.chance(5) {
@@ -923,12 +1088,12 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
     if versions.is_empty() || roll < 2 {
         // Now and then an empty initial marking, whose instances may start complete (FIRE-008).
         let empty = rng.chance(if template.focus { 15 } else { 5 });
-        // On the gateway, one or two start tokens and now and then a token in an inbox place.
+        // On a gateway or a scope, one or two start tokens and now and then a token in an inbox place.
         let counts: Vec<usize> = (0..net.places())
             .map(|p| match (empty, template.focus, p) {
                 (true, _, _) => 0,
                 (false, true, 0) => 1 + usize::from(rng.chance(20)),
-                (false, true, 2..=5) => usize::from(rng.chance(5)),
+                (false, true, p) if net.is_inbox(p) => usize::from(rng.chance(5)),
                 (false, true, _) => 0,
                 (false, false, _) => rng.index(4),
             })
@@ -983,7 +1148,7 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
             let id = some_instance(rng, &ids);
             return random_step(net, description, model, id);
         }
-        return random_fire(rng, net, description, model, &ids);
+        return random_fire(rng, net, description, model, &ids, template.prefer);
     }
     let messages = template.messages();
     // A message, mostly of a name of the net, with an id of a small set so that some are duplicates (STORE-012), now
@@ -1134,13 +1299,15 @@ fn random_step(
 /// A random firing: mostly valid, sometimes with a stale version, an unknown transition, a spoiled binding or wrong
 /// effect specs. On a described net its writes are those of the data function (EXEC-003); a transition whose guard
 /// does not hold or that cannot be evaluated is given a binding that enables nothing, so that only firings of the
-/// description commit, and the writes of a data function that cannot be evaluated are empty.
+/// description commit, and the writes of a data function that cannot be evaluated are empty. A valid firing takes
+/// `prefer` in half the cases where it is enabled.
 fn random_fire(
     rng: &mut Rng,
     net: &Net,
     description: &Description,
     model: &mut ModelStore,
     ids: &[InstanceId],
+    prefer: Option<usize>,
 ) -> Call {
     let id = some_instance(rng, ids);
     let Ok(instance) = model.load(id) else {
@@ -1181,7 +1348,10 @@ fn random_fire(
         _ => match enabled.as_slice() {
             [] => (rng.index(net.transition_count()), empty()),
             ts => {
-                let t = ts[rng.index(ts.len())];
+                let t = match prefer {
+                    Some(p) if ts.contains(&p) && rng.chance(50) => p,
+                    _ => ts[rng.index(ts.len())],
+                };
                 (t, random_binding(rng, net, m, t).unwrap())
             }
         },
@@ -1361,6 +1531,70 @@ impl Coverage {
         }
     }
 
+    /// The outcomes of a firing that resets places, and of a late write to an entry such a firing closed (FIRE-012,
+    /// STORE-010): `cancel` with `Ok:running` for a firing that closed an effect entry with an attempt under lease,
+    /// `Ok:ordinary` for one that removed a token from an ordinary place, `Ok:result kept` for one that removed the
+    /// result token of an effect whose entry keeps its outcome `result`; `late` with the outcome of a lease or an
+    /// answer to an entry closed `withdrawn`. `before` is the instance of the call and its outbox before the call.
+    fn add_reset(
+        &mut self,
+        net: &Net,
+        call: &Call,
+        before: Option<(Instance, Vec<OutboxEntry>)>,
+        model: &mut ModelStore,
+        r: &Result<String, StoreError>,
+    ) {
+        let Some((instance, outbox)) = before else {
+            return;
+        };
+        let mut add = |label: &'static str, outcome: &str| {
+            *self.0.entry((label, outcome.to_string())).or_insert(0) += 1;
+        };
+        match call {
+            Call::Fire { id, fire } if r.is_ok() => {
+                let after = model.outbox(*id).unwrap();
+                let withdrawn = |e: &OutboxEntry| {
+                    after
+                        .iter()
+                        .any(|a| a.id == e.id && a.state == EntryState::Closed(Outcome::Withdrawn))
+                };
+                if outbox.iter().any(|e| {
+                    e.state == EntryState::Open
+                        && withdrawn(e)
+                        && matches!(&e.kind, EntryKind::Effect(x) if x.attempt > 0)
+                }) {
+                    add("cancel", "Ok:running");
+                }
+                let reset = &net.transitions()[fire.transition].withdraw;
+                let consumed: BTreeSet<u64> =
+                    fire.binding.consumed.iter().flatten().copied().collect();
+                for k in instance.marking.token_slice() {
+                    if !reset.contains(&k.place) || consumed.contains(&k.id) {
+                        continue;
+                    }
+                    if !net.is_inbox(k.place) {
+                        add("cancel", "Ok:ordinary");
+                    } else if let Some((_, entry)) =
+                        instance.answers.iter().find(|(t, _)| *t == k.id)
+                        && after.iter().any(|a| {
+                            a.id == *entry && a.state == EntryState::Closed(Outcome::Result)
+                        })
+                    {
+                        add("cancel", "Ok:result kept");
+                    }
+                }
+            }
+            Call::Lease { entry, .. } | Call::Answer { entry, .. }
+                if outbox.iter().any(|e| {
+                    e.id == *entry && e.state == EntryState::Closed(Outcome::Withdrawn)
+                }) =>
+            {
+                add("late", &outcome_name(r));
+            }
+            _ => {}
+        }
+    }
+
     /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer, and the
     /// outcome `Data` for every kind of data error.
     fn count(&self, label: &str, outcome: &str) -> usize {
@@ -1454,17 +1688,45 @@ const MUST_COVER_MESSAGES: [(&str, &str); 11] = [
     ("complete", "Ok:message left"),
 ];
 
-/// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets; with `focus`,
-/// random event-based gateways.
-fn net_of_run(rng: &mut Rng, n: usize, example_first: bool, focus: bool) -> Template {
-    if focus {
+/// What the nets of a run aim at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aim {
+    /// Random nets (`random_net`).
+    General,
+    /// Messages and resets, on event-based gateways (`gateway_net`).
+    Messages,
+    /// The cancel of a scope (`scope_net`).
+    Scopes,
+}
+
+/// What a run on scopes (`scope_net`) must have exercised: cancels that close an effect under lease, remove tokens of
+/// ordinary places and the result token of an effect that keeps its outcome; late leases and answers to entries a
+/// cancel closed, refused; firings that close what they withdraw, stale firings, results and completions.
+const MUST_COVER_SCOPES: [(&str, &str); 8] = [
+    ("cancel", "Ok:running"),
+    ("cancel", "Ok:ordinary"),
+    ("cancel", "Ok:result kept"),
+    ("late", "EntryClosed"),
+    ("withdraw", "Ok"),
+    ("fire", "Stale"),
+    ("result", "Ok"),
+    ("fire", "Ok:completed"),
+];
+
+/// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets; aimed at messages,
+/// random event-based gateways; aimed at scopes, random scopes.
+fn net_of_run(rng: &mut Rng, n: usize, example_first: bool, aim: Aim) -> Template {
+    if aim == Aim::Messages {
         gateway_net(rng)
+    } else if aim == Aim::Scopes {
+        scope_net(rng)
     } else if n == 0 && example_first {
         Template {
             net: example::net(),
             description: Description::default(),
             inbox: None,
             focus: false,
+            prefer: None,
         }
     } else {
         random_net(rng)
@@ -1474,28 +1736,28 @@ fn net_of_run(rng: &mut Rng, n: usize, example_first: bool, focus: bool) -> Temp
 /// How many times its `nets` nets a run of the gate may take to exercise every outcome in `MUST_COVER`.
 const COVER_WITHIN: usize = 4;
 
-/// `nets` runs of `calls` random calls on both stores, on nets aimed at messages and resets with `focus`. With `gate`,
-/// the run goes on after `nets` nets until it has exercised every outcome in `MUST_COVER` (`MUST_COVER_MESSAGES` with
-/// `focus`), and fails if it has not within `COVER_WITHIN` times `nets` nets: a few outcomes need a net with effects
-/// and instance data and come from only a few nets, so that a seed can miss them in the first nets, but a generator
-/// that cannot reach an outcome still fails. Returns the number of nets.
+/// `nets` runs of `calls` random calls on both stores, on nets with the aim `aim`. With `gate`, the run goes on after
+/// `nets` nets until it has exercised every outcome in `MUST_COVER` (`MUST_COVER_MESSAGES` aimed at messages,
+/// `MUST_COVER_SCOPES` aimed at scopes), and fails if it has not within `COVER_WITHIN` times `nets` nets: a few
+/// outcomes need a net with effects and instance data and come from only a few nets, so that a seed can miss them in
+/// the first nets, but a generator that cannot reach an outcome still fails. Returns the number of nets.
 fn differential(
     test: &str,
     mut rng: Rng,
     profile: Profile,
     (nets, calls): (usize, usize),
     gate: bool,
-    focus: bool,
+    aim: Aim,
 ) -> usize {
-    let must: &[(&str, &str)] = if focus {
-        &MUST_COVER_MESSAGES
-    } else {
-        &MUST_COVER
+    let must: &[(&str, &str)] = match aim {
+        Aim::General => &MUST_COVER,
+        Aim::Messages => &MUST_COVER_MESSAGES,
+        Aim::Scopes => &MUST_COVER_SCOPES,
     };
     let mut coverage = Coverage::default();
     let mut n = 0;
     while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing(must).is_empty()) {
-        let template = net_of_run(&mut rng, n, profile == Profile::Dev, focus);
+        let template = net_of_run(&mut rng, n, profile == Profile::Dev, aim);
         let scratch = Scratch::new(test);
         let mut model = ModelStore::new();
         let mut sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
@@ -1507,11 +1769,15 @@ fn differential(
                 sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
             }
             let call = random_call(&mut rng, &template, &mut model);
+            let before = (aim == Aim::Scopes).then(|| before_reset(&call, &mut model));
             let expected = apply(&call, &template, &mut model);
             let actual = apply(&call, &template, &mut sqlite);
             let context = format!("net {n} call {c} ({call:?})");
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
+            if let Some(before) = before {
+                coverage.add_reset(&template.net, &call, before, &mut model, &expected);
+            }
             // FIRE-008, EXEC-007: a completion that leaves a message token.
             if let Call::Fire { id, .. } = &call
                 && outcome_name(&expected) == "Ok:completed"
@@ -1559,7 +1825,7 @@ fn sqlite_store_agrees_with_the_model_store() {
         Profile::Dev,
         (40, 80),
         true,
-        false,
+        Aim::General,
     );
 }
 
@@ -1580,7 +1846,27 @@ fn sqlite_store_agrees_with_the_model_store_on_messages_and_resets() {
         Profile::Dev,
         (12, 80),
         true,
+        Aim::Messages,
+    );
+}
+
+// NET-010, FIRE-002, FIRE-012, EXEC-004, STORE-003, STORE-009, STORE-010, FIRE-008, CONC-011: on random scopes with
+// a boundary timer, whose cancel resets ordinary places and the result and failure places of its tasks, the SQLite
+// store behaves exactly like the model store, and after every call the journal of every instance replays through the
+// reference stepper to the stored state (`driver::check_stored`): cancels that remove the tokens of the scope and
+// close the entries of effects still open, also under lease, and leave a result that came first with its outcome;
+// cancels that race with results, timer tokens and the ends of tasks in any order; late leases and answers to the
+// closed entries, refused alike. The run must exercise every outcome in `MUST_COVER_SCOPES`.
+#[test]
+fn sqlite_store_agrees_with_the_model_store_on_cancels() {
+    let test = "sqlite_store_agrees_with_the_model_store_on_cancels";
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (6, 120),
         true,
+        Aim::Scopes,
     );
 }
 
@@ -1594,7 +1880,7 @@ fn sqlite_store_agrees_with_the_model_store_durably() {
         Profile::Durable,
         (2, 30),
         false,
-        false,
+        Aim::General,
     );
 }
 
@@ -1609,7 +1895,7 @@ fn sqlite_store_agrees_with_the_model_store_long() {
         Profile::Dev,
         (300, 200),
         true,
-        false,
+        Aim::General,
     );
     let test = "sqlite_store_agrees_with_the_model_store_on_messages_and_resets_long";
     differential(
@@ -1618,7 +1904,16 @@ fn sqlite_store_agrees_with_the_model_store_long() {
         Profile::Dev,
         (100, 200),
         true,
+        Aim::Messages,
+    );
+    let test = "sqlite_store_agrees_with_the_model_store_on_cancels_long";
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (100, 200),
         true,
+        Aim::Scopes,
     );
 }
 
@@ -1630,7 +1925,14 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
     let seed = 112;
-    let nets = differential(test, Rng::new(seed), Profile::Dev, (40, 80), true, false);
+    let nets = differential(
+        test,
+        Rng::new(seed),
+        Profile::Dev,
+        (40, 80),
+        true,
+        Aim::General,
+    );
     assert!(nets > 40, "seed {seed} was covered within 40 nets");
 }
 
@@ -1815,7 +2117,12 @@ struct Run {
 
 impl Run {
     fn new(rng: &mut Rng, n: usize, count: usize) -> Run {
-        let template = net_of_run(rng, n, true, n % 3 == 2);
+        let aim = if n % 3 == 2 {
+            Aim::Messages
+        } else {
+            Aim::General
+        };
+        let template = net_of_run(rng, n, true, aim);
         let mut model = ModelStore::new();
         let mut w = Run {
             template,
