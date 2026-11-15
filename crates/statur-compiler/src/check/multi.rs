@@ -277,6 +277,22 @@ impl Checker<'_> {
             let Some(&q) = self.by_id.get(target.as_str()) else {
                 continue;
             };
+            // A called body shares `index` and `count` with the copy, so nothing in it writes them (DATA-008).
+            if n.id == m.id {
+                let mut writers: Vec<&Node> = super::nodes_of(&q.body)
+                    .into_iter()
+                    .filter(|w| w.words("out").iter().any(|v| v == "index" || v == "count"))
+                    .collect();
+                writers.dedup_by(|a, b| a.id == b.id);
+                for w in writers {
+                    let message = format!(
+                        "`{}` in process `{target}` writes `index` or `count`, which `{}` shares with its copies.",
+                        w.id, n.id
+                    );
+                    let hint = "The copy gives `index` and `count`; write the result into another variable.";
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
             let k_max = i64::from(spec.copies);
             for (name, lo, hi) in [("index", 1, k_max), ("count", k_max, k_max)] {
                 let given = n.words("in").iter().any(|v| v == name);

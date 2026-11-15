@@ -677,6 +677,30 @@ fn a_called_body_shares_index_and_count_with_its_copy() {
     for k in 1..=3 {
         assert_eq!(i.data[&format!("c.{k}.r")], Value::Int(k));
     }
+    // the count of the copy is not declared again under the copy
+    let process = bundle(&[("a.statur", caller), ("b.statur", callee)])
+        .processes
+        .remove(0);
+    assert!(
+        !process
+            .description
+            .schema
+            .variables
+            .contains_key("c.1.count")
+    );
+    assert!(
+        process
+            .description
+            .schema
+            .variables
+            .contains_key("c.1.index")
+    );
+    // nothing in the called body writes them
+    let writes = callee.replace("out=r", "out=r,count");
+    assert_eq!(
+        codes(&[("a.statur", caller), ("b.statur", &writes)]),
+        [Code::Attr]
+    );
     // a range that does not hold the count is refused
     let narrow = callee.replace("data count: int[1..3]", "data count: int[1..2]");
     assert_eq!(
@@ -700,7 +724,7 @@ fn a_nested_result_read_plainly_is_multi_out() {
     assert!(!schema.contains_key("m.1.x"));
 }
 
-// DATA-009: inside a copy, two names in the model that mean one variable of the copy are refused, since a variable has
+// DATA-009, LANG-019: inside a copy, two names in the model that mean one variable of the copy are refused, since a variable has
 // one alias and the aliases of a request differ.
 #[test]
 fn two_names_of_one_copy_variable_are_refused() {

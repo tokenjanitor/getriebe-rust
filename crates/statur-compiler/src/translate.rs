@@ -381,8 +381,16 @@ impl<'a> Builder<'a> {
     }
 
     /// Declares the variables of the process of `sc` and of its copies (DATA-008) under the prefix of its variables.
+    /// A variable that means one of the copy around the scope (the `count` of a called body is `m.count`) is not
+    /// declared again.
     fn declare(&mut self, sc: &Scope) {
-        for d in sc.process.data.iter().chain(&multi::copy_vars(sc.process)) {
+        for d in &sc.process.data {
+            let name = format!("{}{}", sc.vars, d.name);
+            if sc.var(&d.name) == name {
+                self.declare_one(&name, d);
+            }
+        }
+        for d in &multi::copy_vars(sc.process) {
             self.declare_one(&format!("{}{}", sc.vars, d.name), d);
         }
     }
