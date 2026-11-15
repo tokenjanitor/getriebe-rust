@@ -7,9 +7,9 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
 them. The introductory examples (approval, parallel work, waiting) and the first two main examples are compiled from
-their files and run on the engine. The drafts are the third main example, which needs a multi-instance node and a
-partial join, and the collaboration of an order and its payment in `intro/`, which needs messages between instances
-and has two files, `ordering.statur` and `payment.statur`.
+their files and run on the engine; the third and the fourth main examples pass the checks but have no tests on the
+engine yet. The only drafts are the collaboration of an order and its payment in `intro/`, which needs messages
+between instances and has two files, `ordering.statur` and `payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling

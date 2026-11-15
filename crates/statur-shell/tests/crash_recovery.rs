@@ -52,6 +52,7 @@ const ORDER: Scenario = Scenario {
     answer,
     next,
     shifted: &[],
+    max_shift: 0,
     child: "crash_recovery_child",
 };
 

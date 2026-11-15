@@ -74,11 +74,13 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   `mbt::actionTaken`; the model-based tests infer every step from the change of state. `models/quint/traces.sh`
   drops the empty last state of a run whose last step must fail.
 - **Crash tests slow each other down.** Every crash point of the harness in `crates/statur-shell/tests/crash` syncs its
-  log; a child run of main example 2 (108 points) takes about 0.3 s alone and several times that while another crash
-  test runs. Measure the time of a crash test on its own.
-- **The `Example` helper of the shell tests counts a dropped report as the end of an attempt.** After a cancel closes an
-  entry, the report of its last attempt is `Dropped`, not `Accepted`; `Example::settle` then no longer counts it as
-  with its handler. A dropped report of an earlier attempt leaves the current one counted.
+  log; a child run of main example 2 (108 points) takes about half a second alone and several times that while
+  another crash test runs. Measure the time of a crash test on its own.
+- **The `Example` helper of the shell tests counts a dropped report as the end of an attempt.** A report that comes
+  after a cancel has closed its entry is `Dropped`, not `Accepted`; `Example::settle` then no longer counts the attempt
+  as with its handler, and a dropped report of an earlier attempt leaves the current one counted. A report whose write
+  is under way when the cancel commits ends with no notice at all (the effect worker has let go of the entry), and
+  `settle` waits for it until it panics: let a held handler report only after the cancel has committed.
 - **A file restored with an older modification time leaves the build stale.** Putting a file back with `mv` (as when a
   mutant is undone) restores the time of the copy, which is older than the last build, so cargo runs the mutant
   again. `touch` the file after restoring it.

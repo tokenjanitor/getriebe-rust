@@ -82,8 +82,10 @@ pub struct Scenario {
     pub next: fn(&Process, &Instance, &[OutboxEntry]) -> Option<Timestamp>,
     /// The timer places whose deadlines follow the time of an effect's answer, which a crash shifts (the next attempt
     /// comes after the lease of the killed one has expired): their deadlines and token times are left out of the
-    /// comparison with the reference, like the times of the effect tokens.
+    /// comparison with the reference, like the times of the effect tokens, and only checked to be no earlier than
+    /// those of the reference and at most `max_shift` later.
     pub shifted: &'static [&'static str],
+    pub max_shift: Timestamp,
     /// The name of the ignored child test of the binary, which calls [`child`].
     pub child: &'static str,
 }
@@ -731,7 +733,8 @@ fn seen(dir: &Path) -> Seen {
 /// Reads the end state of the run in `dir` and checks what holds for every run: the order is complete, its journal
 /// replays to its marking and data (FIRE-004, DATA-004), every outbox entry is closed, and every effect reached the
 /// receiver, under its effect id, within its attempt limit, and was carried out exactly once (FIRE-006, FIRE-007).
-fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> End {
+/// Returns it with the deadlines of the timers of shifted places, in the order of the outbox.
+fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> (End, Vec<Timestamp>) {
     let mut store = SqliteStore::open(&dir.join("statur.db"), profile).unwrap();
     assert_eq!(store.instances().unwrap(), vec![ORDER]);
     driver::check(&mut store, ORDER).unwrap();
@@ -758,6 +761,7 @@ fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> End {
         .collect();
     let seen = seen(dir);
     let mut effects = BTreeSet::new();
+    let mut deadlines = Vec::new();
     let outbox = store
         .outbox(ORDER)
         .unwrap()
@@ -767,6 +771,7 @@ fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> End {
             if let EntryKind::Timer { place, deadline } = &mut e.kind
                 && shifting.contains(place)
             {
+                deadlines.push(*deadline);
                 *deadline = 0;
             }
             if let EntryKind::Effect(effect) = &mut e.kind {
@@ -797,11 +802,12 @@ fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> End {
         called, effects,
         "the receiver was called for unknown effects"
     );
-    End {
+    let end = End {
         order,
         journal,
         outbox,
-    }
+    };
+    (end, deadlines)
 }
 
 /// The runs of one test: a reference without a crash, then runs with crashes, each in a fresh copy of the state.
@@ -812,6 +818,9 @@ pub struct Runs {
     /// The crash points of the reference run.
     pub points: Vec<String>,
     pub reference: End,
+    /// The deadlines of the timers of shifted places in the reference, and how much later they may be after a crash.
+    deadlines: Vec<Timestamp>,
+    max_shift: Timestamp,
     /// The places whose token times a crash may shift.
     shifting: BTreeSet<usize>,
     pub runs: usize,
@@ -827,13 +836,15 @@ impl Runs {
         let log = scratch.path().join("reference.log");
         let shifting = shifting_places(&scenario.compiled(), scenario.shifted);
         let run = run_child(scenario.child, &dir, &log, None, name);
-        let reference = end(&dir, profile(name), &shifting);
+        let (reference, deadlines) = end(&dir, profile(name), &shifting);
         Runs {
             scratch,
             child: scenario.child,
             profile: name,
             points: run.points,
             reference,
+            deadlines,
+            max_shift: scenario.max_shift,
             shifting,
             runs: 1,
             children: 1,
@@ -872,10 +883,22 @@ impl Runs {
     fn recover(&mut self, dir: &Path, log: &Path, what: &str) -> Vec<String> {
         let run = self.child(dir, log, None);
         assert!(!run.killed);
-        let end = end(dir, profile(self.profile), &self.shifting);
+        let (end, deadlines) = end(dir, profile(self.profile), &self.shifting);
         assert_eq!(
             end, self.reference,
             "the end after {what} differs from the reference"
+        );
+        let shifts: Vec<Option<Timestamp>> = deadlines
+            .iter()
+            .zip(&self.deadlines)
+            .map(|(&run, &reference)| run.checked_sub(reference))
+            .collect();
+        assert!(
+            shifts
+                .iter()
+                .all(|s| s.is_some_and(|s| s <= self.max_shift)),
+            "the shifted deadlines after {what} moved by {shifts:?}, more than {}",
+            self.max_shift
         );
         run.points
     }

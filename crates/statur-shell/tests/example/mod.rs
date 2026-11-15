@@ -74,8 +74,9 @@ pub fn accepted(delivery: Delivery) {
 enum Attempt {
     /// An attempt is with its handler, or its failure has been told and the next attempt or the failure token follows.
     Busy,
-    /// The result or the failure token is written, or the report of the last attempt handed out was dropped, as after
-    /// a reset closed the entry (FIRE-012).
+    /// The result or the failure token is written, or the report of the last attempt handed out was dropped, as when it
+    /// comes after a reset closed the entry (FIRE-012). A report whose write is under way when the reset commits is
+    /// told by no notice, so a test lets a held handler report only after the cancel.
     Done,
 }
 
