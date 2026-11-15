@@ -11,7 +11,7 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 | `crates/statur-core` | net core: pure, synchronous, verified with Verus |
 | `crates/statur-store` | store: embedded SQLite store with its store thread, and in-memory model store |
 | `crates/statur-shell` | shell: state machine with scheduler, ready hints and firing protocol, driven by threads |
-| `crates/statur-compiler` | compiler: reads the text notation into process graphs and checks them; binary `staturc` |
+| `crates/statur-compiler` | compiler: reads the text notation into process graphs, checks them and draws them as Mermaid diagrams; binary `staturc` |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
 | `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |
@@ -40,6 +40,7 @@ Commands, run from any directory. The stages and their rules are described in [d
 | `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
 | `scripts/trusted.sh` | lists the trusted shortcuts of the net core | |
+| `scripts/diagrams.sh` | writes the diagrams of the example files into `examples/README.md`; `--check` only compares | |
 | `scripts/bench.sh` | reference benchmark ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
 
 Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run in S2, or by hand with

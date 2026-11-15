@@ -9,7 +9,7 @@ whoever operates the repository; the repository holds no schedule.
 |---|---|---|---|---|---|
 | S0 | `scripts/s0.sh` | quick feedback while working | the commit | 30 s | before every commit |
 | S1 | `scripts/s1.sh` | keeps `main` correct | the merge | 5 min | before asking for a merge; on a hosted runner after every merge |
-| S2 | `scripts/s2.sh` | checks that are too slow for S1 | nothing | 1 h | every night, also when `main` has not changed |
+| S2 | `scripts/s2.sh` | checks that are too slow or too new for S1 | nothing | 1 h | every night, also when `main` has not changed |
 | S2 weekly | `scripts/s2.sh --weekly` | exhaustive model checking | nothing | 3 h | once a week, instead of that night's S2 |
 | S3 | `scripts/s3.sh` | data for a checkpoint decision | nothing | 15 min | at the end of a milestone, before a tool upgrade, every quarter, and when S2 reports an exit criterion |
 
@@ -68,6 +68,7 @@ the exit code is 1 if anything did.
 | `verify-fresh` | 2 min | verification of `statur-core` and `vstd` from nothing, in `target/s2-verify` |
 | `verify-seeds` | 5 min | verification of `statur-core` again with solver seeds 1 to 5 (`--seeds <n>`); a failure where the default seed passed is an unstable proof |
 | `trusted` | 10 s | counts the trusted shortcuts of the net core (`scripts/trusted.sh`) |
+| `diagrams` | 30 s | the diagrams in `examples/README.md` match the example files (`scripts/diagrams.sh --check`) |
 | `slow-tests` | 10 min | `cargo test --release -- --ignored`: the long crash and differential tests |
 | `quint-quick` | 2 min | `models/quint/check.sh quick` |
 | `quint-apalache` | 10 min | bounded model checking with Apalache |

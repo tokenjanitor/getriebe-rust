@@ -90,6 +90,7 @@ else
   step --budget 300 verify-seeds verify_seeds
 fi
 step --budget 10 trusted count_trusted
+step --budget 30 diagrams scripts/diagrams.sh --check
 step --budget 600 slow-tests cargo test --workspace --release --quiet -- --ignored
 step --budget 120 quint-quick quint ./check.sh quick
 step --budget 600 quint-apalache quint ./check.sh apalache

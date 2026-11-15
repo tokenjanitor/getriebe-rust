@@ -1,14 +1,17 @@
 //! Compiler of Statur, front end: reads process models in the text notation (`docs/spec/notation.md`) into process
-//! graphs (LANG-010) and checks them, reporting every problem it finds as a diagnostic (LANG-007). The library does
-//! no input and output: sources come in as strings, and the binary `staturc` reads the files.
+//! graphs (LANG-010) and checks them, reporting every problem it finds as a diagnostic (LANG-007), and draws them as
+//! diagrams (LANG-003). The library does no input and output: sources come in as strings, and the binary `staturc`
+//! reads the files.
 //!
 //! - `graph`: the process graph, independent of the syntax, and its writer back to the notation;
 //! - `expr`: the expression language of conditions (DATA-006) and its type check (LANG-002);
 //! - `parse`: the reader of the text notation;
 //! - `check`: the checks on the graphs of a bundle;
-//! - `diag`: diagnostics and their codes.
+//! - `diag`: diagnostics and their codes;
+//! - `diagram`: Mermaid flowcharts of process graphs.
 
 pub mod diag;
+pub mod diagram;
 pub mod expr;
 pub mod graph;
 
