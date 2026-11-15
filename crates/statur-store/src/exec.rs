@@ -6,9 +6,10 @@
 //! accepted, and whether it is complete. The steps are the creation (EXEC-008, [`State::create`]), a firing
 //! (EXEC-003, EXEC-004), an answer (EXEC-005) and a message (EXEC-006), each with the time and values it carries
 //! ([`Step`], [`step`]). A firing resets the places its transition names (NET-010) and closes the entries that answer
-//! into them with the outcome `withdrawn` (FIRE-012). The completion is part of the step that leaves an instance
-//! complete (EXEC-007); tokens in message places do not keep it from completing. A step that is not possible returns
-//! the reason ([`Refusal`]) and changes nothing.
+//! into them with the outcome `withdrawn` (FIRE-012); the cancel of a scope is such a firing, whose reset places are
+//! the places of the scope, ordinary ones among them (EXEC-004). The completion is part of the step that leaves an
+//! instance complete (EXEC-007); tokens in message places do not keep it from completing. A step that is not possible
+//! returns the reason ([`Refusal`]) and changes nothing.
 //!
 //! The model store keeps its instances as such states and runs its writes through [`State::create`],
 //! [`State::fire`], [`State::answer`] and [`State::message`], with the writes and effect specs its caller computed; it
