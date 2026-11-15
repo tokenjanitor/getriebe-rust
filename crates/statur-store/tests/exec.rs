@@ -1,14 +1,22 @@
-//! The reference stepper (`exec`), step by step: the creation, a firing with its guard, data function and requests, an
-//! answer, and the completion, each with the reasons why a step is not possible. A refused step changes nothing.
+//! The reference stepper (`exec`), step by step: the creation, a firing with its guard, data function, requests and
+//! withdraw, an answer, a message, and the completion, each with the reasons why a step is not possible. A refused
+//! step changes nothing.
 
+mod common;
+
+use common::gateway;
 use statur_core::net::{Binding, Net, Request, Transition};
 use statur_store::driver::{Description, TransitionSpec};
-use statur_store::exec::{self, Change, Kind, Refusal, Reply, State, Step};
+use statur_store::exec::{self, Change, Inbox, Kind, Refusal, Reply, State, Step};
 use statur_store::expr::{self, Assignment, EvalError};
 use statur_store::{
-    Data, DataError, DataSchema, EffectSpec, EntryState, OutboxId, Outcome, Type, Value, Variable,
+    Data, DataError, DataSchema, EffectSpec, EntryState, Message, OutboxId, Outcome, Type, Value,
+    Variable,
 };
 use std::collections::BTreeSet;
+
+/// The task net has no message place.
+const NONE: Inbox = Inbox::new();
 
 const START: u64 = 1_000;
 
@@ -135,6 +143,7 @@ fn task(start: &Data) -> State {
     State::create(
         &task_net(),
         &task_description(),
+        &NONE,
         7,
         &[1, 0, 0, 0, 0, 0],
         START,
@@ -157,6 +166,7 @@ fn fire(net: &Net, d: &Description, state: &mut State, t: usize) -> Result<exec:
     match state.apply(
         net,
         d,
+        &NONE,
         &Step::Fire {
             transition: t,
             binding,
@@ -174,7 +184,7 @@ fn answer(
     entry: OutboxId,
     reply: Reply,
 ) -> Result<exec::Answered, Refusal> {
-    match state.apply(net, d, &Step::Answer { entry, reply })? {
+    match state.apply(net, d, &NONE, &Step::Answer { entry, reply })? {
         Change::Answered(a) => Ok(a),
         other => panic!("an answer answered {other:?}"),
     }
@@ -193,9 +203,13 @@ fn begun() -> (OutboxId, OutboxId) {
 /// Asserts that `step` is refused with `refusal` and leaves `state` as it was.
 fn refused(net: &Net, d: &Description, state: &State, step: Step, refusal: Refusal) {
     let mut after = state.clone();
-    assert_eq!(after.apply(net, d, &step), Err(refusal.clone()), "{step:?}");
+    assert_eq!(
+        after.apply(net, d, &NONE, &step),
+        Err(refusal.clone()),
+        "{step:?}"
+    );
     assert_eq!(&after, state, "a refused {step:?} changed the state");
-    assert_eq!(exec::step(net, d, state, &step).err(), Some(refusal));
+    assert_eq!(exec::step(net, d, &NONE, state, &step).err(), Some(refusal));
 }
 
 // EXEC-008: the creation gives the initial marking, every token stamped with the start time, the start data, no outbox
@@ -209,7 +223,7 @@ fn the_creation_starts_with_the_initial_marking_and_the_start_data() {
         ("note", Value::Text("hello".into())),
         ("level", Value::Int(0)),
     ]);
-    let s = State::create(&net, &d, 7, &[2, 0, 0, 0, 0, 0], START, &start).unwrap();
+    let s = State::create(&net, &d, &NONE, 7, &[2, 0, 0, 0, 0, 0], START, &start).unwrap();
     assert_eq!(s.instance, 7);
     assert_eq!(s.tokens.len(), 2);
     assert!(s.tokens.iter().all(|k| k.place == READY && k.time == START));
@@ -217,8 +231,9 @@ fn the_creation_starts_with_the_initial_marking_and_the_start_data() {
     assert!(s.entries.is_empty());
     assert_eq!((s.position, s.complete), (0, false));
 
-    let refuse =
-        |start: Data, counts: &[usize]| State::create(&net, &d, 7, counts, START, &start).err();
+    let refuse = |start: Data, counts: &[usize]| {
+        State::create(&net, &d, &NONE, 7, counts, START, &start).err()
+    };
     let counts = [1, 0, 0, 0, 0, 0];
     assert_eq!(
         refuse(data(&[("level", Value::Int(3))]), &counts),
@@ -234,12 +249,12 @@ fn the_creation_starts_with_the_initial_marking_and_the_start_data() {
     );
     assert_eq!(refuse(Data::new(), &[1, 0]), Some(Refusal::WrongNet));
     assert_eq!(
-        State::create(&net, &d, 7, &counts, u64::MAX, &Data::new()).err(),
+        State::create(&net, &d, &NONE, 7, &counts, u64::MAX, &Data::new()).err(),
         Some(Refusal::OutOfRange)
     );
 
     // EXEC-007: no token, no entry and no transition enabled in the net.
-    let empty = State::create(&net, &d, 7, &[0; 6], START, &Data::new()).unwrap();
+    let empty = State::create(&net, &d, &NONE, 7, &[0; 6], START, &Data::new()).unwrap();
     assert_eq!((empty.position, empty.complete), (1, true));
 }
 
@@ -300,6 +315,7 @@ fn a_firing_applies_the_net_core_the_data_function_and_the_requests() {
     let (next, change) = exec::step(
         &net,
         &d,
+        &NONE,
         &before,
         &Step::Fire {
             transition: 0,
@@ -575,8 +591,9 @@ fn completion_counts_the_guards_of_transitions_without_input_arcs() {
             ..TransitionSpec::default()
         }],
     };
-    let create =
-        |d: &Description, start: &Data| State::create(&net, d, 1, &[0], START, start).unwrap();
+    let create = |d: &Description, start: &Data| {
+        State::create(&net, d, &NONE, 1, &[0], START, start).unwrap()
+    };
     assert!(
         create(&d, &Data::new()).complete,
         "the guard cannot be evaluated"
@@ -590,9 +607,9 @@ fn completion_counts_the_guards_of_transitions_without_input_arcs() {
     );
 }
 
-// EXEC-004: a timer whose deadline lies above the range of a timestamp refuses the firing. A firing that withdraws an
-// inbox place removes its tokens through the net core; closing the entries that answer into it is not part of the
-// stepper yet, so they stay open.
+// EXEC-004, FIRE-012: a timer whose deadline lies above the range of a timestamp refuses the firing. A firing that
+// withdraws an inbox place removes its tokens through the net core (NET-010) and closes the entries open before it that
+// answer into the place, with the outcome `withdrawn`; an entry closed already stays as it was.
 #[test]
 fn a_firing_refuses_an_overflowing_deadline_and_withdraws_tokens() {
     let late = task_net_with(u64::MAX, vec![]);
@@ -604,7 +621,7 @@ fn a_firing_refuses_an_overflowing_deadline_and_withdraws_tokens() {
     };
     refused(&late, &d, &s, step, Refusal::DeadlineOverflow);
 
-    // `finish` withdraws the timer place: an answered timer's token goes, an open timer entry stays open.
+    // `finish` withdraws the timer place: an answered timer's token goes, an open timer entry is closed.
     let net = task_net_with(50, vec![TIMER]);
     let (effect, timer) = begun();
     let result = Reply::Result {
@@ -617,12 +634,213 @@ fn a_firing_refuses_an_overflowing_deadline_and_withdraws_tokens() {
     answer(&net, &d, &mut answered, effect, result.clone()).unwrap();
     let f = fire(&net, &d, &mut answered, 1).unwrap();
     assert_eq!(f.firing.withdrawn.len(), 1);
+    assert!(f.withdrawn.is_empty());
     assert!(answered.tokens.iter().all(|k| k.place != TIMER));
+    assert_eq!(
+        answered.entries[&timer].state,
+        EntryState::Closed(Outcome::Fired)
+    );
 
     let mut open = s.clone();
     fire(&net, &d, &mut open, 0).unwrap();
     answer(&net, &d, &mut open, effect, result).unwrap();
     let f = fire(&net, &d, &mut open, 1).unwrap();
     assert!(f.firing.withdrawn.is_empty());
-    assert_eq!(open.entries[&timer].state, EntryState::Open);
+    assert_eq!(f.withdrawn, vec![timer]);
+    assert_eq!(
+        open.entries[&timer].state,
+        EntryState::Closed(Outcome::Withdrawn)
+    );
+    // STORE-010: a late timer token for the closed entry is refused.
+    refused(
+        &net,
+        &d,
+        &open,
+        Step::Answer {
+            entry: timer,
+            reply: Reply::Timer,
+        },
+        Refusal::EntryClosed(timer),
+    );
+}
+
+/// The gateway (`common::gateway`) as the stepper takes it: net, description and inbox kinds, and a new instance.
+fn gateway_state() -> (Net, Description, Inbox, State) {
+    let (net, d) = (gateway::net(), gateway::description());
+    let inbox = gateway::process(&[1, 0, 0, 0, 0, 0, 0]).inbox;
+    let s = State::create(
+        &net,
+        &d,
+        &inbox,
+        3,
+        &[1, 0, 0, 0, 0, 0, 0],
+        START,
+        &Data::new(),
+    )
+    .unwrap();
+    (net, d, inbox, s)
+}
+
+/// Applies `step` to `state` with the gateway, or asserts that it is refused with `refusal` and changes nothing.
+fn gateway_apply(
+    (net, d, inbox): (&Net, &Description, &Inbox),
+    state: &mut State,
+    step: Step,
+    refusal: Option<Refusal>,
+) -> Option<Change> {
+    match refusal {
+        None => Some(state.apply(net, d, inbox, &step).unwrap()),
+        Some(r) => {
+            let before = state.clone();
+            assert_eq!(
+                state.apply(net, d, inbox, &step),
+                Err(r.clone()),
+                "{step:?}"
+            );
+            assert_eq!(*state, before, "a refused {step:?} changed the state");
+            assert_eq!(exec::step(net, d, inbox, &before, &step).err(), Some(r));
+            None
+        }
+    }
+}
+
+// EXEC-006, EXEC-002, STORE-012, DATA-007: the message step writes a token with its time into the message place of its
+// name, writes its values and remembers its id. It refuses, in this order and changing nothing: an id accepted before,
+// whatever the name and the time, a time above the range of the store, an unknown name, a place that holds a token,
+// and values that the name does not write or that fail the check. After the token is consumed, the next message is
+// accepted.
+#[test]
+fn the_message_step_takes_one_message_of_a_name_at_a_time() {
+    let (net, d, inbox, mut s) = gateway_state();
+    let p = (&net, &d, &inbox);
+    let message = |id: &str, amount: i64| Step::Message(gateway::paid(id, START + 5, amount));
+    let Some(Change::Messaged(m)) = gateway_apply(p, &mut s, message("a", 4), None) else {
+        panic!("no message");
+    };
+    assert_eq!(
+        (m.position, m.place, m.token.time),
+        (1, gateway::PAID, START + 5)
+    );
+    assert_eq!(s.data, data(&[("amount", Value::Int(4))]));
+    assert_eq!(s.messages, names(&["a"]));
+    let renamed = |id: &str| {
+        Step::Message(Message {
+            name: "other".to_string(),
+            ..gateway::paid(id, START, 0)
+        })
+    };
+    let late = Step::Message(gateway::paid("b", u64::MAX, 0));
+    for (step, refusal) in [
+        (
+            Step::Message(gateway::paid("a", u64::MAX, 0)),
+            Refusal::Duplicate("a".to_string()),
+        ),
+        (late, Refusal::OutOfRange),
+        (message("a", 5), Refusal::Duplicate("a".to_string())),
+        (renamed("a"), Refusal::Duplicate("a".to_string())),
+        (renamed("b"), Refusal::NoMessagePlace("other".to_string())),
+        (
+            message("b", 5),
+            Refusal::MessageWaiting(gateway::NAME.to_string()),
+        ),
+    ] {
+        gateway_apply(p, &mut s, step, Some(refusal));
+    }
+    for t in [gateway::OPEN, gateway::PAY] {
+        let binding = lowest(&net, &s, t);
+        gateway_apply(
+            p,
+            &mut s,
+            Step::Fire {
+                transition: t,
+                binding,
+            },
+            None,
+        );
+    }
+    let noted = Step::Message(Message {
+        values: data(&[("note", Value::Text("x".into()))]),
+        ..gateway::paid("b", START, 0)
+    });
+    gateway_apply(
+        p,
+        &mut s,
+        noted,
+        Some(Refusal::Data(DataError::NotMessage("note".to_string()))),
+    );
+    gateway_apply(p, &mut s, message("b", 6), None);
+    assert_eq!(s.messages, names(&["a", "b"]));
+}
+
+// EXEC-004, FIRE-012, EXEC-007, FIRE-008: `late` takes the timer token and withdraws the effect, which was open: the
+// entry is closed as `withdrawn`. A message after it waits in its place; `end` completes the instance with the token
+// left there, and no step applies to the complete instance, a message neither.
+#[test]
+fn a_firing_closes_what_it_withdraws_and_completion_leaves_a_message() {
+    let (net, d, inbox, mut s) = gateway_state();
+    let p = (&net, &d, &inbox);
+    let fire = |s: &mut State, t: usize| {
+        let binding = lowest(&net, s, t);
+        match gateway_apply(
+            p,
+            s,
+            Step::Fire {
+                transition: t,
+                binding,
+            },
+            None,
+        ) {
+            Some(Change::Fired(f)) => f,
+            other => panic!("{other:?}"),
+        }
+    };
+    let opened = fire(&mut s, gateway::OPEN);
+    let (timer, effect) = (opened.entries[0], opened.entries[1]);
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Answer {
+            entry: timer,
+            reply: Reply::Timer,
+        },
+        None,
+    );
+    let late = fire(&mut s, gateway::LATE);
+    assert_eq!(late.withdrawn, vec![effect]);
+    assert_eq!(
+        s.entries[&effect].state,
+        EntryState::Closed(Outcome::Withdrawn)
+    );
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Answer {
+            entry: effect,
+            reply: Reply::Failure { time: START },
+        },
+        Some(Refusal::EntryClosed(effect)),
+    );
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Message(gateway::paid("m", START + 60, 1)),
+        None,
+    );
+    let end = fire(&mut s, gateway::END);
+    assert!(end.completed && s.complete);
+    assert_eq!(s.tokens.len(), 1);
+    assert_eq!(s.tokens[0].place, gateway::PAID);
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Message(gateway::paid("n", START + 70, 1)),
+        Some(Refusal::Complete(3)),
+    );
+    // STORE-012: the id it accepted is answered as accepted before, whatever else is the case.
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Message(gateway::paid("m", u64::MAX, 1)),
+        Some(Refusal::Duplicate("m".to_string())),
+    );
 }

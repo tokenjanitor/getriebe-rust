@@ -67,10 +67,10 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   reset, for a timer an entry whose place is reset. The entries follow from the reset places of the transition alone,
   whichever part of the process opened them. The record of the firing in the journal names its transition and its
   binding, so replay repeats the reset (FIRE-004). Afterwards:
-  - a later answer to such an entry is rejected (STORE-010), and no further attempt is handed out, since a lease can
-    no longer be written to a closed entry (STORE-009);
-  - the handler gets at most one more call for the entry, the attempt whose lease had committed before the firing and
-    that the shell had not handed out yet (CONC-010); its answer is rejected as well;
+  - a later answer to such an entry is rejected (STORE-010), and no new attempt begins after the commit, since a lease
+    can no longer be written to a closed entry (STORE-009);
+  - an attempt whose lease had committed before the firing may still go to its handler, once (CONC-010); its answer is
+    rejected like any other, so the shell needs no check before the hand-out;
   - an attempt that is already running is not recalled: the effect may have happened or may still happen outside the
     engine, and the engine does not compensate it. Handlers therefore work idempotently on the effect id (FIRE-007);
   - a message entry answers into no place, so no reset closes it: a message that has been sent stays on its way when
@@ -137,12 +137,14 @@ on SQLite and the platform (see below).
   no token, the instance has not accepted a message with the same id, and the values that come with it pass the check
   (DATA-007). Accepting writes the token into the message place of its name, the values and the journal record,
   records the message id and increments the version current in the transaction, all in one transaction; otherwise
-  nothing changes, and the caller learns why: the instance is unknown or complete, there is no place of that name, the
-  place holds a token (*occupied*), or the values fail the check. A message whose id the instance has accepted before is
-  answered as accepted before, whatever else is the case, and changes nothing, so a sender that tries again learns that
-  its message got through. The ids are kept with the instance, also after it is complete, until it is archived. They
-  share one space with the ids of message entries (FIRE-009): a caller of the engine keeps off the form
-  `instance-position-index` for its own ids.
+  nothing changes, and the caller learns why, checked in this order: the instance is unknown, the instance has accepted
+  a message with this id before, the instance is complete, there is no place of that name, the place holds a token
+  (*occupied*), or the values fail the check. A message whose id the instance has accepted before is answered as
+  accepted before, whatever else is the case, and changes nothing, so a sender that tries again learns that its message
+  got through, also after the instance has completed. The ids count per instance across all message names: an id
+  accepted under one name is answered as accepted before under any other. The ids are kept as long as the instance is
+  stored, also after it is complete, until it is archived. They share one space with the ids of message entries
+  (FIRE-009): a caller of the engine keeps off the form `instance-position-index` for its own ids.
 - **STORE-013** A deployment is stored in one transaction: all process versions of its bundle, each with its net, its
   description and its source, or none. A stored process version never changes, and every instance names the process
   version it was created from. The description that is stored holds, besides what EXEC-001 lists, the capacity of every

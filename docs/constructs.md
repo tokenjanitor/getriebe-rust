@@ -61,9 +61,9 @@ its capacity. A construct that needs a new step becomes part of the check with t
   with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
   a task never fires: it is rejected.
 - **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
-  their entries are closed, a late answer is rejected, and no further attempt is handed out (FIRE-012), but the
-  handler may have carried the effect out or still does. There is no compensation. Handlers must work idempotently on
-  the effect id.
+  their entries are closed, a late answer is rejected, and no new attempt begins (FIRE-012); an attempt leased before
+  may still reach its handler once, and the handler may have carried the effect out or still does. There is no
+  compensation. Handlers must work idempotently on the effect id.
 - **Messages between instances.** A message to another instance is sent without waiting for an answer, as a send task
   or a throw event does in BPMN, and also without an answer about its delivery (TRANS-007). A BPMN correlation key may
   combine several properties; here a process declares one correlation variable, a sender names the receiving process
