@@ -46,7 +46,7 @@ mod common;
 use common::Scratch;
 use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_shell::effects::Call;
-use statur_shell::engine::{Config, Embedding, Engine};
+use statur_shell::engine::{Config, Embedding, Engine, Start};
 use statur_shell::handler::{Behaviour, Fake, Handlers};
 use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
@@ -597,14 +597,16 @@ fn crash_recovery_child() {
     let engine = Engine::start(
         gate,
         reader.another().unwrap(),
-        process,
         Arc::new(clock.clone()),
         config,
         Embedding { handlers, observer },
     )
     .unwrap();
     if reader.instances().unwrap().is_empty() {
-        assert_eq!(engine.create(process, Data::new()).unwrap(), ORDER);
+        assert_eq!(
+            engine.create(Start::Version(process), Data::new()).unwrap(),
+            ORDER
+        );
     }
     let give_up = Instant::now() + PATIENCE;
     loop {
