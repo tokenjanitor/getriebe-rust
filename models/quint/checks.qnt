@@ -5,15 +5,22 @@
  */
 
 /// Two instances with every kind of outbox entry, withdraw and messages from
-/// outside. For the simulator and for Apalache with bounded depth.
+/// outside, and a third whose key is unused at the beginning: messages between
+/// instances of a name with a place, of the message start and of a name
+/// without a place. For the simulator and for Apalache with bounded depth.
 module full {
   import protocol(
-    INSTANCES = Set("a", "b"),
+    INSTANCES = Set("a", "b", "c"),
     EFFECT_INSTANCES = Set("a", "b"),
     SENDERS = Set("a", "b"),
+    RECEIVERS = Set("a", "b", "c"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 2,
+    SEND_NAMES = Set("pay", "s", "z"),
+    START_NAMES = Set("s"),
+    LATE = Set("c"),
+    MSG_ATTEMPTS = 2,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -37,9 +44,14 @@ module effects {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -65,9 +77,14 @@ module shell {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -85,15 +102,23 @@ module shell {
   ).* from "./protocol"
 }
 
-/// Two instances that exchange messages, one shell worker. For TLC.
+/// Two instances; one sends two messages to the other, each of the names x or
+/// y, and the other catches up to two of them, one shell worker, a crash and a
+/// store error: delivery, the order per name, an occupied place, a crash
+/// between delivery and closing. For TLC and the model-based tests.
 module messages {
   import protocol(
     INSTANCES = Set("a", "b"),
-    EFFECT_INSTANCES = Set("a", "b"),
-    SENDERS = Set("a", "b"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    RECEIVERS = Set("b"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 2,
+    SEND_NAMES = Set("x", "y"),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 0,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 1,
@@ -103,24 +128,31 @@ module messages {
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set(),
     CANCEL_PLACES = Set(),
-    MESSAGE_NAMES = Set(),
+    MESSAGE_NAMES = Set("x", "y"),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
-    MAX_CATCHES = 0,
+    MAX_CATCHES = 2,
     BUGS = Set()
   ).* from "./protocol"
 }
 
-/// Two instances; one requests an effect and sends two messages, so that an
-/// effect result races message deliveries, with two shell workers. For TLC.
+/// Two instances; one requests an effect and sends two messages of one name,
+/// so that an effect result races message deliveries and the closing of their
+/// entries, with two shell workers. The receiver catches both. For TLC and the
+/// model-based tests.
 module mixed {
   import protocol(
     INSTANCES = Set("a", "b"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set("b"),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 2,
+    SEND_NAMES = Set("x"),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 0,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -130,10 +162,80 @@ module mixed {
     MAX_STORE_ERRORS = 0,
     WITHDRAW_PLACES = Set(),
     CANCEL_PLACES = Set(),
-    MESSAGE_NAMES = Set(),
+    MESSAGE_NAMES = Set("x"),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
-    MAX_CATCHES = 0,
+    MAX_CATCHES = 2,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// The streams of one sender (CONC-007): three messages of the names x and y to
+/// one receiver, which catches up to three of them in any order, among them
+/// A1, A2, B with B caught first. One shell worker, no crash. For TLC; the
+/// mutant seq_per_receiver shows the blockade of the old order here.
+module streams {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    RECEIVERS = Set("b"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 3,
+    SEND_NAMES = Set("x", "y"),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 0,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("x", "y"),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 3,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// Correlation (STORE-014, STORE-016, TRANS-024): the receiver does not exist
+/// at the beginning. The sender sends two messages, of the name of the message
+/// start or of a name with a place; the receiver is created by the start
+/// message or from outside, a message before it is tried again up to the
+/// attempt limit, a second start finds the key used. One shell worker, a
+/// crash. For TLC.
+module starts {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    RECEIVERS = Set("b"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 2,
+    SEND_NAMES = Set("s", "x"),
+    START_NAMES = Set("s"),
+    LATE = Set("b"),
+    MSG_ATTEMPTS = 2,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("x"),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 1,
     BUGS = Set()
   ).* from "./protocol"
 }
@@ -146,9 +248,14 @@ module withdraw {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -175,9 +282,14 @@ module gateway {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set(),
     SENDERS = Set("a"),
+    RECEIVERS = Set("a"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 1,
@@ -203,9 +315,14 @@ module timers {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set(),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 2,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 1,
@@ -232,9 +349,14 @@ module cancel {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,
@@ -261,9 +383,14 @@ module cancelmsg {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set(),
     SENDERS = Set("a"),
+    RECEIVERS = Set("a"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 1,
@@ -290,9 +417,14 @@ module scope {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set(),
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 2,

@@ -30,10 +30,27 @@ module protocol {
   /// messages; smaller sets keep a configuration small.
   const EFFECT_INSTANCES: Set[str]
   const SENDERS: Set[str]
+  /// The instances that may wait for messages (catches).
+  const RECEIVERS: Set[str]
   /// Budgets per instance for the firings that write outbox entries.
   const MAX_EFFECTS: int
-  /// Messages per sender and receiver.
+  /// Messages per sender and receiver, over all names.
   const MAX_MESSAGES: int
+  /// The names of messages between instances (CONC-006). A name with a message
+  /// place at the receiver is one of MESSAGE_NAMES, a message start one of
+  /// START_NAMES; any other has no place.
+  const SEND_NAMES: Set[str]
+  /// The names of the message start of the process (TRANS-024): a message of
+  /// such a name whose key picks no instance creates one. A start has no
+  /// message place (LANG-018).
+  const START_NAMES: Set[str]
+  /// The instances whose key is unused at the beginning (STORE-014): they do
+  /// not exist until a start from outside (TRANS-002) or a message start
+  /// creates them. Every instance is a key value of one process.
+  const LATE: Set[str]
+  /// How many attempts of a message may find no instance with its key before
+  /// it is undeliverable (CONC-012, STORE-016). The retry delay is one tick.
+  const MSG_ATTEMPTS: int
   const MAX_TIMERS: int
   /// Deadlines a timer firing may store. A firing never reads the clock.
   const DEADLINES: Set[int]
@@ -56,9 +73,12 @@ module protocol {
   const CANCEL_PLACES: Set[str]
   /// A cancel leaves message places alone (TRANS-023, FIRE-012).
   assume cancelLeavesMessages = CANCEL_PLACES.subseteq(Set("results", "timers"))
-  /// Message places for messages from outside, one per message name
-  /// (EXEC-006). Empty in the configurations without them.
+  /// Message places, one per message name (EXEC-006), for messages from
+  /// outside and from other instances alike (STORE-012). Empty in the
+  /// configurations without them.
   const MESSAGE_NAMES: Set[str]
+  /// The name of a message start is no name of a catch (LANG-018).
+  assume startHasNoPlace = START_NAMES.intersect(MESSAGE_NAMES) == Set()
   /// The messages from outside that a sender may send to every instance, as
   /// pairs of message name and message id.
   const EXTERNAL: Set[(str, int)]
@@ -86,34 +106,40 @@ module protocol {
     deadline: int,  // timers: the stored deadline
     at: int,        // timers: the clock when the token was written
     sender: str,    // messages: the sending instance
-    seq: int,       // messages: sequence number per sender and receiver
+    seq: int,       // messages: the number of the message in its stream (STORE-015)
     mid: int,       // messages from outside: the message id
   }
 
   /// A journal record. Every write to an instance appends one: a firing
   /// ("effect", "send", "timer", "consume", "withdraw", "cancel", "await",
-  /// "catch", "complete") or a token written into an inbox place ("inbox").
+  /// "catch", "complete"), a token written into an inbox place ("inbox"), the
+  /// creation of an instance ("create") or the closing of a message entry of
+  /// the instance ("close", STORE-015).
   type JournalRecord = {
     base: int,      // the instance version the write was computed on
     kind: str,
-    place: str,     // "consume", "catch", "inbox": the inbox place; "withdraw": the withdrawn place
-    token: Token,   // "consume", "catch" and "inbox": the token
+    place: str,     // "consume", "catch", "inbox": the inbox place; "withdraw": the withdrawn place;
+                    // "await": the message place it waits for; "create": the name of the start message
+    token: Token,   // "consume", "catch", "inbox": the token; "create": the start message, if any
     target: str,    // "send": the receiver
+    name: str,      // "send": the message name
+    outcome: str,   // "close": the outcome of the entry
     deadline: int,  // "timer": the deadline
-    entry: Id,      // "effect", "send", "timer": the new outbox entry
+    entry: Id,      // "effect", "send", "timer": the new outbox entry; "close": the closed entry
   }
 
   /// The abstract marking of one instance.
   type Marking = {
     inbox: str -> List[Token],  // inbox places, tokens in commit order
+    created: bool,              // the instance exists (STORE-014)
     done: bool,
     nEntries: int,              // outbox entries created so far
     nEffects: int,
     nTimers: int,
-    seqOut: str -> int,         // next sequence number per receiver
-    seqIn: str -> int,          // next expected sequence number per sender
+    nSent: str -> int,          // messages sent per receiver
+    seqOut: (str, str) -> int,  // the highest sequence number used per receiver and name (STORE-015)
     nextTid: int,
-    waiting: int,               // catches waiting for a message: tokens outside the inbox places
+    waiting: str -> int,        // catches waiting per message name: tokens outside the inbox places
     nCatches: int,
   }
 
@@ -124,13 +150,17 @@ module protocol {
   type Entry = {
     kind: str,       // "effect" | "message" | "timer"
     owner: str,
-    target: str,     // messages: the receiver
-    seq: int,        // messages
+    target: str,     // messages: the receiver (the key of its instance)
+    name: str,       // messages: the message name
+    seq: int,        // messages: the number in the stream of owner, target and name, from 1
     deadline: int,   // timers
     open: bool,
     outcome: str,    // "" | "result" | "failed" | "delivered" | "undeliverable" | "fired" | "withdrawn"
+    reason: str,     // messages: why undeliverable, "complete" | "no_place" | "key_used" | "unknown_key"
     attempt: int,    // effects: 0 = not handed out yet
     leaseUntil: int, // effects: the lease expires when the clock passes it
+    tries: int,      // messages: attempts that found no instance with the key (CONC-012)
+    nextTry: int,    // messages: the earliest time of the next such attempt
   }
 
   /// A shell worker: idle, holding a computed firing, about to reply, or
@@ -177,20 +207,33 @@ module protocol {
   // Constants and helpers
 
   /// The inbox places that count for completion: results and failures of
-  /// effects, messages between instances, timers.
-  pure val BASE_PLACES: Set[str] = Set("results", "messages", "timers")
+  /// effects, timers. Messages, from outside or from other instances, wait in
+  /// the message place of their name, which does not count (FIRE-008).
+  pure val BASE_PLACES: Set[str] = Set("results", "timers")
   pure val PLACES: Set[str] = BASE_PLACES.union(MESSAGE_NAMES)
   pure val noId: Id = ("", -1)
   pure val noToken: Token =
     { tid: -1, kind: "", src: noId, attempt: -1, deadline: -1, at: -1, sender: "", seq: -1, mid: -1 }
   pure val noEntry: Entry =
-    { kind: "", owner: "", target: "", seq: -1, deadline: -1, open: false, outcome: "",
-      attempt: -1, leaseUntil: -1 }
+    { kind: "", owner: "", target: "", name: "", seq: -1, deadline: -1, open: false, outcome: "", reason: "",
+      attempt: -1, leaseUntil: -1, tries: -1, nextTry: -1 }
   pure val idle: Worker = { phase: "idle", inst: "", firing: mkRec(-1, "", "", noToken, "", -1, noId), version: -1 }
+
+  /// The outcomes of a delivery that close the entry as undeliverable, which
+  /// are also its reasons (STORE-016). "occupied" only for the mutant
+  /// busy_undeliverable.
+  pure val UNDELIVERABLE: Set[str] = Set("complete", "no_place", "key_used", "unknown_key", "occupied")
 
   pure def bug(name: str): bool = BUGS.contains(name)
 
   pure def others(i: str): Set[str] = INSTANCES.exclude(Set(i))
+
+  /// The name that numbers a message in its stream: the stream is the sender,
+  /// the receiver and the name (CONC-007, STORE-015). Defect seq_per_receiver:
+  /// one stream per sender and receiver, as before names were part of it.
+  pure def streamName(n: str): str = if (bug("seq_per_receiver")) "" else n
+
+  pure def nWaiting(m: Marking): int = MESSAGE_NAMES.fold(0, (s, n) => s + m.waiting.get(n))
 
   /// The inbox place of its owner that an outbox entry answers into; a
   /// message between instances answers into the receiver, not the owner.
@@ -198,18 +241,20 @@ module protocol {
     if (e.kind == "effect") "results" else if (e.kind == "timer") "timers" else ""
 
   pure def mkRec(base: int, kind: str, place: str, token: Token, target: str, deadline: int, entry: Id): JournalRecord =
-    { base: base, kind: kind, place: place, token: token, target: target, deadline: deadline, entry: entry }
+    { base: base, kind: kind, place: place, token: token, target: target, name: "", outcome: "", deadline: deadline,
+      entry: entry }
 
   pure def initMarking(i: str): Marking = {
     inbox: PLACES.mapBy(p => List()),
+    created: not(LATE.contains(i)),
     done: false,
     nEntries: 0,
     nEffects: 0,
     nTimers: 0,
-    seqOut: others(i).mapBy(j => 0),
-    seqIn: others(i).mapBy(j => 0),
+    nSent: others(i).mapBy(j => 0),
+    seqOut: tuples(others(i), SEND_NAMES.map(n => streamName(n))).mapBy(k => 0),
     nextTid: 0,
-    waiting: 0,
+    waiting: MESSAGE_NAMES.mapBy(n => 0),
     nCatches: 0,
   }
 
@@ -231,7 +276,9 @@ module protocol {
   /// commits and when the journal is replayed (FIRE-004).
   pure def applyRec(m: Marking, r: JournalRecord): Marking =
     if (r.kind == "effect") { ...m, nEntries: m.nEntries + 1, nEffects: m.nEffects + 1 }
-    else if (r.kind == "send") { ...m, nEntries: m.nEntries + 1, seqOut: m.seqOut.setBy(r.target, n => n + 1) }
+    else if (r.kind == "send")
+      { ...m, nEntries: m.nEntries + 1, nSent: m.nSent.setBy(r.target, n => n + 1),
+              seqOut: m.seqOut.setBy((r.target, streamName(r.name)), n => n + 1) }
     else if (r.kind == "timer") { ...m, nEntries: m.nEntries + 1, nTimers: m.nTimers + 1 }
     else if (r.kind == "consume") { ...m, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
     // NET-010: a withdraw empties the place, in the live marking and in replay.
@@ -242,10 +289,18 @@ module protocol {
     // places, cancel_keeps_waiting the waiting catches, cancel_drops_messages
     // also empties the message places.
     else if (r.kind == "cancel")
-      { ...m, waiting: if (bug("cancel_keeps_waiting")) m.waiting else 0, inbox: cancelInbox(m.inbox) }
-    else if (r.kind == "await") { ...m, waiting: m.waiting + 1, nCatches: m.nCatches + 1 }
+      { ...m, waiting: if (bug("cancel_keeps_waiting")) m.waiting else MESSAGE_NAMES.mapBy(n => 0),
+              inbox: cancelInbox(m.inbox) }
+    else if (r.kind == "await") { ...m, waiting: m.waiting.setBy(r.place, n => n + 1), nCatches: m.nCatches + 1 }
     else if (r.kind == "catch")
-      { ...m, waiting: m.waiting - 1, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
+      { ...m, waiting: m.waiting.setBy(r.place, n => n - 1),
+              inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
+    // STORE-014, TRANS-024: the creation of an instance gives it its initial
+    // marking; a message start keeps the id of its message in the record.
+    else if (r.kind == "create") { ...m, created: true }
+    // STORE-015: closing a message entry changes the marking of the sender in
+    // nothing; the record keeps the closing in the journal.
+    else if (r.kind == "close") m
     // FIRE-008: tokens in message places stay. Defect complete_drops_messages: completion discards them.
     else if (r.kind == "complete")
       { ...m, done: true,
@@ -255,7 +310,6 @@ module protocol {
       ...m,
       inbox: m.inbox.setBy(r.place, l => l.append(r.token)),
       nextTid: m.nextTid + 1,
-      seqIn: if (r.token.kind == "message") m.seqIn.set(r.token.sender, r.token.seq + 1) else m.seqIn,
     }
 
   pure def replay(i: str, journal: List[JournalRecord]): Marking =
@@ -266,11 +320,13 @@ module protocol {
     { version: s.version + 1, journal: s.journal.append(r), m: applyRec(s.m, r) }
 
   /// The outbox entry a firing of instance `s` creates, if any. A message gets
-  /// the next sequence number of the sender for that receiver.
+  /// the next sequence number of its stream, from 1 (STORE-015), and no
+  /// attempt yet.
   pure def entryFor(s: Inst, i: str, r: JournalRecord): Entry =
     if (r.kind == "effect") { ...noEntry, kind: "effect", owner: i, open: true, attempt: 0 }
     else if (r.kind == "send")
-      { ...noEntry, kind: "message", owner: i, target: r.target, open: true, seq: s.m.seqOut.get(r.target) }
+      { ...noEntry, kind: "message", owner: i, target: r.target, name: r.name, open: true,
+                    seq: s.m.seqOut.get((r.target, streamName(r.name))) + 1, tries: 0, nextTry: 0 }
     else { ...noEntry, kind: "timer", owner: i, deadline: r.deadline, open: true }
 
   pure def createsEntry(r: JournalRecord): bool = Set("effect", "send", "timer").contains(r.kind)
@@ -307,8 +363,9 @@ module protocol {
       if (EFFECT_INSTANCES.contains(i) and s.m.nEffects < MAX_EFFECTS)
         Set(mkRec(v, "effect", "", noToken, "", -1, newId))
       else Set()
-    val sends = others(i).filter(j => SENDERS.contains(i) and s.m.seqOut.get(j) < MAX_MESSAGES)
-      .map(j => mkRec(v, "send", "", noToken, j, -1, newId))
+    // CONC-006: a message to another instance, of any name; the sender does not wait.
+    val sends = others(i).filter(j => SENDERS.contains(i) and s.m.nSent.get(j) < MAX_MESSAGES)
+      .map(j => SEND_NAMES.map(n => { ...mkRec(v, "send", "", noToken, j, -1, newId), name: n })).flatten()
     val timers =
       if (s.m.nTimers < MAX_TIMERS) DEADLINES.map(d => mkRec(v, "timer", "", noToken, "", d, newId)) else Set()
     val consumes =
@@ -328,27 +385,28 @@ module protocol {
       if (CANCEL_PLACES != Set()
           and (CANCEL_PLACES.exists(p => s.m.inbox.get(p).length() > 0)
                or openEntries(i).exists(id => CANCEL_PLACES.contains(answerPlace(db.outbox.get(id))))
-               or s.m.waiting > 0))
+               or nWaiting(s.m) > 0))
         Set(mkRec(v, "cancel", "", noToken, "", -1, noId))
       else Set()
-    // A catch first waits (a token outside the inbox places), then consumes the
-    // oldest token of a message place. A message may come before or after.
+    // A catch first waits for a message of one name (a token outside the inbox
+    // places), then consumes the token of that message place. A message may
+    // come before or after.
     val awaits =
-      if (MESSAGE_NAMES != Set() and s.m.nCatches < MAX_CATCHES) Set(mkRec(v, "await", "", noToken, "", -1, noId))
+      if (RECEIVERS.contains(i) and s.m.nCatches < MAX_CATCHES)
+        MESSAGE_NAMES.map(n => mkRec(v, "await", n, noToken, "", -1, noId))
       else Set()
     val catches =
-      if (s.m.waiting > 0)
-        MESSAGE_NAMES.filter(n => s.m.inbox.get(n).length() > 0)
-          .map(n => mkRec(v, "catch", n, s.m.inbox.get(n).head(), "", -1, noId))
-      else Set()
+      MESSAGE_NAMES.filter(n => s.m.waiting.get(n) > 0 and s.m.inbox.get(n).length() > 0)
+        .map(n => mkRec(v, "catch", n, s.m.inbox.get(n).head(), "", -1, noId))
     // FIRE-008, EXEC-007: tokens in message places do not count. Defect
     // complete_blocked_by_message: they do.
     val quiet = BASE_PLACES.forall(p => s.m.inbox.get(p).length() == 0)
-      and s.m.waiting == 0
+      and nWaiting(s.m) == 0
       and (not(bug("complete_blocked_by_message")) or MESSAGE_NAMES.forall(n => s.m.inbox.get(n).length() == 0))
       and (openEntries(i) == Set() or bug("complete_with_open_entry"))
     val complete = if (quiet) Set(mkRec(v, "complete", "", noToken, "", -1, noId)) else Set()
-    if (s.m.done) Set()
+    // An instance that does not exist yet has nothing to fire.
+    if (s.m.done or not(s.m.created)) Set()
     else effects.union(sends).union(timers).union(consumes).union(withdraws).union(cancels).union(awaits).union(catches).union(complete)
   }
 
@@ -366,6 +424,24 @@ module protocol {
 
   def closeEntry(id: Id, outcome: str): Id -> Entry =
     db.outbox.setBy(id, e => { ...e, open: false, outcome: outcome })
+
+  /// Append record `r` to instance `i` as one store transaction, on the version
+  /// current in it. Returns the new store and the new history.
+  def writeRec(i: str, r: JournalRecord): (str -> Inst, str -> List[JournalRecord]) = {
+    val s = db.store.get(i)
+    val rr = { ...r, base: s.version }
+    (db.store.set(i, appendRec(s, rr)), ghost.history.setBy(i, h => h.append(rr)))
+  }
+
+  /// STORE-015: close message entry `id` with an outcome and a reason. The
+  /// closing appends a record to the sender's journal and increments its
+  /// version, without checking a version a firing was computed on.
+  def closeMessage(id: Id, outcome: str, reason: str, tries: int): (Db, str -> List[JournalRecord]) = {
+    val e = entryOf(id)
+    val w = writeRec(e.owner, { ...mkRec(-1, "close", "", noToken, "", -1, id), outcome: outcome })
+    ({ store: w._1, outbox: db.outbox.set(id, { ...e, open: false, outcome: outcome, reason: reason, tries: tries }) },
+     w._2)
+  }
 
   /// FIRE-012: a firing of instance `i` that resets inbox places (a withdraw of
   /// one place, the cancel of a scope) closes every entry of `i` that is open
@@ -386,17 +462,51 @@ module protocol {
   def nReports(k: (Id, int)): int =
     if (env.reports.keys().contains(k)) env.reports.get(k) else 0
 
-  /// What the receiver does with message entry `id`.
-  def receiveStatus(id: Id): str = {
+  /// Whether instance `i` has accepted the message of entry `id`, as a token
+  /// or as the message that created it. The ids are read from the journal, so
+  /// they stay with the instance after it is complete (STORE-012).
+  def holdsMessage(i: str, id: Id): bool =
+    journalOf(i).select(r => (r.kind == "inbox" or r.kind == "create") and r.token.kind == "message" and r.token.src == id)
+      .length() > 0
+
+  /// An entry of the same stream as entry `e` with a lower number is still
+  /// open. The stream is that of `streamName`.
+  def earlierOpen(e: Entry): bool = db.outbox.keys().exists(k => {
+    val x = db.outbox.get(k)
+    x.kind == "message" and x.open and x.owner == e.owner and x.target == e.target
+      and streamName(x.name) == streamName(e.name) and x.seq < e.seq
+  })
+
+  /// What a delivery of message entry `id` does, by the first rule of
+  /// STORE-016 that applies: "wait" (nothing changes), "duplicate" (delivered
+  /// before, nothing changes), "accept" (the token is written), "start" (the
+  /// message creates the instance), "retry" (an attempt is counted), or the
+  /// reason for which the entry is closed as undeliverable.
+  def deliveryStatus(id: Id): str = {
     val e = entryOf(id)
     val r = instOf(e.target)
-    val expected = if (r.m.seqIn.keys().contains(e.owner)) r.m.seqIn.get(e.owner) else -1
+    // Defect no_dedup: the id of the message is not looked up. Defect
+    // late_dedup: it is looked up only after the checks that close the entry.
+    val held = not(bug("no_dedup")) and holdsMessage(e.target, id)
     if (e.kind != "message" or not(INSTANCES.contains(e.target))) "wait"
-    else if (r.m.done) "undeliverable"
-    else if (e.seq < expected) (if (bug("no_dedup")) "accept" else "duplicate")
-    else if (e.seq == expected) "accept"
-    else if (bug("no_order_check")) "accept"
-    else "wait"
+    // Rule 1. Defect no_order_check: the stream is not looked at.
+    else if (earlierOpen(e) and not(bug("no_order_check"))) "wait"
+    // Rule 2: the key names an instance.
+    else if (r.m.created and held and not(bug("late_dedup"))) "duplicate"
+    else if (r.m.created and START_NAMES.contains(e.name)) "key_used"
+    else if (r.m.created and r.m.done) "complete"
+    else if (r.m.created and not(MESSAGE_NAMES.contains(e.name))) "no_place"
+    else if (r.m.created and held) "duplicate"
+    // Rule 2.5: the place is occupied, try again later. Defect busy_undeliverable: give up.
+    else if (r.m.created and r.m.inbox.get(e.name).length() > 0)
+      (if (bug("busy_undeliverable")) "occupied" else "wait")
+    else if (r.m.created) "accept"
+    // Rule 3: no instance has the key, and the name is that of the message start.
+    else if (START_NAMES.contains(e.name)) "start"
+    // Rule 4: unknown key, an attempt not before the next one is due.
+    else if (env.now < e.nextTry) "wait"
+    else if (e.tries + 1 >= MSG_ATTEMPTS) "unknown_key"
+    else "retry"
   }
 
   def messageToken(id: Id): Token = {
@@ -705,14 +815,16 @@ module protocol {
     }
   }
 
-  /// The clock advances only while a lease or a timer is still pending, so the
-  /// state space stays finite. It may also advance between a durable lease and
-  /// its hand-out, as a machine thread that lags behind (CONC-010).
+  /// The clock advances only while a lease, a timer or the next attempt of a
+  /// message is still pending, so the state space stays finite. It may also
+  /// advance between a durable lease and its hand-out, as a machine thread that
+  /// lags behind (CONC-010).
   action tick: bool = all {
     db.outbox.keys().exists(id => {
       val e = db.outbox.get(id)
       e.open and ((e.kind == "timer" and e.deadline > env.now)
-                  or (e.kind == "effect" and e.attempt >= 1 and e.leaseUntil >= env.now))
+                  or (e.kind == "effect" and e.attempt >= 1 and e.leaseUntil >= env.now)
+                  or (e.kind == "message" and e.nextTry > env.now))
     }),
     db' = db,
     shell' = shell,
@@ -723,13 +835,26 @@ module protocol {
   // ---------------------------------------------------------------------------
   // Messages between instances (CONC-006, CONC-007)
 
-  /// A delivery worker writes message `id` into the receiver's inbox in the
-  /// receiver's transaction. Duplicates are dropped, and only the next sequence
-  /// number of the sender is accepted. The sender entry is closed afterwards.
+  /// The transaction that creates instance `i`, by a start from outside or by a
+  /// message start whose token `t` it keeps (STORE-014, TRANS-024).
+  def writeCreate(i: str, name: str, t: Token): (str -> Inst, str -> List[JournalRecord]) =
+    writeRec(i, mkRec(-1, "create", name, t, "", -1, noId))
+
+  /// A delivery worker tries to bring message `id` to its receiver in one
+  /// transaction (STORE-016). An accepted message is written into the place of
+  /// its name and a message start creates the receiver, both in the receiver's
+  /// transaction; the sender entry is closed in a transaction of its own
+  /// afterwards (CONC-006). An undeliverable message closes the entry in the
+  /// delivery transaction, which writes nothing to the receiver. Unknown key:
+  /// the attempt is counted at the entry, which changes no instance.
   action deliver(id: Id): bool = {
     val e = entryOf(id)
-    val st = receiveStatus(id)
-    val written = writeInbox(e.target, "messages", messageToken(id))
+    val st = deliveryStatus(id)
+    val written = if (st == "start") writeCreate(e.target, e.name, messageToken(id))
+                  else if (MESSAGE_NAMES.contains(e.name)) writeInbox(e.target, e.name, messageToken(id))
+                  else (db.store, ghost.history)
+    val tries = if (st == "unknown_key") e.tries + 1 else e.tries
+    val closed = closeMessage(id, "undeliverable", st, tries)
     all {
       not(shell.halted),
       e.kind == "message", e.open,
@@ -737,56 +862,91 @@ module protocol {
       not(shell.inFlight.contains(id)),
       st != "wait",
       env' = env,
-      if (bug("close_before_deliver")) all {
+      if (bug("close_before_deliver") and Set("accept", "start").contains(st)) all {
         // Defect: close the sender entry first, keep the message in memory.
-        db' = { ...db, outbox: closeEntry(id, "delivered") },
-        shell' = { ...shell, inFlight: shell.inFlight.union(Set(id)) },
-        ghost' = ghost,
-      } else if (st == "accept") all {
+        val early = closeMessage(id, "delivered", "", e.tries)
+        all {
+          db' = early._1,
+          shell' = { ...shell, inFlight: shell.inFlight.union(Set(id)), ready: shell.ready.union(Set(e.owner)) },
+          ghost' = { ...ghost, history: early._2 },
+        }
+      } else if (st == "accept" or st == "start") all {
         db' = { ...db, store: written._1 },
         shell' = { ...shell,
                    toClose: shell.toClose.union(Set((id, "delivered"))),
                    ready: shell.ready.union(Set(e.target)) },
         ghost' = { ...ghost, history: written._2 },
-      } else all {
+      } else if (st == "duplicate") all {
         db' = db,
-        shell' = { ...shell,
-                   toClose: shell.toClose.union(Set((id, if (st == "duplicate") "delivered" else "undeliverable"))) },
+        shell' = { ...shell, toClose: shell.toClose.union(Set((id, "delivered"))) },
         ghost' = ghost,
+      } else if (st == "retry") all {
+        db' = { ...db, outbox: db.outbox.set(id, { ...e, tries: e.tries + 1, nextTry: env.now + 1 }) },
+        shell' = shell,
+        ghost' = ghost,
+      } else all {
+        // Undeliverable: the closing is part of the delivery transaction and
+        // wakes the sender, whose completion the entry may have held up.
+        db' = closed._1,
+        shell' = { ...shell, ready: shell.ready.union(Set(e.owner)) },
+        ghost' = { ...ghost, history: closed._2 },
       },
     }
   }
 
   /// The delivery worker closes the sender entry of a delivered message. The
   /// last open entry of the sender may have kept it from completing, so the
-  /// sender gets a ready hint.
-  action closeDelivered(id: Id, outcome: str): bool = all {
-    not(shell.halted),
-    shell.toClose.contains((id, outcome)),
-    db' = { ...db, outbox: closeEntry(id, outcome) },
-    shell' = { ...shell,
-               toClose: shell.toClose.exclude(Set((id, outcome))),
-               // Defect close_without_hint: the sender is not woken.
-               ready: if (bug("close_without_hint")) shell.ready else shell.ready.union(Set(entryOf(id).owner)) },
-    env' = env,
-    ghost' = ghost,
+  /// sender gets a ready hint (CONC-009). The closing is conditional on the
+  /// entry being open (STORE-015).
+  action closeDelivered(id: Id, outcome: str): bool = {
+    val closed = closeMessage(id, outcome, "", entryOf(id).tries)
+    all {
+      not(shell.halted),
+      shell.toClose.contains((id, outcome)),
+      db' = if (entryOf(id).open) closed._1 else db,
+      shell' = { ...shell,
+                 toClose: shell.toClose.exclude(Set((id, outcome))),
+                 // Defect close_without_hint: the sender is not woken.
+                 ready: if (bug("close_without_hint")) shell.ready else shell.ready.union(Set(entryOf(id).owner)) },
+      env' = env,
+      ghost' = if (entryOf(id).open) { ...ghost, history: closed._2 } else ghost,
+    }
   }
 
   /// Only for the mutant close_before_deliver: write the message from memory.
   action arrive(id: Id): bool = {
     val e = entryOf(id)
-    val st = receiveStatus(id)
-    val written = writeInbox(e.target, "messages", messageToken(id))
+    val st = deliveryStatus(id)
+    val written = if (st == "start") writeCreate(e.target, e.name, messageToken(id))
+                  else if (MESSAGE_NAMES.contains(e.name)) writeInbox(e.target, e.name, messageToken(id))
+                  else (db.store, ghost.history)
+    val writes = st == "accept" or st == "start"
     all {
       not(shell.halted),
       shell.inFlight.contains(id),
       st != "wait",
-      db' = if (st == "accept") { ...db, store: written._1 } else db,
+      db' = if (writes) { ...db, store: written._1 } else db,
       shell' = { ...shell,
                  inFlight: shell.inFlight.exclude(Set(id)),
-                 ready: if (st == "accept") shell.ready.union(Set(e.target)) else shell.ready },
+                 ready: if (writes) shell.ready.union(Set(e.target)) else shell.ready },
       env' = env,
-      ghost' = if (st == "accept") { ...ghost, history: written._2 } else ghost,
+      ghost' = if (writes) { ...ghost, history: written._2 } else ghost,
+    }
+  }
+
+  /// A start from outside with data that name the key of a late instance
+  /// (TRANS-002, STORE-014). A second start with the key is rejected and
+  /// changes nothing, so it is no step.
+  action startOutside(i: str): bool = {
+    val written = writeCreate(i, "", noToken)
+    all {
+      not(shell.halted),
+      LATE.contains(i),
+      not(db.store.get(i).m.created),
+      db' = { ...db, store: written._1 },
+      shell' = { ...shell, ready: shell.ready.union(Set(i)) },
+      env' = env,
+      ghost' = { ...ghost, history: written._2 },
     }
   }
 
@@ -806,7 +966,8 @@ module protocol {
   /// What the store answers to message `mid` of name `n` for instance `i`.
   def messageOutcome(i: str, n: str, mid: int): str = {
     val s = instOf(i)
-    if (s.m.done and not(bug("message_after_complete"))) "complete"
+    if (not(s.m.created)) "unknown"
+    else if (s.m.done and not(bug("message_after_complete"))) "complete"
     else if (accepted(i, mid) and not(bug("no_message_dedup"))) "already"
     // Defect busy_answered_as_already: a busy place is answered as already accepted.
     else if (s.m.inbox.get(n).length() > 0 and bug("busy_answered_as_already")) "already"
@@ -891,7 +1052,27 @@ module protocol {
   // ---------------------------------------------------------------------------
   // Terminal states
 
-  val allEntriesClosed: bool = db.outbox.keys().forall(id => not(db.outbox.get(id).open))
+  /// CONC-012: an open message entry that waits for its own stream, not for
+  /// another: an earlier message of the same sender, receiver and name is open,
+  /// or the place of its name at the receiver holds a token. It stays open for
+  /// good only if the receiver never consumes that token, which the
+  /// specification allows; a message that waits for a message of another name
+  /// is never stuck this way.
+  def waitsForOwnStream(id: Id): bool = {
+    val e = db.outbox.get(id)
+    val r = instOf(e.target)
+    e.kind == "message" and e.open and deliveryStatus(id) == "wait" and (
+      db.outbox.keys().exists(k => {
+        val x = db.outbox.get(k)
+        x.kind == "message" and x.open and x.owner == e.owner and x.target == e.target and x.name == e.name
+          and x.seq < e.seq
+      })
+      or (r.m.created and MESSAGE_NAMES.contains(e.name) and r.m.inbox.get(e.name).length() > 0))
+  }
+
+  /// Every entry is closed, or it is a message that waits for its own stream.
+  val allEntriesSettled: bool =
+    db.outbox.keys().forall(id => not(db.outbox.get(id).open) or waitsForOwnStream(id))
   /// Message places may keep a token for good (FIRE-008).
   val allInboxesEmpty: bool =
     INSTANCES.forall(i => BASE_PLACES.forall(p => db.store.get(i).m.inbox.get(p).length() == 0))
@@ -900,14 +1081,20 @@ module protocol {
       and shell.toClose == Set() and shell.inFlight == Set() and shell.toDispatch == Set()
       and not(shell.halted)
 
-  /// Everything committed has been carried out and answered.
-  val resolved: bool = allEntriesClosed and allInboxesEmpty and noWorkInProgress
+  /// Everything committed has been carried out and answered, except messages
+  /// that their receiver does not consume.
+  val resolved: bool = allEntriesSettled and allInboxesEmpty and noWorkInProgress
 
   /// Resolved, and no instance has anything left to fire: every instance has
   /// done all its work, so no ready hint can have been lost on the way. Each
-  /// instance is complete or waits for a message that may never come.
+  /// instance is complete, waits for a message that may never come, holds a
+  /// message that its receiver does not consume (CONC-012), or has not been
+  /// created.
   val final: bool = resolved and INSTANCES.forall(i => enabledFirings(i) == Set())
-    and INSTANCES.forall(i => db.store.get(i).m.done or db.store.get(i).m.waiting > 0)
+    and INSTANCES.forall(i => {
+      val m = db.store.get(i).m
+      m.done or nWaiting(m) > 0 or openEntries(i) != Set() or not(m.created)
+    })
 
   /// Stuttering is allowed only in a final state. A state in which no other
   /// action is enabled and that is not final is therefore a deadlock, which TLC
@@ -954,6 +1141,8 @@ module protocol {
     nondet id = shell.inFlight.oneOf()
     arrive(id),
     nondet i = INSTANCES.oneOf()
+    startOutside(i),
+    nondet i = INSTANCES.oneOf()
     nondet x = EXTERNAL.oneOf()
     receiveMessage(i, x._1, x._2),
     crash,
@@ -967,10 +1156,11 @@ module protocol {
 
   def inboxRecs(i: str): List[JournalRecord] = journalOf(i).select(r => r.kind == "inbox")
 
-  /// Records of all instances that wrote a token answering entry `id`.
+  /// Records of all instances that wrote a token answering entry `id`, or that
+  /// a message of entry `id` created.
   def answers(id: Id): Set[JournalRecord] =
     INSTANCES.map(i => journalOf(i).indices().map(k => journalOf(i)[k])).flatten()
-      .filter(r => r.kind == "inbox" and r.token.src == id)
+      .filter(r => (r.kind == "inbox" or r.kind == "create") and r.token.src == id)
 
   /// CONC-001, STORE-003, FIRE-001: the writes to each instance form a chain;
   /// the k-th record was computed on version k, and the version counts them.
@@ -1066,12 +1256,61 @@ module protocol {
     res._2
   }))
 
-  /// CONC-006, CONC-007: each message reaches the receiver at most once, and
-  /// the messages of one sender to one receiver arrive in the sender's order.
-  val MessagesOnceInSenderOrder: bool = INSTANCES.forall(r => others(r).forall(s => {
-    val got = journalOf(r).select(x => x.kind == "inbox" and x.token.kind == "message" and x.token.sender == s)
-    got.indices().forall(k => got[k].token.seq == k)
-  }))
+  /// The records of instance `r` that accepted a message of sender `s` with
+  /// name `n`: a token in its place, or the creation by a message start.
+  def acceptedOf(r: str, s: str, n: str): List[JournalRecord] =
+    journalOf(r).select(x => (x.kind == "inbox" or x.kind == "create") and x.token.kind == "message"
+                             and x.token.sender == s and x.place == n)
+
+  /// CONC-006, CONC-007, STORE-016: each message reaches the receiver at most
+  /// once, and the messages of one stream (sender, receiver, name) arrive in
+  /// the sender's order. A message of the stream that is undeliverable leaves
+  /// a gap. Nothing is said about the order of different names.
+  val MessagesOnceInStreamOrder: bool = INSTANCES.forall(r => others(r).forall(s => SEND_NAMES.forall(n => {
+    val got = acceptedOf(r, s, n)
+    got.indices().forall(k => k == 0 or got[k - 1].token.seq < got[k].token.seq)
+  })))
+
+  /// CONC-006, CONC-012, STORE-016: a message is closed as undeliverable only
+  /// if its receiver never takes it: the receiver is complete, has no place
+  /// for the name, or exists already for a message start (the key is used),
+  /// or no instance had the key at the last of the allowed attempts. A message
+  /// that only waits (an earlier message of its stream is open, or the place
+  /// is occupied) is not given up, and an undeliverable message never reached
+  /// the receiver.
+  val UndeliverableOnlyForGood: bool = db.outbox.keys().forall(id => {
+    val e = db.outbox.get(id)
+    val r = db.store.get(e.target).m
+    (e.kind == "message" and e.outcome == "undeliverable") implies and {
+      answers(id) == Set(),
+      if (e.reason == "complete") r.created and r.done
+      else if (e.reason == "no_place") r.created and not(MESSAGE_NAMES.contains(e.name)) and not(START_NAMES.contains(e.name))
+      else if (e.reason == "key_used") r.created and START_NAMES.contains(e.name)
+      else if (e.reason == "unknown_key") e.tries == MSG_ATTEMPTS
+      else false,
+    }
+  })
+
+  /// CONC-012: an attempt is counted only when no instance had the key, and
+  /// no more than the limit.
+  val MessageTriesBounded: bool = db.outbox.keys().forall(id => {
+    val e = db.outbox.get(id)
+    e.kind == "message" implies (0 <= e.tries and e.tries <= MSG_ATTEMPTS)
+  })
+
+  /// STORE-014, TRANS-024: an instance is created once, by its first journal
+  /// record, and exists from then on; an instance whose key was used from the
+  /// beginning has no creation record.
+  val CreatedOnce: bool = INSTANCES.forall(i => {
+    val j = journalOf(i)
+    val creates = j.indices().filter(k => j[k].kind == "create")
+    and {
+      creates.size() <= 1,
+      creates.forall(k => k == 0),
+      LATE.contains(i) or creates == Set(),
+      db.store.get(i).m.created == (not(LATE.contains(i)) or creates.size() == 1),
+    }
+  })
 
   /// TIME-001: a timer token is written only when the clock has reached the
   /// stored deadline.
@@ -1086,7 +1325,7 @@ module protocol {
     val s = db.store.get(i)
     s.m.done implies and {
       BASE_PLACES.forall(p => s.m.inbox.get(p).length() == 0),
-      s.m.waiting == 0,
+      nWaiting(s.m) == 0,
       openEntries(i) == Set(),
       s.journal.length() > 0 and s.journal[s.journal.length() - 1].kind == "complete",
     }
@@ -1145,7 +1384,7 @@ module protocol {
       and {
         resetPlaces(j[k]).forall(p => after.inbox.get(p).length() == 0),
         PLACES.exclude(resetPlaces(j[k])).forall(p => after.inbox.get(p) == before.inbox.get(p)),
-        after.waiting == (if (j[k].kind == "cancel") 0 else before.waiting),
+        after.waiting == (if (j[k].kind == "cancel") MESSAGE_NAMES.mapBy(n => 0) else before.waiting),
         { ...after, inbox: before.inbox, waiting: before.waiting } == before,
       }
     })
@@ -1162,7 +1401,7 @@ module protocol {
     val j = journalOf(i)
     val lastCancel = j.indices().filter(k => j[k].kind == "cancel").fold(-1, (a, b) => if (a > b) a else b)
     (lastCancel >= 0 and j.slice(lastCancel + 1, j.length()).select(r => r.kind == "await").length() == 0)
-      implies db.store.get(i).m.waiting == 0
+      implies nWaiting(db.store.get(i).m) == 0
   })
 
   /// Whether the shell has seen the firing that closed entry `id`: it has
@@ -1196,11 +1435,12 @@ module protocol {
   val OneMessageWaits: bool =
     INSTANCES.forall(i => MESSAGE_NAMES.forall(n => db.store.get(i).m.inbox.get(n).length() <= 1))
 
-  /// EXEC-006, EXEC-007, FIRE-008: an accepted message stays in its place until
-  /// a catch consumes it, also when the instance completes without it.
+  /// EXEC-006, EXEC-007, FIRE-008: an accepted message, from outside or from
+  /// another instance, stays in its place until a catch consumes it, also when
+  /// the instance completes without it.
   val MessageKeptUntilConsumed: bool = INSTANCES.forall(i => {
     val s = db.store.get(i)
-    externalRecs(i).foldl(true, (ok, r) => ok and (
+    inboxRecs(i).select(r => MESSAGE_NAMES.contains(r.place)).foldl(true, (ok, r) => ok and (
       s.m.inbox.get(r.place).select(t => t.tid == r.token.tid).length() == 1
         or journalOf(i).select(x => x.kind == "catch" and x.token.tid == r.token.tid).length() == 1))
   })
@@ -1234,7 +1474,10 @@ module protocol {
     AtMostOneResultPerEffect,
     AttemptsBounded,
     InboxConsumedInCommitOrder,
-    MessagesOnceInSenderOrder,
+    MessagesOnceInStreamOrder,
+    UndeliverableOnlyForGood,
+    MessageTriesBounded,
+    CreatedOnce,
     TimerNotEarly,
     CompleteMeansQuiet,
     ResetTakesBack,

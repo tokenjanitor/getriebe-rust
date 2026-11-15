@@ -8,14 +8,14 @@ accept_duplicate_result   AtMostOneResultPerEffect    effects
 unbounded_retry           AttemptsBounded             effects
 restart_skips_leased      OutboxEntryRecoverable      effects
 new_id_on_retry           EffectIdStable              effects
-consume_any               InboxConsumedInCommitOrder  messages
+consume_any               InboxConsumedInCommitOrder  timers
 timer_early               TimerNotEarly               effects
 complete_with_open_entry  CompleteMeansQuiet          effects
 lose_last_commit          NoCommittedFiringLost       effects
 inbox_unjournaled         ReplayEqualsMarking         effects
 close_before_deliver      OutboxEntryRecoverable      messages
-no_dedup                  MessagesOnceInSenderOrder   messages
-no_order_check            MessagesOnceInSenderOrder   messages
+no_dedup                  MessagesOnceInStreamOrder   messages
+no_order_check            MessagesOnceInStreamOrder   streams
 no_restart_scan           terminal                    messages
 reply_before_commit       NothingUncommittedVisible   effects
 dispatch_before_lease     NothingUncommittedVisible   effects
@@ -42,3 +42,6 @@ cancel_drops_messages     MessageKeptUntilConsumed    cancelmsg
 accept_withdrawn_result   NoAnswerAfterWithdrawn      cancel
 lease_after_withdraw      AtMostOneStaleHandOut       cancel
 keep_handouts_after_close NoHandOutAfterClosingSeen   cancel
+seq_per_receiver          terminal                    streams
+busy_undeliverable        UndeliverableOnlyForGood    streams
+late_dedup                UndeliverableOnlyForGood    starts

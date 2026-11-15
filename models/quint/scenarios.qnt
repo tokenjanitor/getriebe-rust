@@ -13,9 +13,14 @@ module scenarios {
     INSTANCES = Set("a", "b"),
     EFFECT_INSTANCES = Set("a", "b"),
     SENDERS = Set("a", "b"),
+    RECEIVERS = Set(),
     WORKERS = Set(1, 2),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 2,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(2),
     MAX_ATTEMPTS = 2,
@@ -47,7 +52,6 @@ module scenarios {
   pure val a1: Id = ("a", 1)
 
   def results(i: str): List[Token] = db.store.get(i).m.inbox.get("results")
-  def messages(i: str): List[Token] = db.store.get(i).m.inbox.get("messages")
 
   /// 1. Happy path: request an effect, hand it out, get the result, consume it,
   ///    complete.
@@ -221,57 +225,7 @@ module scenarios {
       .then(commit(2, "none"))
       .expect(and { Safety, db.store.get("a").version == 2 })
 
-  /// 7. A crash between the delivery of a message and the closing of the
-  ///    sender's entry: the message is delivered again and dropped as a
-  ///    duplicate.
-  run duplicateDeliveryTest =
-    init
-      .then(fire("a", "send", ""))
-      .then(deliver(a0))
-      .then(crash)
-      .then(deliver(a0))
-      .then(closeDelivered(a0, "delivered"))
-      .expect(and { Safety, messages("b").length() == 1, not(db.outbox.get(a0).open) })
-
-  /// 8. Two messages of one sender, delivery of the second tried first: it
-  ///    waits until the first has arrived.
-  run senderOrderTest =
-    init
-      .then(fire("a", "send", ""))
-      .then(fire("a", "send", ""))
-      .expect(receiveStatus(a1) == "wait")
-      .then(deliver(a0))
-      .expect(receiveStatus(a1) == "accept")
-      .then(deliver(a1))
-      .expect(and { Safety, messages("b").length() == 2, messages("b")[0].seq == 0, messages("b")[1].seq == 1 })
-
-  run senderOrderWaitsTest =
-    init
-      .then(fire("a", "send", ""))
-      .then(fire("a", "send", ""))
-      .then(deliver(a1).fail())
-
-  /// 8b. A sender that set a timer before it sends: the message still carries
-  ///     sequence number 0 for its receiver and is delivered.
-  run sequencePerReceiverTest =
-    init
-      .then(fire("a", "timer", ""))
-      .then(fire("a", "send", ""))
-      .expect(db.outbox.get(a1).seq == 0)
-      .then(deliver(a1))
-      .expect(and { Safety, messages("b").length() == 1 })
-
-  /// 9. Wake-up race: a message for b arrives, then the process crashes and the
-  ///    hint that b has work is lost. The restart scan finds b again, and b
-  ///    consumes the message.
-  run wakeRaceTest =
-    init
-      .then(fire("a", "send", ""))
-      .then(deliver(a0))
-      .then(crash)
-      .expect(shell.ready.contains("b"))
-      .then(fire("b", "consume", "messages"))
-      .expect(and { Safety, messages("b") == List() })
+  // Messages between instances: see the module instanceScenarios.
 
   /// 10. A commit error with unknown outcome: the engine stops, answers nothing
   ///     and dispatches nothing until the restart; both outcomes are consistent.
@@ -344,9 +298,14 @@ module workflowScenarios {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set("a"),
     WORKERS = Set(1),
     MAX_EFFECTS = 1,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 2,
     DEADLINES = Set(2),
     MAX_ATTEMPTS = 2,
@@ -577,9 +536,14 @@ module messageScenarios {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set(),
     SENDERS = Set("a"),
+    RECEIVERS = Set("a"),
     WORKERS = Set(1),
     MAX_EFFECTS = 0,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 0,
     DEADLINES = Set(1),
     MAX_ATTEMPTS = 1,
@@ -628,9 +592,14 @@ module cancelScenarios {
     INSTANCES = Set("a"),
     EFFECT_INSTANCES = Set("a"),
     SENDERS = Set("a"),
+    RECEIVERS = Set("a"),
     WORKERS = Set(1),
     MAX_EFFECTS = 2,
     MAX_MESSAGES = 0,
+    SEND_NAMES = Set(),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
     MAX_TIMERS = 1,
     DEADLINES = Set(2),
     MAX_ATTEMPTS = 2,
@@ -826,7 +795,7 @@ module cancelScenarios {
     init
       .then(fire("a", "await", ""))
       .then(fire("a", "cancel", ""))
-      .expect(db.store.get("a").m.waiting == 0)
+      .expect(nWaiting(db.store.get("a").m) == 0)
       .then(fire("a", "complete", ""))
       .expect(and { Safety, db.store.get("a").m.done })
 
@@ -838,7 +807,7 @@ module cancelScenarios {
       .then(receiveMessage("a", "pay", 0))
       .then(fire("a", "await", ""))
       .then(fire("a", "cancel", ""))
-      .expect(and { Safety, inbox("pay").length() == 1, db.store.get("a").m.waiting == 0 })
+      .expect(and { Safety, inbox("pay").length() == 1, nWaiting(db.store.get("a").m) == 0 })
       .then(fire("a", "complete", ""))
       .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1 })
 
@@ -849,7 +818,7 @@ module cancelScenarios {
       .then(fire("a", "await", ""))
       .then(fire("a", "cancel", ""))
       .then(receiveMessage("a", "pay", 0))
-      .expect(and { Safety, inbox("pay").length() == 1, db.store.get("a").m.waiting == 0 })
+      .expect(and { Safety, inbox("pay").length() == 1, nWaiting(db.store.get("a").m) == 0 })
       .then(fire("a", "complete", ""))
       .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1 })
 
@@ -887,4 +856,353 @@ module cancelScenarios {
         answers(a0) == Set(),
         answers(a1).size() == 1,
       })
+}
+
+/**
+ * Messages between instances (CONC-006, CONC-007, CONC-012, STORE-014 to
+ * STORE-016, TRANS-024): one sender, a receiver with the places x and y, and a
+ * receiver whose key is unused at the beginning and whose process has the
+ * message start s. The name z has no place.
+ */
+module instanceScenarios {
+  import protocol(
+    INSTANCES = Set("a", "b", "c"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    RECEIVERS = Set("b", "c"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 3,
+    SEND_NAMES = Set("x", "y", "s", "z"),
+    START_NAMES = Set("s"),
+    LATE = Set("c"),
+    MSG_ATTEMPTS = 2,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 2,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("x", "y"),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 3,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  action beginKind(w: int, i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(w, i, f)
+  }
+
+  action fire(i: str, kind: str, place: str): bool =
+    beginKind(1, i, kind, place).then(commit(1, "none")).then(reply(1))
+
+  /// Instance `i` sends a message of name `n` to instance `j`.
+  action beginSend(i: str, j: str, n: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == "send" and f.target == j and f.name == n).oneOf()
+    begin(1, i, f)
+  }
+
+  action send(i: str, j: str, n: str): bool = beginSend(i, j, n).then(commit(1, "none")).then(reply(1))
+
+  /// Instance `i` waits for a message of name `n` and catches it.
+  action catchMessage(i: str, n: str): bool = fire(i, "await", n).then(fire(i, "catch", n))
+
+  pure val a0: Id = ("a", 0)
+  pure val a1: Id = ("a", 1)
+  pure val a2: Id = ("a", 2)
+  pure val a3: Id = ("a", 3)
+
+  def place(i: str, n: str): List[Token] = db.store.get(i).m.inbox.get(n)
+  def entry(id: Id): Entry = db.outbox.get(id)
+  def lastRecord(i: str): JournalRecord = journalOf(i)[journalOf(i).length() - 1]
+
+  /// 1. A crash between the delivery of a message and the closing of the
+  ///    sender's entry: the next delivery finds the id accepted, so the message
+  ///    arrives once and the entry is closed as delivered, with a record in the
+  ///    sender's journal (STORE-015, STORE-016 rule 2.1).
+  run duplicateDeliveryTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(deliver(a0))
+      .then(crash)
+      .expect(and { entry(a0).open, deliveryStatus(a0) == "duplicate" })
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .expect(and {
+        Safety,
+        place("b", "x").length() == 1,
+        entry(a0).outcome == "delivered",
+        lastRecord("a").kind == "close",
+        lastRecord("a").entry == a0,
+      })
+
+  /// 2. The same crash, and the receiver completes before the next delivery:
+  ///    the id is looked up before the completion, so the message is
+  ///    delivered, not undeliverable (STORE-012, STORE-016).
+  run duplicateAfterCompletionTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(deliver(a0))
+      .then(crash)
+      .then(fire("b", "complete", ""))
+      .expect(deliveryStatus(a0) == "duplicate")
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, entry(a0).outcome == "delivered", db.store.get("b").m.done, db.store.get("a").m.done })
+
+  /// 3. Two messages of one stream: the second waits while the first is open,
+  ///    and then while the first occupies the place, without counting an
+  ///    attempt; it is accepted once the receiver has caught the first
+  ///    (CONC-007, CONC-012).
+  run streamOrderTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "x"))
+      .expect(and { entry(a0).seq == 1, entry(a1).seq == 2, deliveryStatus(a1) == "wait" })
+      .then(deliver(a0))
+      .expect(deliveryStatus(a1) == "wait")
+      .then(closeDelivered(a0, "delivered"))
+      .expect(and { deliveryStatus(a1) == "wait", place("b", "x").length() == 1 })
+      .then(catchMessage("b", "x"))
+      .expect(deliveryStatus(a1) == "accept")
+      .then(deliver(a1))
+      .then(closeDelivered(a1, "delivered"))
+      .expect(and { Safety, place("b", "x")[0].seq == 2, entry(a1).tries == 0 })
+
+  run streamOrderWaitsTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "x"))
+      .then(deliver(a1).fail())
+
+  /// 4. A1, A2, B, and the receiver takes B first: A2 waits for the place of
+  ///    A1, B has a stream of its own and is not held back. The receiver
+  ///    catches B, then A1, then A2, and both complete.
+  run reversePickUpTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "y"))
+      .expect(entry(a2).seq == 1)
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .expect(and { deliveryStatus(a1) == "wait", deliveryStatus(a2) == "accept" })
+      .then(deliver(a2))
+      .then(closeDelivered(a2, "delivered"))
+      .then(catchMessage("b", "y"))
+      .then(catchMessage("b", "x"))
+      .then(deliver(a1))
+      .then(closeDelivered(a1, "delivered"))
+      .then(catchMessage("b", "x"))
+      .then(fire("a", "complete", ""))
+      .then(fire("b", "complete", ""))
+      .expect(and { Safety, final, journalOf("b").select(r => r.kind == "catch").length() == 3 })
+
+  /// 5. The numbers count per stream: a timer entry before and a message of
+  ///    another name between do not change them.
+  run sequencePerStreamTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "y"))
+      .then(send("a", "b", "x"))
+      .expect(and { entry(a1).seq == 1, entry(a2).seq == 1, entry(a3).seq == 2 })
+
+  /// 6. A message to a complete instance is closed as undeliverable in the
+  ///    delivery transaction, which wakes the sender; the sender completes.
+  run completeReceiverTest =
+    init
+      .then(fire("b", "complete", ""))
+      .then(send("a", "b", "x"))
+      .expect(deliveryStatus(a0) == "complete")
+      .then(deliver(a0))
+      .expect(and {
+        not(entry(a0).open), entry(a0).outcome == "undeliverable", entry(a0).reason == "complete",
+        lastRecord("a").kind == "close", shell.ready.contains("a"),
+      })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, journalOf("b").length() == 1 })
+
+  /// 7. A name without a place at the receiver is undeliverable at once.
+  run noPlaceTest =
+    init
+      .then(send("a", "b", "z"))
+      .then(deliver(a0))
+      .expect(and { Safety, entry(a0).reason == "no_place", journalOf("b") == List() })
+
+  /// 8. A follow-up message before the start message: no instance has the key,
+  ///    so it is tried again, and an attempt is counted. The start message
+  ///    creates the instance, and the follow-up is then accepted at once, before
+  ///    its next attempt is due (CONC-012, STORE-016 rules 2 to 4, TRANS-024).
+  run startThenFollowUpTest =
+    init
+      .then(send("a", "c", "x"))
+      .then(send("a", "c", "s"))
+      .expect(deliveryStatus(a0) == "retry")
+      .then(deliver(a0))
+      .expect(and { entry(a0).open, entry(a0).tries == 1, entry(a0).nextTry == 1, deliveryStatus(a0) == "wait" })
+      .then(deliver(a1))
+      .expect(and { db.store.get("c").m.created, journalOf("c")[0].kind == "create", deliveryStatus(a0) == "accept" })
+      .then(closeDelivered(a1, "delivered"))
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .then(catchMessage("c", "x"))
+      .expect(and { Safety, entry(a0).outcome == "delivered", entry(a0).tries == 1, entry(a1).outcome == "delivered" })
+
+  /// 9. A message to a key that no instance takes: tried again after the retry
+  ///    delay, and undeliverable once the attempts reach the limit; the sender
+  ///    completes.
+  run unknownKeyTest =
+    init
+      .then(send("a", "c", "x"))
+      .then(deliver(a0))
+      .expect(deliveryStatus(a0) == "wait")
+      .then(tick)
+      .expect(deliveryStatus(a0) == "unknown_key")
+      .then(deliver(a0))
+      .expect(and { entry(a0).reason == "unknown_key", entry(a0).tries == 2, not(db.store.get("c").m.created) })
+      .then(fire("a", "complete", ""))
+      .then(fire("b", "complete", ""))
+      .expect(and { Safety, final })
+
+  /// 10. A second start message with the key: it waits for the first of its
+  ///     stream, which creates the instance, and then finds the key used.
+  run secondStartTest =
+    init
+      .then(send("a", "c", "s"))
+      .then(send("a", "c", "s"))
+      .expect(deliveryStatus(a1) == "wait")
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .expect(deliveryStatus(a1) == "key_used")
+      .then(deliver(a1))
+      .expect(and { Safety, entry(a1).reason == "key_used", journalOf("c").length() == 1 })
+
+  /// 11. A start from outside uses the key; a start message finds it used,
+  ///     also after the instance has completed.
+  run outsideStartTest =
+    init
+      .then(startOutside("c"))
+      .then(fire("c", "complete", ""))
+      .then(send("a", "c", "s"))
+      .expect(deliveryStatus(a0) == "key_used")
+      .then(deliver(a0))
+      .expect(and { Safety, entry(a0).reason == "key_used" })
+
+  /// 12. A crash between the creation by a start message and the closing: the
+  ///     next delivery finds the id at the instance it created and closes the
+  ///     entry as delivered; the instance is created once.
+  run startCrashTest =
+    init
+      .then(send("a", "c", "s"))
+      .then(deliver(a0))
+      .then(crash)
+      .expect(deliveryStatus(a0) == "duplicate")
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .expect(and { Safety, entry(a0).outcome == "delivered", journalOf("c").length() == 1 })
+
+  /// 13. Wake-up race: a message for a waiting catch arrives, then the process
+  ///     crashes and the hint is lost. The restart scan finds the receiver.
+  run wakeRaceTest =
+    init
+      .then(fire("b", "await", "x"))
+      .then(send("a", "b", "x"))
+      .then(deliver(a0))
+      .then(crash)
+      .expect(shell.ready.contains("b"))
+      .then(fire("b", "catch", "x"))
+      .expect(and { Safety, place("b", "x") == List() })
+}
+
+/**
+ * The order of the old model, one sequence per sender and receiver (the
+ * mutant seq_per_receiver), with a receiver that waits for one message.
+ * The sender sends A1, A2 (name x) and B (name y), the receiver waits for B
+ * first: A2 waits for the place that A1 occupies, B waits for A2, and the
+ * receiver takes nothing but B. No step is left, and the state is not final.
+ */
+module blockadeScenarios {
+  import protocol(
+    INSTANCES = Set("a", "b"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    RECEIVERS = Set("b"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 3,
+    SEND_NAMES = Set("x", "y"),
+    START_NAMES = Set(),
+    LATE = Set(),
+    MSG_ATTEMPTS = 1,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 0,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("x", "y"),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 1,
+    BUGS = Set("seq_per_receiver")
+  ).* from "./protocol"
+
+  action beginKind(w: int, i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(w, i, f)
+  }
+
+  action fire(i: str, kind: str, place: str): bool =
+    beginKind(1, i, kind, place).then(commit(1, "none")).then(reply(1))
+
+  action beginSend(i: str, j: str, n: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == "send" and f.target == j and f.name == n).oneOf()
+    begin(1, i, f)
+  }
+
+  action send(i: str, j: str, n: str): bool = beginSend(i, j, n).then(commit(1, "none")).then(reply(1))
+
+  pure val a0: Id = ("a", 0)
+  pure val a1: Id = ("a", 1)
+  pure val a2: Id = ("a", 2)
+
+  /// The blockade of the old order: shown, and not final.
+  run blockadeTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "y"))
+      .expect(db.outbox.get(a2).seq == 3)
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .then(fire("b", "await", "y"))
+      .expect(and {
+        Safety,
+        deliveryStatus(a1) == "wait",
+        deliveryStatus(a2) == "wait",
+        enabledFirings("a") == Set(),
+        enabledFirings("b") == Set(),
+        shell.toClose == Set(),
+        not(final),
+      })
+
+  run blockadeNoDeliveryTest =
+    init
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "x"))
+      .then(send("a", "b", "y"))
+      .then(deliver(a0))
+      .then(closeDelivered(a0, "delivered"))
+      .then(fire("b", "await", "y"))
+      .then(deliver(a2).fail())
 }
