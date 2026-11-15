@@ -11,8 +11,14 @@ use statur_compiler::compile;
 // compiler does not translate yet wait for their constructs.
 #[test]
 fn quick_is_enough_for_the_examples() {
-    let (files, _) = translatable(example_files());
-    assert!(files.len() >= 5, "the examples that compile: {files:?}");
+    let (files, mut skipped) = translatable(example_files());
+    // A model that stops compiling must not drop out of the test unnoticed.
+    skipped.sort();
+    assert_eq!(
+        skipped,
+        ["intro/ordering.statur", "intro/payment.statur"],
+        "the examples the compiler does not translate yet"
+    );
     let bundle = compile(&sources(&files)).expect("the examples compile");
     let configuration = Configuration::new(Profile::Quick);
     for process in &bundle.processes {

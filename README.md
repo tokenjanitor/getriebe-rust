@@ -43,6 +43,7 @@ Commands, run from any directory. The stages and their rules are described in [d
 | `scripts/trusted.sh` | lists the trusted shortcuts of the net core | |
 | `scripts/diagrams.sh` | writes the diagrams of the example files into `examples/README.md`; `--check` only compares | |
 | `scripts/bench.sh` | reference benchmark ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
+| `scripts/bench-check.sh` | measurement of the model check ([docs/benchmark.md](docs/benchmark.md#model-check)); `--quick` for a short run | about 12 min |
 
 Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run in S2, or by hand with
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.

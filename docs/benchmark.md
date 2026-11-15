@@ -129,8 +129,9 @@ big on purpose. It fixes the budgets of the profiles. Nothing fails because a nu
     and the alternatives of a write (SOUND-004).
 - **Run:** `check` with the budget of 2,500,000 states, above every profile, so that the table shows what each
   profile would have found. Each case runs in a process of its own, so that its peak memory is its own, and repeats up
-  to five times for the median; a case that has taken more than 20 s in total stops repeating. *Search ended* says whether the search
-  finished or the budget ended it; the verdicts are those of `P-COMPLETE`, `P-SAFE` and `P-LIVE`.
+  to five times for the median; a case that has taken more than 20 s in total stops repeating. *Search ended* says
+  whether the search finished or the budget ended it; the verdicts are those of `P-COMPLETE`, `P-SAFE` and `P-LIVE`,
+  in this order.
 - **Not measured:** the time of the compiler, and the replay of counterexamples beyond what `check` does.
 
 ### Running it
@@ -233,14 +234,21 @@ and edges are exact.
 - **The examples are small, one of them less so.** Eight of the nine have at most 108 states and take under 0.5 ms.
   `order_multi_approval` has 6,216 states (41 ms), a third of the budget of `quick` (20,000 states); no example ends
   *unknown*. The headroom of `quick` is therefore about 3 times, not a large margin.
+- **A verdict is not good news by itself.** Five of the nine examples have `P-COMPLETE` violated. In the three
+  examples looked at (`order_approval`, `payment_wait`, `order_release_corrected`) the counterexample is the run
+  described in the note on unset control variables in `soundness.md`: a task answers with a result that leaves a
+  control variable unset, and the branch on it then enables nothing. That is a finding about the assumption that the handler returns the variable; it is not
+  a flaw of the explorer, and it is why `quick` ending with a verdict does not mean the model is sound. The other two
+  (`order_release`, `order_multi_approval`) were not looked at.
 - **Parallel branches are what makes the state count explode,** by a factor of 4 for each branch of a plain parallel
   part (`wide`): 6 branches are 4,099 states, 8 are 65,539, 10 are 1,048,579 and 12 do not end within 2.5 million.
   A choice per branch (`wide-choice`) is steeper: 4 branches are 234,369 states and 5 do not end. Against the
-  profiles: `quick` ends 6 plain branches, `standard` 8 (or 4 branches with a choice each), `thorough` 10.
+  profiles: `quick` ends 6 plain branches (7 by the factor, not measured), `standard` 8 and `thorough` 10; with a
+  choice per branch, `quick` and `standard` end 3 branches and `thorough` 4.
 - **A flaw behind a wide part is found only if the whole part is explored.** `wide-flawed(8)` has 196,631 states,
-  just inside `standard`, and gives `V` for `P-SAFE`. At 10 branches the search needs about 3.1 million states
-  (three times `wide(10)`, as at 4 and at 8 branches; this is the one number here that is read off the pattern and
-  not measured), the budget ends it, and the verdicts are all *unknown*, even under `thorough`. The explorer is
+  just inside `standard`; `P-COMPLETE` and `P-LIVE` are violated and `P-SAFE` holds, as at 4 branches. At 10
+  branches the search needs about 3.1 million states (three times `wide(10)`, as at 4 and at 8 branches; read off the
+  pattern, not measured), the budget ends it, and the verdicts are all *unknown*, even under `thorough`. The explorer is
   breadth-first, so it reaches the flaw only after the states of all shorter runs.
 - **Long models are cheap in states, dearer in time and memory per state.** `chain(1000)` has 3,002 states and takes
   0.24 s and 307 MiB; `blocks(200, 3)` has 13,002 states and takes 1.3 s and 467 MiB. The cost per state grows with
@@ -252,15 +260,17 @@ and edges are exact.
   alternatives for the write, and each one clones the state. `decisions(8)` has 89,550 states, which is inside
   `standard`, but 5.8 million edges, and it took 300 s. `decisions(6)` takes 3.4 s. The budget counts states, so the
   time of a check is not bounded by the profile. A limit on the edges would bound it; the explorer has none.
-- **Time per state falls as the graph grows,** from about 500,000 states per second for tiny models to 35,000 to
-  40,000 at one to two million states. The memory is about 0.9 to 1.7 KB per state in these models.
-- **The profiles.** On this machine the checks of the three profiles take, for the models above that reach the budget,
-  about 0.5 s (`quick`), 5 s (`standard`) and 60 s (`thorough`), with at most about 0.1, 0.4 and 4 GiB. The
-  exceptions are those in the two points above: many nodes and many control variables in one task.
+- **Time per state falls as the graph grows,** from about 500,000 states per second for tiny models to 34,000 to
+  43,000 at one to two and a half million states. The memory is about 0.8 to 1.8 KB per state in the `wide` families.
+- **The profiles.** No case ends exactly at the budget of `quick` or `standard`; read off the rates, a check that uses
+  the whole budget takes roughly 0.1 s at 20,000 states (`wide-choice(3)`: 10,691 states in 69 ms) and 4 s at 200,000
+  (`wide-choice(4)`: 234,369 states in 4.4 s), and about 70 s at 2,000,000 (`wide-flawed(10)`: 2,500,000 states in
+  71 s), with 0.3 GiB at 200,000 states and up to 4 GiB at 2,000,000. The exceptions are the two points above: many
+  nodes, and many control variables in one task.
 - **The cost of a state before and after the prefilter.** Until this change `expand` asked the net for the binding of
   every transition in every state, and the net scans all places for each. The cost of a state was then the number of
   transitions times the number of places. `expand` now first compares the token counts with the tokens each
   transition needs. On this machine, measured once on each side with the load as above: `chain(100)` 39 ms to 1.9 ms,
   `chain(1000)` 54 s to 0.24 s, `blocks(200, 3)` 185 s to 1.3 s, `blocks(50, 6)` 704 s to 19 s. The numbers of
-  states and edges did not change. Models of the shape `wide` and `decisions` do not gain: their states have many
-  enabled transitions, not many disabled ones.
+  states and edges did not change. `decisions(8)` did not gain: its cost is in the edges. The numbers before the change
+  were taken from runs that are not kept.

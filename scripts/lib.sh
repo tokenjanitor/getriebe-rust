@@ -33,6 +33,7 @@ print_machine() {
       echo "- macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
       ;;
     Linux)
+      local cpu
       cpu="$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)"
       echo "- ${cpu:-$(uname -m) CPU}, $(nproc) cores, $(awk '/^MemTotal:/ { print int($2 / 1048576 + 0.5) }' /proc/meminfo) GiB"
       echo "- $(uname -sr), $(uname -m)"

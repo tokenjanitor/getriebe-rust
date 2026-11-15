@@ -240,7 +240,7 @@ fn measure(case: &Case, budget: usize, reps: usize) -> Measured {
         let report = check(process, &configuration).expect("the process can be checked");
         times.push(start.elapsed().as_secs_f64() * 1000.0);
         last = Some(report);
-        // A run of more than ten seconds is measured once more only if it is still the first.
+        // A case that has taken more than 20 s in all stops repeating.
         if times.iter().sum::<f64>() > 20_000.0 {
             break;
         }
@@ -358,9 +358,11 @@ fn main() {
     if args.iter().any(|a| a == "--help") {
         println!(
             "usage: bench-check.sh [--quick] [--budget <states>] [--reps <n>] [--family <name>]\n\n\
-             Measures the model check: states, edges and time on the examples and on generated models. --quick \
-             measures fewer and smaller models, once each; --family measures one family of models. The budget of a measurement is {MEASURE_BUDGET} states \
-             unless given."
+             Measures the model check: states, edges and time on the examples and on generated models.\n\
+             --quick   fewer and smaller models, once each\n\
+             --family  one family: example, wide, wide-choice, wide-flawed, blocks, chain, counters, decisions\n\
+             --budget  the states a check may create (default {MEASURE_BUDGET})\n\
+             --reps    the runs of a case for the median (default 5, 1 with --quick)"
         );
         return;
     }
@@ -390,6 +392,12 @@ fn main() {
         println!("Left out, not translated yet: {}.\n", skipped.join(", "));
     }
     let only = arg(&args, "--family");
+    if let Some(f) = only.as_deref()
+        && !cases.iter().any(|c| c.family == f)
+    {
+        eprintln!("no family `{f}`; see --help");
+        std::process::exit(2);
+    }
     let mut family = "";
     for (index, case) in cases.iter().enumerate() {
         if only.as_deref().is_some_and(|f| f != case.family) {
