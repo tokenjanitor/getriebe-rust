@@ -15,7 +15,7 @@ names is checked in review.
 | CONC-001 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::FiringsFormChain, crates/statur-shell/tests/model_based.rs |
 | CONC-002 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, models/quint/protocol.qnt::EventuallyResolved, crates/statur-shell/tests/model_based.rs, crates/statur-shell/tests/messages.rs |
 | CONC-003 | concurrency.md | tested | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, models/quint/protocol.qnt::enabledFirings, models/quint/protocol.qnt::Safety, crates/statur-shell/tests/guards.rs, crates/statur-shell/tests/model_based.rs |
-| CONC-004 | concurrency.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/guards.rs, crates/statur-shell/tests/intro.rs |
+| CONC-004 | concurrency.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/guards.rs |
 | CONC-005 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
 | CONC-006 | concurrency.md | open | models/quint/protocol.qnt::MessagesOnceInSenderOrder, models/quint/protocol.qnt::quiescent, models/quint/protocol.qnt::EventuallyResolved |
 | CONC-007 | concurrency.md | open | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |

@@ -176,12 +176,23 @@ impl Example {
         changed
     }
 
-    /// Waits until the engine is idle with exactly `held` attempts with their handlers: those the test holds back with
-    /// a hanging fake. `Engine::wait_idle` does not wait for handlers, so this also waits for the effect worker to tell
-    /// that every other attempt has ended with its result or its failure token. The notices of the steps before the
-    /// engine became idle have arrived when `wait_idle` returns; if none of them changed an effect and only the held
-    /// attempts are with their handlers, nothing is under way.
-    fn settle(&mut self, held: usize) {
+    /// Waits until the engine is idle with exactly the attempts in `held` with their handlers: one for each hanging
+    /// fake there, once it has the number of calls given with it, the last of them held back. A `HandedOut` notice
+    /// comes before the handler is called, so the calls are awaited first. `Engine::wait_idle` does not wait for
+    /// handlers, so this also waits for the effect worker to tell that every other attempt has ended with its result or
+    /// its failure token. The notices of the steps before the engine became idle have arrived when `wait_idle`
+    /// returns; if none of them changed an effect and only the held attempts are with their handlers, nothing is
+    /// under way.
+    fn settle(&mut self, held: &[(&Fake, usize)]) {
+        for (fake, calls) in held {
+            let got = fake.wait_calls(*calls, PATIENCE).len();
+            assert_eq!(
+                got, *calls,
+                "calls of a held fake; notices: {:#?}",
+                self.told
+            );
+        }
+        let held = held.len();
         let deadline = Instant::now() + PATIENCE;
         loop {
             self.engine.wait_idle().unwrap();
@@ -268,6 +279,18 @@ impl Example {
         (tokens, messages)
     }
 
+    /// The names of the places of the tokens of instance `id`, in the order of the tokens.
+    fn places(&mut self, id: InstanceId) -> Vec<String> {
+        let instance = self.load(id);
+        let deployed = self.reader.process(instance.process).unwrap();
+        instance
+            .marking
+            .token_slice()
+            .iter()
+            .map(|t| deployed.process.places[t.place].name.clone())
+            .collect()
+    }
+
     /// Asserts that instance `id` has ended: it is complete, no token is left outside its message places, and every
     /// outbox entry is closed (EXEC-007). Returns the names of the messages left in their places.
     fn assert_ended(&mut self, id: InstanceId) -> Vec<String> {
@@ -306,14 +329,21 @@ impl Example {
 // ---------------------------------------------------------------------------------------------------------------------
 // approval
 
-/// Handlers of `approval`: `check` answers `approved`, `book` does what `book` says, `reject` answers at once.
-fn approval_handlers(approved: bool, book: Fake) -> (Handlers, Fake, Fake) {
+/// The total below which the fake check approves an order.
+const LIMIT: i64 = 1000;
+
+/// Handlers of `approval`: `check` approves an order with a total below [`LIMIT`], `book` does what `book` says,
+/// `reject` answers at once.
+fn approval_handlers(book: Fake) -> (Handlers, Fake, Fake) {
     let reject = answers(Data::new());
+    let check = Fake::new(|call| match input(call, "total") {
+        Some(Value::Int(total)) => {
+            Behaviour::Result(data(&[("approved", Value::Bool(total < LIMIT))]))
+        }
+        other => Behaviour::Fail(format!("no total: {other:?}")),
+    });
     let handlers = Handlers::new()
-        .with(
-            "check",
-            answers(data(&[("approved", Value::Bool(approved))])),
-        )
+        .with("check", check)
         .with("book", book.clone())
         .with("reject", reject.clone());
     (handlers, book, reject)
@@ -324,15 +354,15 @@ fn approval_handlers(approved: bool, book: Fake) -> (Handlers, Fake, Fake) {
 // ends at the end of its branch with no token and no open entry left.
 #[test]
 fn approval_books_an_approved_order_and_rejects_any_other() {
-    for approved in [true, false] {
-        let (handlers, book, reject) = approval_handlers(approved, answers(Data::new()));
+    for (total, approved) in [(250, true), (5000, false)] {
+        let (handlers, book, reject) = approval_handlers(answers(Data::new()));
         let mut ex = Example::start(
             "approval_books_or_rejects",
             &[("approval.statur", APPROVAL)],
             handlers,
         );
-        let id = ex.create("order_approval", &[("total", Value::Int(250))]);
-        ex.settle(0);
+        let id = ex.create("order_approval", &[("total", Value::Int(total))]);
+        ex.settle(&[]);
         assert!(ex.assert_ended(id).is_empty());
         let (taken, end, other) = if approved {
             (&book, "done_ok", &reject)
@@ -341,7 +371,7 @@ fn approval_books_an_approved_order_and_rejects_any_other() {
         };
         let calls = taken.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(input(&calls[0].0, "total"), Some(Value::Int(250)));
+        assert_eq!(input(&calls[0].0, "total"), Some(Value::Int(total)));
         assert!(other.calls().is_empty());
         let fired = ex.fired(id);
         assert_eq!(fired.last().map(String::as_str), Some(end), "{fired:?}");
@@ -353,13 +383,16 @@ fn approval_books_an_approved_order_and_rejects_any_other() {
 // TRANS-010, CONC-008, FIRE-008: a task whose effect fails after its last attempt leaves the order visibly stuck.
 // Booking fails three times (the default attempt limit); its failure token stays in the failure place of `book`, which
 // no transition takes from, the order does not complete, and the engine lists it as stuck on `book`. An order that
-// is rejected meanwhile is not affected.
+// is rejected meanwhile is not affected: it ends as rejected.
 #[test]
 fn approval_stays_stuck_on_a_failed_booking() {
-    let (handlers, book, _) = approval_handlers(true, failing());
+    let (handlers, book, _) = approval_handlers(failing());
     let mut ex = Example::start("approval_stuck", &[("approval.statur", APPROVAL)], handlers);
     let id = ex.create("order_approval", &[("total", Value::Int(250))]);
-    ex.settle(0);
+    let other = ex.create("order_approval", &[("total", Value::Int(5000))]);
+    ex.settle(&[]);
+    assert!(ex.assert_ended(other).is_empty());
+    assert_eq!(ex.fired(other).last().map(String::as_str), Some("done_no"));
     assert_eq!(book.calls().len(), 3);
     let instance = ex.load(id);
     assert!(!instance.completed);
@@ -374,13 +407,13 @@ fn approval_stays_stuck_on_a_failed_booking() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].id, stuck[0].effect);
     // the busy token and the failure token of `book` stay, nothing else
-    assert_eq!(ex.left(id), (2, Vec::new()));
+    assert_eq!(ex.places(id), ["book.busy", "book.failure"]);
     assert!(
         !ex.told
             .iter()
             .any(|n| matches!(n, Notice::Completed(c) if *c == id))
     );
-    ex.finish(&[id]);
+    ex.finish(&[id, other]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -410,7 +443,7 @@ fn fulfilment_in_order(order: [&str; 2]) {
         &[("order", Value::Bytes(order_bytes.clone()))],
     );
     // both branches run: `box` (after `pick`) and `write` are with their handlers at the same time
-    ex.settle(2);
+    ex.settle(&[(&boxing, 1), (&write, 1)]);
     assert_eq!(
         input(&pick.calls()[0].0, "order"),
         Some(Value::Bytes(order_bytes.clone()))
@@ -435,7 +468,11 @@ fn fulfilment_in_order(order: [&str; 2]) {
             "box" => box_reply.result(Data::new()),
             other => unreachable!("{other}"),
         }
-        ex.settle(1 - n);
+        match (n, *which) {
+            (0, "write") => ex.settle(&[(&boxing, 1)]),
+            (0, _) => ex.settle(&[(&write, 1)]),
+            _ => ex.settle(&[]),
+        }
         let joined = ex.fired(id).iter().any(|t| t == "join");
         assert_eq!(
             joined,
@@ -510,29 +547,29 @@ fn timers(ex: &mut Example, id: InstanceId) -> Vec<EntryState> {
 fn deadline(ex: &mut Example, id: InstanceId) {
     let at = ex.open_timer(id);
     ex.clock.set(at);
-    ex.settle(0);
+    ex.settle(&[]);
 }
 
-// TRANS-014, FIRE-012, STORE-012, EXEC-006, EXEC-007: a payment before the first deadline ends the instance as paid. The
-// catch of the payment withdraws the timer, so its entry is closed as `withdrawn`; when the clock passes the deadline
-// later, nothing happens. No reminder is sent, and no token and no open entry is left.
+// TRANS-014, FIRE-012, STORE-012, EXEC-006, EXEC-007: a payment before the first deadline ends the instance as paid.
+// The catch of the payment withdraws the timer, so its entry is closed as `withdrawn`; when the clock passes the
+// deadline later, nothing happens. No reminder is sent, and no token and no open entry is left.
 #[test]
 fn waiting_ends_as_paid_on_a_payment_before_the_deadline() {
     let remind = reminder();
     let mut ex = waiting("waiting_paid_early", remind.clone());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     assert_eq!(ex.open_timer(id), WEEK);
     ex.clock.set(WEEK / 2);
     accepted(pay(&ex, id, "pay-1", 120));
-    ex.settle(0);
+    ex.settle(&[]);
     assert!(ex.assert_ended(id).is_empty());
     assert_eq!(
         timers(&mut ex, id),
         [EntryState::Closed(Outcome::Withdrawn)]
     );
     ex.clock.set(2 * WEEK);
-    ex.settle(0);
+    ex.settle(&[]);
     assert!(remind.calls().is_empty());
     let instance = ex.load(id);
     assert_eq!(instance.data["amount"], Value::Int(120));
@@ -549,14 +586,14 @@ fn waiting_ends_as_paid_on_a_payment_after_reminders() {
     let remind = reminder();
     let mut ex = waiting("waiting_paid_late", remind.clone());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     deadline(&mut ex, id);
     deadline(&mut ex, id);
     assert_eq!(remind.calls().len(), 2);
     assert_eq!(ex.open_timer(id), 3 * WEEK);
     ex.clock.set(2 * WEEK + 1);
     accepted(pay(&ex, id, "pay-1", 120));
-    ex.settle(0);
+    ex.settle(&[]);
     assert!(ex.assert_ended(id).is_empty());
     assert_eq!(
         timers(&mut ex, id),
@@ -581,7 +618,7 @@ fn waiting_ends_as_cancelled_after_three_deadlines() {
     let remind = reminder();
     let mut ex = waiting("waiting_cancelled", remind.clone());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     for _ in 0..3 {
         deadline(&mut ex, id);
     }
@@ -608,16 +645,16 @@ fn waiting_ends_as_cancelled_after_three_deadlines() {
 fn waiting_rejects_a_payment_after_the_end() {
     let mut ex = waiting("waiting_after_end", reminder());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     accepted(pay(&ex, id, "pay-1", 120));
-    ex.settle(0);
+    ex.settle(&[]);
     assert!(ex.assert_ended(id).is_empty());
     assert_eq!(
         pay(&ex, id, "pay-2", 80),
         Delivery::Rejected(Rejection::Complete)
     );
     assert_eq!(pay(&ex, id, "pay-1", 120), Delivery::AlreadyAccepted);
-    ex.settle(0);
+    ex.settle(&[]);
     assert_eq!(ex.load(id).data["amount"], Value::Int(120));
     ex.finish(&[id]);
 }
@@ -638,18 +675,18 @@ fn waiting_takes_a_payment_that_arrives_during_the_reminder() {
     });
     let mut ex = waiting("waiting_race_deadline_first", remind.clone());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     ex.clock.set(WEEK);
-    ex.settle(1);
+    ex.settle(&[(&remind, 1)]);
     accepted(pay(&ex, id, "pay-1", 120));
-    ex.settle(1);
+    ex.settle(&[(&remind, 1)]);
     assert_eq!(ex.left(id).1, ["payment"]);
     let (_, reply) = remind.calls().remove(0);
     reply.result(data(&[("reminders", Value::Int(1))]));
-    ex.settle(0);
+    ex.settle(&[]);
     assert!(ex.assert_ended(id).is_empty());
     assert_eq!(remind.calls().len(), 1);
-    // the second timer was requested by the gateway and withdrawn by the payment in the same run of it
+    // the gateway requested a second timer after the reminder, and the catch of the payment withdrew it
     assert_eq!(
         timers(&mut ex, id),
         [
@@ -663,7 +700,7 @@ fn waiting_takes_a_payment_that_arrives_during_the_reminder() {
     ex.finish(&[id]);
 }
 
-// TRANS-014, FIRE-012, STORE-010, CONC-004, EXEC-007: the race of the payment against the deadline at the same instant.
+// TRANS-014, FIRE-012, STORE-010, EXEC-007: the race of the payment against the deadline at the same instant.
 // The clock reaches the deadline and the payment arrives without waiting in between; either event may win the gateway.
 // Either way the instance ends as paid, with no reminder if the payment won and one if the deadline did, and no token
 // and no open entry is left.
@@ -673,10 +710,10 @@ fn waiting_ends_as_paid_whoever_wins_the_race() {
         let remind = reminder();
         let mut ex = waiting("waiting_race_same_instant", remind.clone());
         let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-        ex.settle(0);
+        ex.settle(&[]);
         ex.clock.set(WEEK);
         accepted(pay(&ex, id, "pay-1", 120));
-        ex.settle(0);
+        ex.settle(&[]);
         assert!(ex.assert_ended(id).is_empty(), "round {round}");
         let instance = ex.load(id);
         let reminders = remind.calls().len();
@@ -690,8 +727,8 @@ fn waiting_ends_as_paid_whoever_wins_the_race() {
 
 // EXEC-007, FIRE-008, EXEC-006: a payment that arrives during the third reminder is too late. The instance ends as
 // cancelled; the payment message is accepted, since the instance has not ended yet, and writes its values, but no catch
-// takes it any more.
-// It stays in its place, which does not keep the instance from completing, and it is the only token left.
+// takes it any more. It stays in its place, which does not keep the instance from completing, and it is the only token
+// left.
 #[test]
 fn waiting_leaves_a_payment_during_the_last_reminder_in_its_place() {
     let mut count = 0;
@@ -707,16 +744,16 @@ fn waiting_leaves_a_payment_during_the_last_reminder_in_its_place() {
     });
     let mut ex = waiting("waiting_too_late", remind.clone());
     let id = ex.create("payment_wait", &[("reminders", Value::Int(0))]);
-    ex.settle(0);
+    ex.settle(&[]);
     deadline(&mut ex, id);
     deadline(&mut ex, id);
     let at = ex.open_timer(id);
     ex.clock.set(at);
-    ex.settle(1);
+    ex.settle(&[(&remind, 3)]);
     accepted(pay(&ex, id, "pay-1", 120));
     let (_, reply) = remind.calls().remove(2);
     reply.result(data(&[("reminders", Value::Int(3))]));
-    ex.settle(0);
+    ex.settle(&[]);
     assert_eq!(ex.assert_ended(id), ["payment"]);
     let instance = ex.load(id);
     assert_eq!(ex.fired(id).last().map(String::as_str), Some("cancelled"));

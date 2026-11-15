@@ -6,11 +6,11 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The introductory examples are compiled from their files and run on the engine; the first main example still runs
-as a net written by hand in Rust. The drafts are the second main example, which needs boundary events and the cancel of
-a scope, the third main example, which needs a multi-instance node and a partial join, and the collaboration of an
-order and its payment in `intro/`, which needs messages between instances and has two files, `ordering.statur` and
-`payment.statur`.
+them. The examples approval, parallel work and waiting are compiled from their files and run on the engine; the first
+main example still runs as a net written by hand in Rust. The drafts are the second main example, which needs boundary
+events and the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
+collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
+`ordering.statur` and `payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
@@ -18,7 +18,8 @@ setting. The first is here; the second, the third and the fourth are drafted.
 
 ## Introductory examples
 
-Each introductory example claims that it ends in every case it is run in and leaves no token behind. A test compiles
+Each introductory example claims that it ends in every case it is run in and leaves no token behind, except where an
+effect fails after its last attempt or a message comes too late, as its claim says. A test compiles
 the files, deploys them on the engine over the SQLite store and runs every case with fake handlers, a test clock and
 messages from outside. After each run the instance is complete, no token is left outside its message places, every
 outbox entry is closed, and its journal replays through the reference stepper with every firing checked against the
@@ -31,11 +32,11 @@ stored description (`driver::check`).
 | [Waiting](intro/waiting.statur) | A payment ends the wait as paid, whether it comes before the first deadline or after a reminder, and takes the deadline back; three deadlines without a payment send three reminders and end it as cancelled. A payment that comes with a deadline is not lost. No token is left, except a payment that arrives during the last reminder, which stays in its place; a payment after the end is rejected. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
 
 **Approval.** The user task `check` gets the total and answers `approved`, a `control` variable; the exclusive gateway
-books the order if it is true and takes the default edge to the rejection otherwise. The test runs both answers and
-checks which handler got the order and at which end it ended. In a third run booking fails on every attempt (three, the
+books the order if it is true and takes the default edge to the rejection otherwise. The test runs an order that the fake check approves and one it
+rejects, and checks which handler got the order and at which end it ended. In a third run booking fails on every attempt (three, the
 default of the compiler): its failure token stays in the failure place of `book`, which no transition takes from, so
-the order does not complete, and `Engine::stuck` lists it with the task and the failed effect. Until boundary events can
-catch the failure, such an order stays stuck.
+the order does not complete, and `Engine::stuck` lists it with the task and the failed effect; a rejected order next to
+it ends as usual. Until boundary events can catch the failure, such an order stays stuck.
 
 **Parallel work.** The parallel split starts the embedded sub-process `pack` (pick, then box) and the call of
 `invoicing`, which the compiler puts in place: the variables of the called process are named under the call node, the

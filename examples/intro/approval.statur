@@ -1,6 +1,6 @@
 // Introductory example 1: approval. A user checks the order and answers whether it is approved; an exclusive gateway
-// books an approved order and notifies the customer of any other. Every task is carried out by the handler named
-// after its node (`check`, `book`, `reject`).
+// books an approved order and notifies the customer otherwise. Every task is carried out by the handler named after
+// its node (`check`, `book`, `reject`).
 process order_approval
 
 data total: int                    // start data
