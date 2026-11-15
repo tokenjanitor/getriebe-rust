@@ -140,7 +140,7 @@ fn syntax() {
 #[test]
 fn node_unknown() {
     assert_eq!(
-        codes(&BASE.replace("s -> a -> e", "s -> a -> e\na -> x")),
+        codes(&BASE.replace("s -> a -> e", "s -> a -> x")),
         [Code::NodeUnknown]
     );
     let host = "process p\nstart s\nboundary b timer \"PT1H\" on x\nend e\ns -> e\nb -> e\n";
@@ -245,7 +245,7 @@ fn flow_cross_scope() {
     assert_eq!(codes(text), [Code::FlowCrossScope]);
 }
 
-// LANG-001
+// LANG-001, TRANS-014
 #[test]
 fn eventgw_target() {
     let text = "process p\nstart s\neventgw w\ncatch t timer \"PT1H\"\nservice a\nend e\n\
@@ -256,7 +256,7 @@ fn eventgw_target() {
                   end e\ns -> w\nw -> t -> e\nw -> m -> a -> t\n";
     assert_eq!(codes(shared), [Code::EventGwTarget]);
     let twice = "process p\nstart s\neventgw w\ncatch m message \"go\"\nend e\ns -> w\nw -> m\nw -> m\nm -> e\n";
-    assert_eq!(codes(twice), [Code::EventGwTarget, Code::EventGwTarget]);
+    assert_eq!(codes(twice), [Code::EventGwTarget]);
     // the loop of a receive task after the gateway is no edge
     let looping = "process p\ndata n: int\nstart s\neventgw w\ncatch t timer \"PT1H\"\n\
                    receive r message \"go\" [out=n loop while=(n < 3)]\nend e\nend f\n\
@@ -591,7 +591,7 @@ fn flow_dangling() {
     );
 }
 
-// LANG-012
+// LANG-012, TRANS-008
 #[test]
 fn flow_start_end() {
     assert_eq!(
@@ -607,7 +607,7 @@ fn flow_start_end() {
     assert_eq!(codes(block), [Code::FlowStartEnd]);
 }
 
-// LANG-012
+// LANG-012, TRANS-008
 #[test]
 fn flow_orphan() {
     assert_eq!(
@@ -629,4 +629,11 @@ fn loop_out() {
     let text = "process p\ndata ok: bool control\nstart s\nservice a [loop while=(ok)]\nend e\nend f\n\
                 s -> a\na -> e\na -> f\n";
     assert_eq!(codes(text), [Code::LoopOut]);
+}
+
+// LANG-001: a message has a name; the store keeps one message place per name (EXEC-001).
+#[test]
+fn empty_message_name() {
+    let text = "process p\nstart s\ncatch m message \"\"\nend e\ns -> m -> e\n";
+    assert_eq!(codes(text), [Code::Attr]);
 }

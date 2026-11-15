@@ -24,13 +24,15 @@
 //! | end `e` | | `e` |
 //! | sub-process `b` | | `b.entry` |
 //! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
-//! | `[loop while=…]` on `n` | `n.ran`, `n.loop` | `n.again`, `n.leave` |
+//! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
-//! a catch) gets the id of the node the input comes from as a last part when there are several inputs, for example
-//! `retry.s` and `retry.again`, or `check.start.loop`. The places and transitions of a called process carry the id
-//! of the call as a first part, and so does the name of its messages (TRANS-016). A name that would be given twice
-//! (two edges between the same nodes, say) gets `#2`, `#3` and so on.
+//! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
+//! input of its loop, for example `m.a` and `m.b`, or `check.start.s` and `check.start.loop`. The places and
+//! transitions of a called process carry the id of the call as a first part, and so does the name of its messages
+//! (TRANS-016); their origin keeps the node id as the file of the called process has it. A name that would be given
+//! twice (two edges between the same nodes, say) gets `#2`, `#3` and so on; the names of a call itself (`c.entry`,
+//! `c.exit`, `c.return`) are given before those of the called process.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -145,7 +147,7 @@ impl Scope<'_> {
     fn origin(&self, name: String, node: &str, line: u32) -> Origin {
         Origin {
             name,
-            node: self.name(node),
+            node: node.to_string(),
             file: self.process.file.clone(),
             line,
         }
@@ -361,11 +363,11 @@ impl<'a> Builder<'a> {
                 Some(Value::Expr(c)) => Some(c),
                 _ => None,
             };
-            // TRANS-012: the node runs into `ran`; from there, back to its input `loop` while the condition holds.
+            // TRANS-012: the node runs into `ran`; from there, back to its input `back` while the condition holds.
             let mut outs = edges.clone();
             let mut back = None;
             if looping.is_some() {
-                let again = self.node_place(sc, n, "loop", None);
+                let again = self.node_place(sc, n, "back", None);
                 let ran = self.node_place(sc, n, "ran", None);
                 ins.push(Input {
                     from: "loop".to_string(),
@@ -579,13 +581,14 @@ impl<'a> Builder<'a> {
                         );
                         t.spec.data = entry.clone();
                     }
-                    self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
+                    // the return before the nodes of the called process, so that it keeps its name
                     let t = self.transition(sc, n, &["return"], vec![exit_place], outs.clone());
                     t.spec.data = n
                         .words("out")
                         .iter()
                         .map(|v| Assignment::copy(&sc.name(v), &callee.name(v)))
                         .collect();
+                    self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
                 }
                 // Rejected by the checks (`E-NOT-YET`): `or`, throw, boundary and event sub-process.
                 _ => {}

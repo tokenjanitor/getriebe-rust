@@ -67,7 +67,8 @@ pub fn check(sources: &[Source<'_>]) -> Result<Vec<Process>, Vec<Diagnostic>> {
 
 /// Reads, checks and translates the files of one bundle (TRANS-002): every process of the files becomes a compiled
 /// process of the bundle, in the order of the files, ready to be deployed (STORE-013). Returns every diagnostic of
-/// reading, checking and translating instead if there is one.
+/// reading, checking and translating instead if there is one. The files need distinct, non-empty names, and at least
+/// one of them; a store rejects a bundle without a process (`Bundle::validate`).
 pub fn compile(sources: &[Source<'_>]) -> Result<Bundle, Vec<Diagnostic>> {
     let processes = check(sources)?;
     translate::bundle(&processes, sources)

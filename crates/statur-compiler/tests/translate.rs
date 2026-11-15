@@ -436,7 +436,7 @@ fn increment(e: &Effect) -> Reply {
     Reply::Result(data(&[("n", Value::Int(n + 1))]))
 }
 
-// TRANS-012: `loop while` tests after each run, so the node runs at least once.
+// TRANS-012, TRANS-015: `loop while` tests after each run, so the node runs at least once.
 #[test]
 fn a_standard_loop_tests_after_each_run() {
     let text = "process p\ndata n: int\nstart s\nservice inc [in=n out=n loop while=(n < 3)]\nend e\n\
@@ -447,6 +447,24 @@ fn a_standard_loop_tests_after_each_run() {
         assert!(i.completed);
         assert_eq!(run.log.len(), runs, "from {start}");
     }
+    let process = bundle(&[("p.statur", text)]).processes.remove(0);
+    let names: Vec<&str> = process
+        .places
+        .iter()
+        .chain(&process.transitions)
+        .map(|o| o.name.as_str())
+        .collect();
+    for name in [
+        "inc.ran",
+        "inc.back",
+        "inc.start.s",
+        "inc.start.loop",
+        "inc.again",
+        "inc.leave",
+    ] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.contains('#')), "{names:?}");
     // a sub-process loops as a whole
     let block = "process p\ndata n: int\nstart s\nsubprocess b [loop while=(n < 2)]\n  start bs\n\
                  \x20 service inc [in=n out=n]\n  service log\n  end be\n  bs -> inc -> log -> be\n\
@@ -812,7 +830,7 @@ fn places_and_transitions_are_named_after_their_nodes() {
         .unwrap();
     assert_eq!(
         (write.node.as_str(), write.file.as_str(), write.line),
-        ("invoice.write", "invoicing.statur", 8)
+        ("write", "invoicing.statur", 8)
     );
     assert!(
         fulfilment
@@ -882,4 +900,77 @@ fn the_translation_works_on_graphs() {
         .map(|d| d.code)
         .collect();
     assert_eq!(codes, [Code::FlowDangling, Code::FlowOrphan]);
+}
+
+// TRANS-008, TRANS-009, TRANS-013, TRANS-014: a task, a timer catch, an event-based gateway and an end node with two
+// incoming edges each have one consuming transition per edge, named after the node the edge comes from.
+#[test]
+fn several_incoming_edges_get_one_transition_each() {
+    let text = "process p\ndata ok: bool control\nstart s\n\
+                xor g1\nservice a\nservice b\nservice t\n\
+                xor g2\nservice c\nservice d\ncatch w timer \"PT1M\"\n\
+                xor g3\nservice f\nservice h\neventgw gw\ncatch late timer \"PT1H\"\n\
+                xor g4\nservice i\nservice j\nend e\n\
+                s -> g1\ng1 -[ok]-> a -> t\ng1 ==> b -> t\nt -> g2\n\
+                g2 -[ok]-> c -> w\ng2 ==> d -> w\nw -> g3\n\
+                g3 -[ok]-> f -> gw\ng3 ==> h -> gw\ngw -> late -> g4\n\
+                g4 -[ok]-> i -> e\ng4 ==> j -> e\n";
+    let process = bundle(&[("p.statur", text)]).processes.remove(0);
+    let names: Vec<&str> = process
+        .transitions
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    for name in [
+        "t.start.a",
+        "t.start.b",
+        "w.start.c",
+        "w.start.d",
+        "gw.f",
+        "gw.h",
+        "e.i",
+        "e.j",
+    ] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    for (ok, expected) in [
+        (true, ["a", "t", "c", "timer", "f", "timer", "i"]),
+        (false, ["b", "t", "d", "timer", "h", "timer", "j"]),
+    ] {
+        let mut run = Run::new(&[("p.statur", text)], "p", &[("ok", Value::Bool(ok))]);
+        assert!(run.run(done).completed);
+        assert_eq!(run.log, expected);
+    }
+}
+
+// TRANS-001, TRANS-016: the names of a call itself are given before those of the called process, so a node of the
+// called process cannot take them.
+#[test]
+fn a_call_keeps_its_names() {
+    let called =
+        "process q\nstart s\nservice exit\nxor entry\nend return\ns -> entry -> exit -> return\n";
+    let caller = "process p\nstart s\ncall c [process=q]\nend e\ns -> c -> e\n";
+    let files = [("p.statur", caller), ("q.statur", called)];
+    let process = bundle(&files).processes.remove(0);
+    let origin = |name: &str| {
+        process
+            .places
+            .iter()
+            .chain(&process.transitions)
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    };
+    for name in ["c.entry", "c.exit", "c.return"] {
+        let o = origin(name);
+        assert_eq!(
+            (o.node.as_str(), o.file.as_str()),
+            ("c", "p.statur"),
+            "{name}"
+        );
+    }
+    let o = origin("c.return#2");
+    assert_eq!((o.node.as_str(), o.file.as_str()), ("return", "q.statur"));
+    let mut run = Run::new(&files, "p", &[]);
+    assert!(run.run(done).completed);
+    assert_eq!(run.log, ["exit"]);
 }

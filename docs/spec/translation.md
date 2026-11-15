@@ -22,9 +22,9 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   (TRANS-014). A process and every block have exactly one start node, which no edge enters; the initial marking holds
   one token in the place of every edge that leaves the start node of the process, so several such edges start parallel
   branches. A none end node is one transition per incoming edge that consumes its token and produces nothing. Every node
-  except an end node has an outgoing edge, and every node except a start node an incoming one (LANG-012). Where a scheme
-  below produces the outgoing token of a node, it produces a token on every outgoing edge, so several outgoing edges
-  split in parallel, as for a task.
+  has incoming and outgoing edges, with the exceptions that LANG-012 states (start and end nodes among them). Where a
+  scheme below produces the outgoing token of a node, it produces a token on every outgoing edge, so several outgoing
+  edges split in parallel, as for a task.
 - **TRANS-009** A task is an effect. A start transition consumes the token of an incoming edge (one start transition per
   incoming edge, so several incoming edges merge), produces a token in a busy place and requests the effect, with a
   result place and a failure place of its own. A completion transition consumes the busy token and the result token and

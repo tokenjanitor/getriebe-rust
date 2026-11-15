@@ -361,14 +361,17 @@ impl<'a> Checker<'a> {
         let mut ins = vec![0usize; b.nodes.len()];
         // Whether a node has an outgoing edge at all, also one that is reported as unknown or crossing.
         let mut leaves = vec![false; b.nodes.len()];
-        // Likewise, whether a node has an incoming edge at all.
+        // Likewise, whether a node has an incoming edge at all, and whether an edge names an unknown target, which may
+        // be the node meant.
         let mut enters = vec![false; b.nodes.len()];
+        let mut lost = false;
         for e in &b.edges {
             if let Some(&f) = local.get(e.from.as_str()) {
                 leaves[f] = true;
             }
-            if let Some(&t) = local.get(e.to.as_str()) {
-                enters[t] = true;
+            match local.get(e.to.as_str()) {
+                Some(&t) => enters[t] = true,
+                None => lost = true,
             }
             match (local.get(e.from.as_str()), local.get(e.to.as_str())) {
                 (Some(&f), Some(&t)) => {
@@ -434,7 +437,7 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
-        self.ends(p, b, &outs, &ins, &enters, &local);
+        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
     }
@@ -505,6 +508,18 @@ impl<'a> Checker<'a> {
                 );
             }
             _ => {}
+        }
+        if let Some(Event::Message(m)) = &n.event
+            && m.is_empty()
+        {
+            let message = format!("The message name of `{}` is empty.", n.id);
+            self.report(
+                p,
+                n.line,
+                Code::Attr,
+                message,
+                "Name the message, for example `message \"payment\"`.",
+            );
         }
         if let Some(Event::Timer(d)) = &n.event
             && duration_millis(d).is_none()
@@ -764,6 +779,7 @@ impl<'a> Checker<'a> {
     /// LANG-012: a start node has no incoming edge, an end node no outgoing edge, and every other node an incoming
     /// edge, except the nodes that are not reached by edges (boundary events and event sub-processes). The targets of
     /// an event-based gateway have no other incoming edge (TRANS-014).
+    #[allow(clippy::too_many_arguments)]
     fn ends(
         &mut self,
         p: &Process,
@@ -771,11 +787,12 @@ impl<'a> Checker<'a> {
         outs: &[Vec<&Edge>],
         ins: &[usize],
         enters: &[bool],
+        lost: bool,
         local: &HashMap<&str, usize>,
     ) {
-        // Without a start node (`E-START-MISSING`) nothing is reached, and a duplicated node (`E-ID-DUP`) gets no
-        // edges; neither is reported again.
-        let started = b.nodes.iter().any(|n| n.kind == Kind::Start);
+        // Without a start node (`E-START-MISSING`) nothing is reached, a duplicated node (`E-ID-DUP`) gets no edges,
+        // and an edge to an unknown node (`E-NODE-UNKNOWN`) may have meant the node; none is reported again.
+        let started = b.nodes.iter().any(|n| n.kind == Kind::Start) && !lost;
         for (i, n) in b.nodes.iter().enumerate() {
             match n.kind {
                 Kind::Start if ins[i] > 0 => {
@@ -801,9 +818,13 @@ impl<'a> Checker<'a> {
             if n.kind != Kind::EventGw {
                 continue;
             }
+            let mut reported = HashSet::new();
             for e in &outs[i] {
                 let t = local[e.to.as_str()];
-                if matches!(b.nodes[t].kind, Kind::Catch | Kind::Receive) && ins[t] > 1 {
+                if matches!(b.nodes[t].kind, Kind::Catch | Kind::Receive)
+                    && ins[t] > 1
+                    && reported.insert(t)
+                {
                     let message = format!(
                         "`{}` follows event-based gateway `{}` and has another incoming edge.",
                         e.to, n.id

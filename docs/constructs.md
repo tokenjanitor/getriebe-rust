@@ -88,9 +88,11 @@ join) and recursion (needs dynamic instantiation of nets).
 The pictures show the net that the compiler makes of a small model of each construct, with the names it gives
 (TRANS-001). Circles are places, double circles inbox places, boxes transitions with their guard; a dotted arrow is a
 request (an effect or a timer), whose answer arrives in the inbox place from outside, and `withdraw` in a box names
-the inbox places that its firing empties (NET-010). A place with `•` holds a token in
-the initial marking. Where a construct has several incoming edges, it has one consuming transition per edge, named
-after the node the edge comes from (`retry.s`, `retry.again`); several outgoing edges get a token each.
+the inbox places that its firing empties (NET-010). A place with `•` holds a token in the initial marking. Where a
+construct has several inputs (incoming edges, or the loop of the node), it has one consuming transition per input,
+named after the node the edge comes from or `loop` (`m.a` and `m.b`, `t.start.s` and `t.start.loop`); several
+outgoing edges get a token each. The names of a called process carry the id of the call as a first part; its origins
+keep the node ids and lines of its own file.
 
 | Construct | Places | Transitions |
 |---|---|---|
@@ -98,12 +100,12 @@ after the node the edge comes from (`retry.s`, `retry.again`); several outgoing 
 | task `t` | `t.busy`, `t.result`, `t.failure` | `t.start`, `t.done` |
 | timer catch `c` | `c.waiting`, `c.timer` | `c.start`, `c.done`; `c` after an event-based gateway |
 | message catch or receive `c` | `message "<name>"`, one per message name | `c` |
-| exclusive gateway `x` | | `x.<target>` per edge of a split, `x` for a merge |
+| exclusive gateway `x` | | `x.<target>` per edge of a split, `x` for a merge with one input |
 | parallel gateway `a`, end `e` | | `a`, `e` |
 | event-based gateway `g` | `g.waiting` | `g` |
 | sub-process `b` | | `b.entry` |
 | call `c` | `c.exit`, and the names of the called process under `c.` | `c.entry`, `c.return` |
-| `[loop while=(…)]` on `n` | `n.ran`, `n.loop` | `n.again`, `n.leave` |
+| `[loop while=(…)]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 
 **Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
 token stays in `t.failure` next to the busy token, and the instance is stuck.
@@ -142,7 +144,7 @@ tests the condition after each run.
 ```mermaid
 flowchart LR
   in(("s->n")) --> run(["n, as its scheme"]) --> ran(("n.ran"))
-  ran --> again["n.again<br/>c"] --> back(("n.loop")) --> run
+  ran --> again["n.again<br/>c"] --> back(("n.back")) --> run
   ran --> leave["n.leave<br/>not c"] --> out(("n->e"))
 ```
 
