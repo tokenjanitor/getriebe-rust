@@ -32,8 +32,9 @@ sound.
   complex and not needed before the cost is measured on real models. The explorer keeps the graph apart from the
   properties, so a reduction can be added behind the same interface.
 - **Failures of effects as moves of the environment:** every model with a task would be unsound, since a failure
-  without a catcher leaves the instance stuck (TRANS-010). Failures are reported as a hint per task until error events
-  exist.
+  without a catcher leaves the instance stuck (TRANS-010). Failures are reported as a hint per task. They become a move
+  of the environment for a task that has a catcher, once error catchers exist, and the failure path is then explored;
+  a task without a catcher keeps the assumption that its effect gives a result.
 - **Timers computed with their durations:** fewer false alarms where a deadline fixes an order, but a larger space and
   little gain. The check lets timers expire in every order and says so in the report.
 - **All data in the state, or all conditions free:** the first has an infinite space, the second loses the control data
