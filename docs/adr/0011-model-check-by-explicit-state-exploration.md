@@ -11,7 +11,9 @@ replayed through the stepper before it is reported.
 
 We chose this because there is then one semantics. The explorer calls the stepper that already serves as the oracle of
 the stores, so a new step of a later milestone (scope cancel, multi-instance, partial join) enters the check by
-entering the stepper, and a counterexample is a run of the real system and not of a model of it. The check stays small
+entering the stepper, and a counterexample is replayed through the stepper and not through a model of it. The replay
+takes the outcome of a guard on data that the check does not track from the run, so it confirms the steps of the net
+and the description, not that real data can make those choices. The check stays small
 and readable, needs no tool beyond the Rust toolchain and adds no dependency, and it is deterministic: the same process
 gives the same report and the same shortest run. The caller decides when it runs and what a finding means (a policy per
 property), because the cost of the check on real models is not known yet and many users will accept a model that is not
@@ -55,4 +57,7 @@ sound.
   bound, random runs) is needed follows from measurements on real models.
 - The component does not store its reports. Storing a report with a process version, so that a stuck instance can show
   the counterexample that was known when the model was deployed, changes the store contract and is a separate decision.
+- The stepper and the description of a deployed process live in the store crate today, which links SQLite. An embedding
+  or a tool that checks but does not store should not have to link it; moving them into a crate of their own is the
+  way out, and it is decided when the check is built.
 - Later milestones extend the check by extending the stepper, and add their flaws to the catalogue.

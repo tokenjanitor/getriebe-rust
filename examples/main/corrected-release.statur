@@ -9,14 +9,15 @@ start    placed     "Order placed"
 user     check      "Check order"          [in=total out=large]
 xor      route      "Large order?"
 user     approve    "Approve large order"
-service  pack       "Pack order"
+service  release    "Release small order"
 xor      join       "Either done"
+service  pack       "Pack order"
 service  ship       "Ship order"
 end      shipped    "Shipped"
 
 placed -> check -> route
 route -[large]-> approve
-route ==> pack
+route ==> release
 approve -> join
-pack -> join
-join -> ship -> shipped
+release -> join
+join -> pack -> ship -> shipped

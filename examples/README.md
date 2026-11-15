@@ -18,7 +18,7 @@ Each main example makes a claim that a test checks.
 | Example | Claim | Evidence | Status |
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
-| [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model passes, and so do the introductory examples and the first main example. | - | draft |
+| [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
 **Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
 payment has come back and the deadline has passed, it ships the order (a second effect). The order writes its item and
@@ -43,15 +43,17 @@ The effects have an attempt limit of 3: a crash after the lease of an attempt co
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
 lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
 
-**A flawed model.** A large order is approved before it is packed, a small one is not: an exclusive split sends the
-token down one of the two branches, but the parallel join behind them waits for both. The compiler accepts the model,
-since every node and edge is well formed; the model check ([soundness](../docs/spec/soundness.md)) finds the run that
-gets stuck. The expected counterexample: the order is placed, the check is answered with `large = true`, the split
-takes the branch to the approval, and the approval is answered; the token then lies on the edge from the approval to
-the join, and the edge from the packing has none. The expected diagnostic is `E-SOUND-STUCK` at the join, with the hint
-that an `and` join waits for every incoming edge, that only one branch can fire, and that an `xor` merges alternatives.
-In the corrected model the join is an `xor` and the check finds nothing. The draft is not checked by the model check
-yet.
+**A flawed model.** An order is released before it is packed: a large order by an approval, any other order
+automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one
+of the two branches, so the join waits for ever. The compiler accepts the model, since every node and edge is well
+formed; the model check ([soundness](../docs/spec/soundness.md)) finds the run that gets stuck. An expected
+counterexample: the order is placed, the check is answered with `large = true`, the split takes the branch to the
+approval, and the approval is answered; the token then lies on the edge from the approval to the join, and the edge
+from the automatic release has none. The run for `large = false` is as short and equally valid, so a test names either
+one. The expected diagnostic is `E-SOUND-STUCK` at the join, with the hint that an `and` join waits for every incoming
+edge, that only one branch can fire, and that an `xor` merges alternatives. In the corrected model the join is an `xor`
+and the check finds no flaw (`E-` or `W-` codes); it reports only the hint for each task whose failure has no catcher
+(`I-SOUND-FAILURE`). The draft is not checked by the model check yet.
 
 ## Diagrams
 

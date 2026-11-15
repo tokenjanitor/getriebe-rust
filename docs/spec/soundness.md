@@ -1,13 +1,13 @@
 # Model check: soundness of a process model
 
 A process model can be wrong in a way that no single node shows: a split sends one token down a branch, and a join
-further on waits for a second one that never comes. The instance then hangs, visibly, as a stuck instance (EXEC-007,
-glossary), but only when it runs. The model check finds such models before they run. It explores every run of a
-deployed process ([execution.md](execution.md)) and reports, for each property below, whether it holds, and if it does
-not, a shortest run that shows it.
+further on waits for a second one that never comes. The instance then hangs, visibly, as a stuck instance (glossary;
+EXEC-007 defines the complete one), but only when it runs. The model check finds such models before they run. It
+explores every run of a deployed process ([execution.md](execution.md)) and reports, for each property below, whether it
+holds, and if it does not, a shortest run that shows it.
 
-The check is a component of its own: a pure function from a deployed process and a configuration to a report. *When*
-it runs and what happens with its findings is up to the caller (SOUND-013); a deployment is not tied to it.
+The check is a component of its own: a pure function from a deployed process and a configuration to a report. *When* it
+runs and what happens with its findings is up to the caller (SOUND-013); a deployment is not tied to it.
 
 ## What soundness means
 
@@ -17,18 +17,18 @@ Aalst et al., *Soundness of workflow nets: classification, decidability, and ana
 23(3), 2011; DOI 10.1007/s00165-010-0161-4). A workflow net has a source place `i` and a sink place `o`; it is sound if
 (1) from every state reachable from `i`, the state with one token in `o` is reachable (option to complete), (2) `o` is
 the only reachable state with a token in `o` and no other place marked (proper completion), and (3) every transition is
-enabled in some reachable state (no dead transitions). The 1997 paper shows (Theorem 11) that a workflow net is sound
-if and only if the net with an extra transition from `o` back to `i` is live and bounded; the 2011 paper notes that the
-first requirement implies the second.
+enabled in some reachable state (no dead transitions). The 1997 paper shows (Theorem 11) that a workflow net is sound if
+and only if the net with an extra transition from `o` back to `i` is live and bounded; the 2011 paper notes that proper
+completion follows from the option to complete.
 
 The model check takes this definition and adapts it to the execution of a deployed process:
 
 | Classical | Here |
 |---|---|
 | option to complete | `P-COMPLETE` (SOUND-005) |
-| proper completion | part of completion (EXEC-007): an instance is complete only when no token is left outside the message places, so a token left behind is a state from which completion is not reachable |
+| proper completion | part of completion (EXEC-007): an end node consumes its token, so there is no marked sink to compare with; an instance is complete only when no token is left outside the message places, so a token left behind shows as a state from which completion is not reachable. A branch that ends while another still runs is not a flaw here |
 | no dead transitions | `P-LIVE` (SOUND-007) |
-| bounded (Theorem 1) | `P-SAFE` (SOUND-006), stricter: one token per place, not just a bound |
+| bounded (Theorem 11) | `P-SAFE` (SOUND-006), stricter: one token per place, not just a bound |
 
 There is no sink place: the end nodes of a model consume their tokens (TRANS-008), and the instance is complete when
 nothing is left. The environment (answers of effects, timers, messages) takes part in the runs (SOUND-003), and data
@@ -43,28 +43,32 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
 - **SOUND-002** The model check explores the transition system of [execution.md](execution.md) from the creation of an
   instance (EXEC-008). Its states are abstracted: of the state of an instance it keeps the marking up to token ids and
   timestamps, the values of the control variables (SOUND-004), and for every open outbox entry its request and its
-  places. It leaves out all other data, versions, attempts and leases. Its moves are the firings of transitions with a
-  binding (EXEC-004) and the moves of the environment (SOUND-003). Two moves that lead to the same abstract state are
-  one edge of the explored graph. The abstraction does not change what is enabled: enabling depends on the marking and
-  the guard (EXEC-003), not on timestamps or ids.
+  places. It leaves out all other data, the ids of accepted messages, versions, attempts and leases. Its moves are the
+  firings of transitions with a binding (EXEC-004) and the moves of the environment (SOUND-003). Two moves that lead to
+  the same abstract state are one edge of the explored graph. The abstraction enables a superset of what the stepper
+  enables: enabling depends on the marking and the guard (EXEC-003), not on timestamps or ids, but the check does not
+  evaluate data functions, so it does not see a firing that fails (EXEC-003, DATA-003), and it does not keep the ids of
+  accepted messages (EXEC-006).
 - **SOUND-003** The moves of the environment are the answer steps and message steps of execution.md (EXEC-005,
   EXEC-006). The assumptions are: every open effect entry may be answered with a result; every open timer entry may
-  expire, in any order of the open timers (the check computes with no durations); a message may arrive for every
-  message place that holds no token, as long as the instance is not complete (EXEC-006; the check does not track
-  message ids, so it lets a message of a name arrive again after it was consumed). A failure of an effect is not a move of the environment: a task whose failure has
-  no catcher leaves the instance stuck (TRANS-010), which is the same for every such task and no property of the
-  model's control flow, and it is reported as a hint for each such task (`I-SOUND-FAILURE`). The assumptions are part
-  of the report.
-- **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. The values of
-  all other variables are not kept. A guard is evaluated on three values, true, false and unknown: a comparison or
-  other operator is unknown when it reads a variable that is not a control variable, and `and`, `or` and `not` follow
-  the usual three-valued rules. A guard that reads an unset control variable is not enabled (DATA-005), as in the
-  stepper. A transition is possibly enabled if it is enabled in the net and its guard is true or unknown; a move
-  fires it in both cases. The rule of TRANS-003 (a condition holds and no earlier condition holds) is applied to the
-  three values, so a branch behind an unknown condition and the default branch are both possible. Where a data
-  function or an effect result or message writes a control variable from values that are not known, the environment
-  chooses any value of its domain, and each choice is a move. The abstraction is an over-approximation: every run of
-  the transition system, with the environment of SOUND-003, is a run of the abstract one.
+  expire, in any order of the open timers (the check computes with no durations); a message may arrive for every message
+  place that holds no token, as long as the instance is not complete (EXEC-006; the check does not track message ids, so
+  it lets a message of a name arrive again after it was consumed). A failure of an effect is not a move of the
+  environment: a task whose failure has no catcher leaves the instance stuck (TRANS-010), which is the same for every
+  such task and no property of the model's control flow, and it is reported as a hint for each such task
+  (`I-SOUND-FAILURE`). The assumptions are part of the report.
+- **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. At the
+  creation of an instance, each control variable is unset or holds any value of its domain, since the start data may set
+  it (DATA-007); each combination is an initial state. The values of all other variables are not kept. A guard is
+  evaluated on three values, true, false and unknown: a comparison or other operator is unknown when it reads a variable
+  that is not a control variable, and `and`, `or` and `not` follow the usual three-valued rules. A guard that reads an
+  unset control variable is not enabled (DATA-005), as in the stepper. A transition is possibly enabled if it is enabled
+  in the net and its guard is true or unknown; a move fires it in both cases. The rule of TRANS-003 (a condition holds
+  and no earlier condition holds) is applied to the three values, so a branch behind an unknown condition and the
+  default branch are both possible. Where a data function or an effect result or message writes a control variable from
+  values that are not known, the environment chooses any value of its domain or unset (DATA-002, DATA-003), and each
+  choice is a move. The abstraction is an over-approximation: every run of the transition system, with the environment
+  of SOUND-003, is a run of the abstract one.
 
 ## Properties
 
@@ -73,63 +77,65 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 - **SOUND-005** `P-COMPLETE` (option to complete): from every reachable state a complete state (EXEC-007, in which no
   transition is possibly enabled) is reachable. A reachable state from which none is reachable is a *stuck state*; the
   counterexample is the shortest run to a stuck state, and the diagnosis names the node at which it waits
-  (`E-SOUND-STUCK`).
-- **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than the
-  bound, which is a parameter of the configuration with the default 1 (a message place holds at most one by EXEC-006).
-  More tokens than one in a place make the schemes of the translation unsound (TRANS-014, TRANS-015) and may make the
-  state space infinite, so the check reports them as a finding of their own. A state that violates the bound is not
-  explored further; if it exists, the verdicts of the other properties cannot be `holds` (SOUND-008). The
-  counterexample is the shortest run to such a state (`E-SOUND-UNSAFE`).
-- **SOUND-007** `P-LIVE` (no dead transitions): every transition of the net is fired by some move of the explored
-  graph. The finding names each transition that is never fired, with its node (`W-SOUND-DEAD`). It has no
-  counterexample run. Because the explored graph over-approximates the runs (SOUND-004), a transition that is dead
-  there is dead in every run; one that is live there may still be dead for lack of data that the model check does not
-  track.
+  (`E-SOUND-STUCK`). Where no node waits, because steps remain possible but none leads to completion (a loop without an
+  exit), it names the nodes that take part in the loop; the run may then be the creation alone.
+- **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than the bound,
+  which is a parameter of the configuration with the default 1 (a message place holds at most one by EXEC-006). More
+  tokens than one in a place make the schemes of the translation unsound (TRANS-014, TRANS-015) and may make the state
+  space infinite, so the check reports them as a finding of their own. A state that violates the bound is not explored
+  further; if it exists, the verdicts of the other properties are *violated* if they found a flaw of their own and
+  *unknown* otherwise (SOUND-008). The counterexample is the shortest run to such a state (`E-SOUND-UNSAFE`).
+- **SOUND-007** `P-LIVE` (no dead transitions): every transition of the net is fired by some move of the explored graph.
+  The finding names each transition that is never fired, with its node (`W-SOUND-DEAD`). It has no counterexample run.
+  Because the explored graph over-approximates the runs (SOUND-004), a transition that is dead there is dead in every
+  run; one that is live there may still be dead for lack of data that the model check does not track.
 
-What a verdict says about real runs depends on how exact the abstraction is. With control data only and the
-assumptions of SOUND-003, it says what happens. Otherwise `P-SAFE` and `P-LIVE` are reliable in one direction (a place
-that cannot hold two tokens in the abstraction cannot in reality; a transition dead in the abstraction is dead in
-reality), and `P-COMPLETE` is a statement about the model under free choice of the conditions that are not control
-data: a stuck state may be unreachable for the real data, or an order of timers may be fixed by their durations. The
-counterexample shows the choices it relies on, so that a person can judge it.
+What a verdict says about real runs depends on how exact the abstraction is. With control data only and the assumptions
+of SOUND-003, it says what happens. Otherwise `P-SAFE` and `P-LIVE` are reliable in one direction (a place that cannot
+hold two tokens in the abstraction cannot in reality; a transition dead in the abstraction is dead in reality), and
+`P-COMPLETE` is a statement about the model under free choice of the conditions that are not control data: a stuck state
+may be unreachable for the real data, or an order of timers may be fixed by their durations. The counterexample shows
+the choices it relies on, so that a person can judge it.
 
 ## Verdicts, budget and profiles
 
 - **SOUND-008** Each property has one verdict: *holds*, *violated* (with a counterexample, or for `P-LIVE` with the dead
   transitions), *unknown* or *not checked*. The exploration has a budget, the highest number of abstract states it
-  creates. A property that is checked holds only if the exploration ended with every reachable state explored, and
-  none was left out under SOUND-006. A violation found before the end stands, also when the exploration then runs
-  out of budget: a state that holds too many tokens, or a state with no move that is not complete, is a finding on its
-  own. All that needs the whole graph (a run that goes on but never reaches completion, a transition that never
-  fires) is *unknown* when the budget is reached. A property that is not checked under its policy (SOUND-010) has the
-  verdict *not checked*. A verdict never reads *holds* because the budget ran out.
+  creates. A property that is checked holds only if the exploration ended with every reachable state explored, and none
+  was left out under SOUND-006. An exploration that creates exactly as many states as the budget allows and leaves none
+  unexplored has ended. A violation found before the end stands, also when the exploration then runs out of budget: a
+  state that holds too many tokens, or a state with no move that is not complete, is a finding on its own. All that
+  needs the whole graph (a run that goes on but never reaches completion, a transition that never fires) is *unknown*
+  when the budget is reached. A property that is not checked under its policy (SOUND-010) has the verdict *not checked*.
+  A verdict never reads *holds* because the budget ran out.
 - **SOUND-009** A configuration names a profile, which sets the budget, and may override single values (the budget and
-  the bound of SOUND-006). The profiles are `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and
-  2 000 000 states; these values are provisional until the measurement of the explorer fixes them. `quick` is the
-  default and must be enough for the example models, so that *unknown* is not routine. A configuration also names a
-  mode of exploration. The only mode is the exhaustive search; the parameter keeps room for others (SOUND-014).
+  the bound of SOUND-006). The profiles are `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2
+  000 000 states; these values are provisional until the measurement of the explorer fixes them. `quick` is the default
+  and must be enough for the example models, so that *unknown* is not routine. A configuration also names a mode of
+  exploration. The only mode is the exhaustive search; the parameter keeps room for others (SOUND-014).
 - **SOUND-010** A configuration gives each property a policy: `enforce`, `warn` or `skip`. The policy says what the
-  caller does with a finding, not what the check computes, except that a property under `skip` is not evaluated and
-  has the verdict *not checked*. Under `enforce`, a verdict other than *holds* makes the caller reject the model:
-  *violated* because it is wrong, *unknown* because it is not shown to be right. Under `warn`, the caller accepts the
-  model and reports what the check found; *unknown* is a note, not a defect. The default of the engine and of the
-  command-line tool is `warn` for every property with the profile `quick`. If every property is `skip`, the component
-  is not called.
+  caller does with a finding, not what the check computes, except that a property under `skip` is not evaluated and has
+  the verdict *not checked*. Under `enforce`, a verdict other than *holds* makes the caller reject the model: *violated*
+  because it is wrong, *unknown* because it is not shown to be right. Under `warn`, the caller accepts the model and
+  reports what the check found; *unknown* is a note, not a defect. The default of the engine and of the command-line
+  tool is `warn` for every property with the profile `quick`. If every property is `skip`, the component is not called.
 
 ## Report and counterexample
 
 - **SOUND-011** A counterexample is a shortest run, found by breadth-first search, from the creation to the end of the
   finding. It is a list of steps; each names the node id (from TRANS-001, with file and line) it belongs to and its
-  kind: the firing of a node, the answer of a task, the expiry of a timer, the arrival of a message, or the choice of
-  a value or of a branch that the model leaves open. The report adds the end state: where tokens lie (edges and
-  nodes), which entries are open, and what is missing (for a join, the incoming edge without a token). Before the
-  report leaves the component, every counterexample is replayed through the reference stepper; a run that does not
-  replay is an error of the check, not a finding about the model.
-- **SOUND-012** The report is a data structure, with a text form for people. It holds the configuration with the
-  budget, the number of states and edges explored and whether the search ended; the assumptions of SOUND-003 and
-  SOUND-004 that the verdicts rest on; for each property its verdict, its maturity and cost class (SOUND-014), and the
-  findings with counterexamples; and the hints. Findings carry the diagnostic codes below (LANG-007). Running the same
-  check again gives the same report, including the same shortest run (SOUND-001): the order of exploration is fixed.
+  kind: the firing of a node, the answer of a task, the expiry of a timer, the arrival of a message, or the choice of a
+  value or of a branch that the model leaves open. The report adds the end state: where tokens lie (edges and nodes),
+  which entries are open, and what is missing (for a join, the incoming edge without a token). Before the report leaves
+  the component, every counterexample is replayed through the reference stepper, which takes the outcome of a guard from
+  the run where the run records a choice (SOUND-004) and evaluates every other guard itself; a run that does not replay
+  is an error of the check, not a finding about the model. The replay confirms the steps of the net and the description
+  under those choices; it does not show that real data can make them.
+- **SOUND-012** The report is a data structure, with a text form for people. It holds the configuration with the budget,
+  the number of states and edges explored and whether the search ended; the assumptions of SOUND-003 and SOUND-004 that
+  the verdicts rest on; for each property its verdict, its maturity and cost class (SOUND-014), and the findings with
+  counterexamples; and the hints. Findings carry the diagnostic codes below (LANG-007). Running the same check again
+  gives the same report, including the same shortest run (SOUND-001): the order of exploration is fixed.
 
 ## Calling the check
 
@@ -137,9 +143,9 @@ counterexample shows the choices it relies on, so that a person can judge it.
   command-line tool checks models after the structural checks and runs the model check unless told not to. (b) The
   engine calls it when a bundle is deployed, per process of the bundle, under the policy of its configuration; under
   `enforce` a finding rejects the whole bundle (TRANS-002), and the rejection carries the counterexample. The shell
-  reaches the component through an interface, so that an embedding that does not check does not link it. (c) The
-  engine runs it afterwards on a stored process version, apart from its operation. The report is returned to the
-  caller and is not stored with the version.
+  reaches the component through an interface, so that an embedding that does not check does not link it. (c) The engine
+  runs it afterwards on a stored process version, apart from its operation. The report is returned to the caller and is
+  not stored with the version.
 - **SOUND-014** A property has a maturity, `stable` or `experimental`, and a cost class, `cheap` (the explored graph is
   enough) or `expensive` (it needs an abstraction of its own or a further search). An experimental property is off
   unless asked for, never makes a caller reject a model, also not under `enforce`, and is marked as experimental in the
@@ -149,8 +155,8 @@ counterexample shows the choices it relies on, so that a person can judge it.
 
 ## Diagnostic codes
 
-The codes of the model check are listed in [notation.md](notation.md). The first letter says what the finding is: `E`
-a defect of the model, `W` something to look at that is sometimes intended, `I` information. The policy decides what the
+The codes of the model check are listed in [notation.md](notation.md). The first letter says what the finding is: `E` a
+defect of the model, `W` something to look at that is sometimes intended, `I` information. The policy decides what the
 caller does with it (SOUND-010).
 
 | Code | Finding | Property |
@@ -166,6 +172,6 @@ caller does with it (SOUND-010).
 The model check covers every construct that the compiler translates (the constructs of [constructs.md](../constructs.md)
 marked core with a translation scheme). Constructs of later milestones add steps to the reference stepper (cancel
 scopes, boundary events, multi-instance, partial and inclusive joins); the explorer takes them from there, and their
-checks and flaws are added together with them. What the check does not do: it takes no user-written properties
-(temporal formulas), only these; it does not check data flow (a variable that is read before it is written); and it
-computes no durations.
+checks and flaws are added together with them. What the check does not do: it takes no user-written properties (temporal
+formulas), only these; it does not check data flow (a variable that is read before it is written); and it computes no
+durations.
