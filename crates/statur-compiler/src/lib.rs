@@ -10,7 +10,7 @@
 //! - `diag`: diagnostics and their codes;
 //! - `diagram`: Mermaid flowcharts of process graphs;
 //! - `translate`: the translation of checked graphs into a bundle of deployed processes, nets with their descriptions
-//!   (TRANS-001, TRANS-008 to TRANS-016).
+//!   (TRANS-001, TRANS-008 to TRANS-017).
 
 pub mod diag;
 pub mod diagram;

@@ -31,6 +31,16 @@ pub enum Code {
     FlowStartEnd,
     FlowOrphan,
     LoopOut,
+    CorrType,
+    CorrMany,
+    CorrWrite,
+    CorrMissing,
+    MsgTarget,
+    MsgKey,
+    MsgData,
+    BoundaryHost,
+    ErrorAmbiguous,
+    HostParallel,
 }
 
 impl Code {
@@ -62,6 +72,16 @@ impl Code {
             Code::FlowStartEnd => "E-FLOW-START-END",
             Code::FlowOrphan => "E-FLOW-ORPHAN",
             Code::LoopOut => "E-LOOP-OUT",
+            Code::CorrType => "E-CORR-TYPE",
+            Code::CorrMany => "E-CORR-MANY",
+            Code::CorrWrite => "E-CORR-WRITE",
+            Code::CorrMissing => "E-CORR-MISSING",
+            Code::MsgTarget => "E-MSG-TARGET",
+            Code::MsgKey => "E-MSG-KEY",
+            Code::MsgData => "E-MSG-DATA",
+            Code::BoundaryHost => "E-BOUNDARY-HOST",
+            Code::ErrorAmbiguous => "E-ERROR-AMBIGUOUS",
+            Code::HostParallel => "E-HOST-PARALLEL",
         }
     }
 }

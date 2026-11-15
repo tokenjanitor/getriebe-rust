@@ -46,12 +46,13 @@ mod common;
 use common::Scratch;
 use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_shell::effects::Call;
-use statur_shell::engine::{Config, Embedding, Engine};
+use statur_shell::engine::{Config, Embedding, Engine, Start};
 use statur_shell::handler::{Behaviour, Fake, Handlers};
 use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
+use statur_store::own_names;
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
     FireArgs, GroupStore, Instance, InstanceId, Message, OutboxEntry, OutboxId, Profile, Record,
@@ -179,10 +180,6 @@ fn data(pairs: &[(&str, Value)]) -> Data {
         .collect()
 }
 
-fn names(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|n| n.to_string()).collect()
-}
-
 /// The handler names of the two effects.
 const PAYMENT: &str = "payment";
 const SHIPMENT: &str = "shipment";
@@ -192,8 +189,8 @@ fn effect(handler: &str, inputs: &[&str], results: &[&str]) -> EffectSpec {
         handler: handler.to_string(),
         attempt_limit: ATTEMPTS,
         lease_duration: LEASE,
-        inputs: names(inputs),
-        results: names(results),
+        inputs: own_names(inputs),
+        results: own_names(results),
     }
 }
 
@@ -597,14 +594,16 @@ fn crash_recovery_child() {
     let engine = Engine::start(
         gate,
         reader.another().unwrap(),
-        process,
         Arc::new(clock.clone()),
         config,
         Embedding { handlers, observer },
     )
     .unwrap();
     if reader.instances().unwrap().is_empty() {
-        assert_eq!(engine.create(process, Data::new()).unwrap(), ORDER);
+        assert_eq!(
+            engine.create(Start::Version(process), Data::new()).unwrap(),
+            ORDER
+        );
     }
     let give_up = Instant::now() + PATIENCE;
     loop {

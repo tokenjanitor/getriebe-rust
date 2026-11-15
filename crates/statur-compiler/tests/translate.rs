@@ -3,195 +3,15 @@
 //! ends with `driver::check`, which replays the journal through the reference stepper and checks every firing against
 //! the description.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use statur_compiler::{
-    Bundle, Code, DEFAULT_ATTEMPTS, DEFAULT_LEASE, Source, compile, parse, translate,
-};
+use common::{Reply, Run, bundle, codes, data, done, tokens};
+use statur_compiler::{Code, DEFAULT_ATTEMPTS, DEFAULT_LEASE, Source, compile, parse, translate};
 use statur_store::deploy::InboxKind;
 use statur_store::driver;
-use statur_store::{
-    Answer, Data, Effect, EntryKind, EntryState, Instance, InstanceId, ModelStore, OutboxEntry,
-    Record, Store, Value,
-};
-
-fn bundle(files: &[(&str, &str)]) -> Bundle {
-    let sources: Vec<Source> = files
-        .iter()
-        .map(|&(file, text)| Source { file, text })
-        .collect();
-    let bundle = compile(&sources).unwrap_or_else(|d| {
-        panic!(
-            "{}",
-            d.iter()
-                .map(|d| d.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    });
-    bundle
-        .validate()
-        .expect("the bundle passes the check of the store");
-    bundle
-}
-
-fn codes(files: &[(&str, &str)]) -> Vec<Code> {
-    let sources: Vec<Source> = files
-        .iter()
-        .map(|&(file, text)| Source { file, text })
-        .collect();
-    match compile(&sources) {
-        Ok(_) => Vec::new(),
-        Err(d) => d.iter().map(|d| d.code).collect(),
-    }
-}
-
-fn data(values: &[(&str, Value)]) -> Data {
-    values
-        .iter()
-        .map(|(n, v)| (n.to_string(), v.clone()))
-        .collect()
-}
-
-/// A deployed bundle and one instance of its process `name`, created at time 0 with `start`.
-struct Run {
-    store: ModelStore,
-    id: InstanceId,
-    /// The handlers of the effects that were answered and `timer` for each timer, in order.
-    log: Vec<String>,
-    now: u64,
-}
-
-/// What a test answers to an effect.
-enum Reply {
-    Result(Data),
-    Failure,
-}
-
-impl Run {
-    fn new(files: &[(&str, &str)], name: &str, start: &[(&str, Value)]) -> Run {
-        let bundle = bundle(files);
-        let mut store = ModelStore::new();
-        let deployment = store
-            .deploy(&bundle)
-            .expect("the model store deploys the bundle");
-        let version = deployment
-            .processes
-            .iter()
-            .find(|v| v.name == name)
-            .expect("the process is in the bundle");
-        let id = store
-            .create(version.id, 0, &data(start))
-            .expect("the instance is created");
-        Run {
-            store,
-            id,
-            log: Vec::new(),
-            now: 0,
-        }
-    }
-
-    /// Fires until no transition is enabled.
-    fn settle(&mut self) {
-        for _ in 0..1000 {
-            if driver::fire_next(&mut self.store, self.id)
-                .expect("the firing step succeeds")
-                .is_none()
-            {
-                return;
-            }
-        }
-        panic!("more than 1000 firings in a row");
-    }
-
-    fn open(&mut self) -> Vec<OutboxEntry> {
-        self.store
-            .outbox(self.id)
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.state == EntryState::Open)
-            .collect()
-    }
-
-    /// Answers the open effect `entry` with `reply`, after one lease, or after every attempt for a failure.
-    fn answer_effect(&mut self, entry: &OutboxEntry, reply: Reply) {
-        let EntryKind::Effect(effect) = &entry.kind else {
-            panic!("not an effect: {entry:?}");
-        };
-        self.now += 10;
-        self.log.push(effect.handler.clone());
-        match reply {
-            Reply::Result(values) => {
-                self.store.lease(entry.id, 0, self.now).unwrap();
-                self.store
-                    .answer(
-                        entry.id,
-                        Answer::Result {
-                            attempt: 1,
-                            time: self.now,
-                            values,
-                        },
-                    )
-                    .unwrap();
-            }
-            Reply::Failure => {
-                for a in 0..effect.attempt_limit {
-                    self.store.lease(entry.id, a, self.now).unwrap();
-                }
-                self.store
-                    .answer(
-                        entry.id,
-                        Answer::Failure {
-                            attempt: effect.attempt_limit,
-                            time: self.now,
-                        },
-                    )
-                    .unwrap();
-            }
-        }
-    }
-
-    fn answer_timer(&mut self, entry: &OutboxEntry) {
-        assert!(matches!(entry.kind, EntryKind::Timer { .. }), "{entry:?}");
-        self.log.push("timer".to_string());
-        self.store.answer(entry.id, Answer::Timer).unwrap();
-    }
-
-    /// Fires and answers until nothing is enabled and no entry is open: the first open effect first, with `reply`,
-    /// and a timer only when no effect is open.
-    fn run(&mut self, mut reply: impl FnMut(&Effect) -> Reply) -> Instance {
-        for _ in 0..1000 {
-            self.settle();
-            let open = self.open();
-            let effect = open.iter().find(|e| matches!(e.kind, EntryKind::Effect(_)));
-            match (effect, open.first()) {
-                (Some(entry), _) => {
-                    let EntryKind::Effect(effect) = &entry.kind else {
-                        unreachable!()
-                    };
-                    let r = reply(effect);
-                    self.answer_effect(&entry.clone(), r);
-                }
-                (None, Some(timer)) => self.answer_timer(&timer.clone()),
-                (None, None) => return self.check(),
-            }
-        }
-        panic!("more than 1000 answers");
-    }
-
-    fn check(&mut self) -> Instance {
-        driver::check(&mut self.store, self.id).expect("the stored instance passes the check")
-    }
-}
-
-/// An effect handler that answers every effect with no values.
-fn done(_: &Effect) -> Reply {
-    Reply::Result(Data::new())
-}
-
-fn tokens(i: &Instance) -> usize {
-    i.marking.token_slice().len()
-}
+use statur_store::{Data, Effect, EntryKind, ModelStore, Record, Store, Value, own_names};
 
 // TRANS-008, TRANS-009
 #[test]
@@ -238,8 +58,9 @@ fn effects_take_their_settings_from_the_task_the_process_and_the_defaults() {
     };
     let a = spec(0, "billing.charge");
     assert_eq!((a.attempt_limit, a.lease_duration), (5, 120_000));
-    assert_eq!(a.inputs, BTreeSet::from(["x".to_string()]));
-    assert_eq!(a.results, BTreeSet::from(["y".to_string()]));
+    // DATA-009: outside a multi-instance copy, the alias is the name of the variable.
+    assert_eq!(a.inputs, own_names(["x"]));
+    assert_eq!(a.results, own_names(["y"]));
     let b = spec(0, "b");
     assert_eq!((b.attempt_limit, b.lease_duration), (4, 5_000));
     assert!(b.inputs.is_empty() && b.results.is_empty());
@@ -667,7 +488,7 @@ fn a_call_activity_copies_its_data_in_and_out() {
     let i = run.run(|e| {
         if e.handler == "write" {
             inputs = Some(e.inputs.clone());
-            assert_eq!(e.results, BTreeSet::from(["invoice.invoice".to_string()]));
+            assert_eq!(e.results, own_names(["invoice.invoice"]));
             Reply::Result(data(&[(
                 "invoice.invoice",
                 Value::Bytes(b"invoice 1".to_vec()),
@@ -762,6 +583,14 @@ fn messages_agree_after_the_naming_of_calls() {
     );
 }
 
+/// The line (from 1) of the first line of `text` that starts with `start`.
+fn line_of(text: &str, start: &str) -> u32 {
+    text.lines()
+        .position(|l| l.starts_with(start))
+        .map(|i| u32::try_from(i + 1).unwrap())
+        .unwrap_or_else(|| panic!("no line starts with {start:?}"))
+}
+
 // TRANS-001: names derived from the node ids, with the node, the file and the line they come from; the call is
 // inlined with the names, nodes and files of the called process.
 #[test]
@@ -812,10 +641,13 @@ fn places_and_transitions_are_named_after_their_nodes() {
         .unwrap();
     assert_eq!(
         (check.node.as_str(), check.file.as_str(), check.line),
-        ("check", "approval.statur", 8)
+        ("check", "approval.statur", line_of(APPROVAL, "user "))
     );
     let edge = &process.places[0];
-    assert_eq!((edge.node.as_str(), edge.line), ("s", 15));
+    assert_eq!(
+        (edge.node.as_str(), edge.line),
+        ("s", line_of(APPROVAL, "s -> check"))
+    );
 
     let fulfilment = bundle(&[
         ("parallel.statur", FULFILMENT),
@@ -830,7 +662,7 @@ fn places_and_transitions_are_named_after_their_nodes() {
         .unwrap();
     assert_eq!(
         (write.node.as_str(), write.file.as_str(), write.line),
-        ("write", "invoicing.statur", 8)
+        ("write", "invoicing.statur", line_of(INVOICING, "service "))
     );
     assert!(
         fulfilment
@@ -856,7 +688,8 @@ fn the_examples_compile_and_deploy() {
     }
     files.sort();
     // the intro examples form one bundle; the main examples are separate models, compiled one by one
-    // (the collaboration example is a draft that waits for messages between instances, and is checked on its own)
+    // (the collaboration example is a draft that waits for messages between instances; examples.rs checks it with the
+    // other drafts)
     let draft = |n: &str| ["intro/ordering.statur", "intro/payment.statur"].contains(&n);
     let intro: Vec<(&str, &str)> = files
         .iter()

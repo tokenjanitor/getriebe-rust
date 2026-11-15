@@ -5,11 +5,12 @@ mod common;
 
 use common::{
     ATTEMPT_LIMIT, DONE, FAILURE, RESULT, Scratch, TIMER, TIMER_DURATION, data,
-    effects_description, effects_net, effects_schema, names, result_values, sets, step,
+    effects_description, effects_net, effects_schema, result_values, sets, step,
 };
 use statur_core::example;
 use statur_core::net::Binding;
 use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::{Aliases, own_names};
 use statur_store::{
     Answer, Data, DataError, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, Limits,
     ModelStore, OutboxId, Outcome, Profile, Record, SqliteStore, Store, StoreError, Type, Value,
@@ -495,8 +496,8 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
     }
 }
 
-// STORE-003, DATA-002: a firing checks in the order the store interface promises: the version first, the effect specs
-// before the range of their lease durations, and the writes last. Both stores agree.
+// STORE-003, DATA-002, DATA-009: a firing checks in the order the store interface promises: the version first, the
+// effect specs (with their aliases) before the range of their lease durations, and the writes last. Both stores agree.
 #[test]
 fn a_firing_checks_in_the_promised_order() {
     let scratch = Scratch::new("fire_order");
@@ -523,8 +524,8 @@ fn a_firing_checks_in_the_promised_order() {
             handler: "work".to_string(),
             attempt_limit,
             lease_duration,
-            inputs: names(&[input]),
-            results: names(&["reply"]),
+            inputs: own_names([input]),
+            results: own_names(["reply"]),
         };
         let bad = data(&[("count", Value::Text("not an int".to_string()))]);
         let fire = |version, effects, writes: &Data| FireArgs {
@@ -539,7 +540,17 @@ fn a_firing_checks_in_the_promised_order() {
             store.fire(id, &fire(1, vec![], &bad)),
             Err(StoreError::Stale { .. })
         ));
-        for wrong in [spec(0, above, "count"), spec(1, above, "missing")] {
+        // DATA-009: aliases that are not well formed: an input and a result under one alias, an empty alias.
+        let mut shared = spec(1, above, "count");
+        shared.results = [("reply".to_string(), "count".to_string())].into();
+        let mut empty = spec(1, above, "count");
+        empty.inputs = [("count".to_string(), String::new())].into();
+        for wrong in [
+            spec(0, above, "count"),
+            spec(1, above, "missing"),
+            shared,
+            empty,
+        ] {
             assert!(matches!(
                 store.fire(id, &fire(0, vec![wrong], &bad)),
                 Err(StoreError::WrongEffects)
@@ -601,7 +612,7 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
     }
     let inputs = |store: &mut SqliteStore| match &store.outbox(id).unwrap()[0].kind {
         EntryKind::Effect(e) => {
-            assert_eq!(e.results, names(&["ok", "reply"]));
+            assert_eq!(e.results, own_names(["ok", "reply"]));
             e.inputs.clone()
         }
         other => panic!("expected an effect, got {other:?}"),
@@ -665,8 +676,8 @@ fn values_come_back_as_written() {
         handler: "work".to_string(),
         attempt_limit: 1,
         lease_duration: 5,
-        inputs: schema.variables.keys().cloned().collect(),
-        results: names(&[]),
+        inputs: own_names(schema.variables.keys()),
+        results: Aliases::new(),
     };
     let description = Description {
         schema: schema.clone(),
@@ -950,7 +961,12 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         "UPDATE outbox_variable SET type = 'int', value = 1 WHERE name = 'note'",
         "DELETE FROM outbox_variable WHERE role = 'result' AND name = 'ok'",
         "DELETE FROM outbox_variable WHERE role = 'input' AND name = 'count'",
-        "INSERT INTO outbox_variable (instance, position, idx, role, name) VALUES (1, 1, 0, 'result', 'count')",
+        "INSERT INTO outbox_variable (instance, position, idx, role, name, variable)
+         VALUES (1, 1, 0, 'result', 'count', 'count')",
+        // DATA-009: an entry whose alias or variable differs from the spec.
+        "UPDATE outbox_variable SET name = 'reply2' WHERE role = 'result' AND name = 'reply'",
+        "UPDATE outbox_variable SET variable = 'count' WHERE role = 'result' AND name = 'ok'",
+        "UPDATE outbox_variable SET name = 'n' WHERE role = 'input' AND name = 'count'",
         "UPDATE outbox SET handler = 'other' WHERE idx = 0",
         "INSERT INTO journal_value (instance, seq, name, type, value) VALUES (1, 3, 'note', 'text', 'x');
          INSERT INTO variable (instance, name, type, value) VALUES (1, 'note', 'text', 'x')",

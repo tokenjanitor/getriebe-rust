@@ -1,6 +1,5 @@
-//! The configuration of a model check: profile and budget, the bound of `P-SAFE`, the mode of exploration and the
-//! policy of every property (SOUND-009, SOUND-010), and the properties themselves with their maturity and cost class
-//! (SOUND-014).
+//! The configuration of a model check: profile and budget, the mode of exploration and the policy of every property
+//! (SOUND-009, SOUND-010), and the properties themselves with their maturity and cost class (SOUND-014).
 
 use std::fmt;
 
@@ -110,16 +109,14 @@ impl fmt::Display for Property {
     }
 }
 
-/// The configuration of a check (SOUND-009, SOUND-010): a profile that sets the budget, single overrides of the budget
-/// and the bound, the mode, and a policy per property. The default is the default of the engine: `Warn` for every
-/// property with the profile `Quick` and the bound 1.
+/// The configuration of a check (SOUND-009, SOUND-010): a profile that sets the budget, an override of the budget,
+/// the mode, and a policy per property. The default is the default of the engine: `Warn` for every property with the
+/// profile `Quick`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configuration {
     pub profile: Profile,
     /// Overrides the budget of the profile.
     pub budget: Option<usize>,
-    /// The bound of `P-SAFE`: the most tokens a place other than a message place may hold (SOUND-006). The default is 1.
-    pub bound: usize,
     pub mode: Mode,
     policies: [Policy; 3],
 }
@@ -131,12 +128,11 @@ impl Default for Configuration {
 }
 
 impl Configuration {
-    /// A configuration with `profile`, the bound 1 and the policy `Warn` for every property.
+    /// A configuration with `profile` and the policy `Warn` for every property.
     pub fn new(profile: Profile) -> Configuration {
         Configuration {
             profile,
             budget: None,
-            bound: 1,
             mode: Mode::Exhaustive,
             policies: [Policy::Warn; 3],
         }
@@ -160,12 +156,6 @@ impl Configuration {
     /// The same configuration with `budget` states.
     pub fn with_budget(mut self, budget: usize) -> Configuration {
         self.budget = Some(budget);
-        self
-    }
-
-    /// The same configuration with the bound `bound` for `P-SAFE`.
-    pub fn with_bound(mut self, bound: usize) -> Configuration {
-        self.bound = bound;
         self
     }
 

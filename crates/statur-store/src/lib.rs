@@ -46,9 +46,9 @@ pub use model::ModelStore;
 pub use profile::Profile;
 pub use sqlite::{Reader, SqliteStore};
 pub use store::{
-    Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
-    Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
-    Version,
+    Accepted, Aliases, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState,
+    FireArgs, Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store,
+    StoreError, Version, own_names,
 };
 pub use thread::{
     Closed, Config, Ended, GroupStore, Reply, Stats, StoreHandle, StoreThread, Write,

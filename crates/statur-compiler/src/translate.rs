@@ -1,12 +1,14 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
-//! TRANS-016, LANG-009): per process a net with its initial counts and its description (EXEC-001), the kind of every
-//! inbox place, and the origin of every place and transition. The result is a bundle of the store
+//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`): per process a net
+//! with its initial counts and its description (EXEC-001), the kind of every inbox place, and the origin of every place
+//! and transition. The result is a bundle of the store
 //! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
-//! start node or out of an end node, known nodes, call targets in the bundle, no cycle of calls, constructs of later
-//! milestones rejected). It reports only what shows after inlining: two catch nodes of one message name that declare
-//! different variables (`E-MSG-OUT`).
+//! start node or a boundary event or out of an end node, known nodes, call targets in the bundle, no cycle of calls,
+//! boundary events only at task hosts, constructs of later milestones rejected). It reports only what shows after
+//! inlining: two catch nodes or message boundary events of one message name that declare different variables
+//! (`E-MSG-OUT`).
 //!
 //! # Names (TRANS-001)
 //!
@@ -25,6 +27,7 @@
 //! | sub-process `b` | | `b.entry` |
 //! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
 //! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
+//! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
 //! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
@@ -35,6 +38,8 @@
 //! `c.exit`, `c.return`) are given before those of the called process.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+mod boundary;
 
 use statur_core::net::{Request, Transition};
 use statur_store::EffectSpec;
@@ -117,6 +122,8 @@ struct PlaceDef {
     origin: Origin,
     inbox: Option<InboxKind>,
     count: usize,
+    /// The capacity (EXEC-010): 1 for every place of the schemes translated so far (TRANS-032).
+    capacity: usize,
 }
 
 struct TransitionDef {
@@ -224,6 +231,7 @@ impl<'a> Builder<'a> {
             origin,
             inbox,
             count: 0,
+            capacity: 1,
         });
         self.places.len() - 1
     }
@@ -356,6 +364,15 @@ impl<'a> Builder<'a> {
     /// The transitions of the nodes of block `b`; its end nodes produce a token on every place of `exit` (none at the
     /// top level of a process).
     fn nodes(&mut self, sc: &Scope, b: &Block, layout: &Layout, exit: &[usize]) {
+        // The boundary events of each host, which the scheme of the host builds (TRANS-017).
+        let mut attached: Vec<Vec<usize>> = vec![Vec::new(); b.nodes.len()];
+        for (j, n) in b.nodes.iter().enumerate() {
+            if let Some(h) = &n.host
+                && let Some(k) = b.nodes.iter().position(|m| &m.id == h)
+            {
+                attached[k].push(j);
+            }
+        }
         for (i, n) in b.nodes.iter().enumerate() {
             let mut ins = layout.ins[i].clone();
             let edges: Vec<usize> = layout.outs[i].iter().map(|&(p, _)| p).collect();
@@ -393,24 +410,39 @@ impl<'a> Builder<'a> {
                         self.transition(sc, n, &[&from(input)], vec![input.place], exit.to_vec());
                     }
                 }
-                // TRANS-009, TRANS-010, LANG-009
+                // TRANS-009, TRANS-010, LANG-009, with its boundary events TRANS-017
                 k if k.is_handler_task() => {
                     let busy = self.node_place(sc, n, "busy", None);
                     let result = self.node_place(sc, n, "result", Some(InboxKind::Result));
                     let failure = self.node_place(sc, n, "failure", Some(InboxKind::Failure));
+                    let host = self.host(sc, &b.nodes, layout, &attached[i]);
                     let spec = self.effect(sc, n);
                     for input in &ins {
+                        let mut post = vec![busy];
+                        post.extend(host.armed());
                         let t = self.transition(
                             sc,
                             n,
                             &["start", &from(input)],
                             vec![input.place],
-                            vec![busy],
+                            post,
                         );
                         t.requests = vec![Request::Effect { result, failure }];
+                        t.requests.extend(host.requests());
                         t.spec.effects = vec![spec.clone()];
                     }
-                    self.transition(sc, n, &["done"], vec![busy, result], outs.clone());
+                    for s in host.settles() {
+                        let mut pre = vec![busy, result];
+                        pre.extend(&s.pre);
+                        let t = self.transition(sc, n, &s.name(&["done"]), pre, outs.clone());
+                        t.withdraw = s.withdraw;
+                    }
+                    let task = boundary::Task {
+                        busy,
+                        result,
+                        failure,
+                    };
+                    self.task_boundaries(sc, &host, &task);
                 }
                 // TRANS-013, TRANS-014
                 Kind::Catch | Kind::Receive => match &n.event {
@@ -590,7 +622,9 @@ impl<'a> Builder<'a> {
                         .collect();
                     self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
                 }
-                // Rejected by the checks (`E-NOT-YET`): `or`, throw, boundary and event sub-process.
+                // Built with its host.
+                Kind::Boundary => {}
+                // Rejected by the checks (`E-NOT-YET`): `or`, throw and event sub-process.
                 _ => {}
             }
             if let (Some(c), Some((ran, again))) = (looping, back) {
@@ -633,11 +667,12 @@ impl<'a> Builder<'a> {
             [h] => h.clone(),
             _ => n.id.clone(),
         };
+        // DATA-009: outside a copy of a multi-instance node, the handler sees a variable under its own name.
         let vars = |key: &str| {
             n.words(key)
                 .iter()
-                .map(|v| sc.name(v))
-                .collect::<BTreeSet<_>>()
+                .map(|v| (sc.name(v), sc.name(v)))
+                .collect::<BTreeMap<_, _>>()
         };
         EffectSpec {
             handler,
@@ -652,11 +687,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The message place of the message name of catch or receive node `n` (TRANS-013), named under the prefix of its
-    /// scope (TRANS-016), with the `out` variables of `n` as the variables a message writes (DATA-007).
+    /// The message place of the message name of catch, receive or message boundary node `n` (TRANS-013, TRANS-017),
+    /// named under the prefix of its scope (TRANS-016), with the `out` variables of `n` as the variables a message
+    /// writes (DATA-007).
     fn message(&mut self, sc: &Scope, n: &Node) -> usize {
         let Some(Event::Message(local)) = &n.event else {
-            unreachable!("a catch without a timer has a message, by the checks");
+            unreachable!("a catch without a timer and a message boundary event have a message");
         };
         let name = sc.name(local);
         let writes: BTreeSet<String> = n.words("out").iter().map(|v| sc.name(v)).collect();
@@ -673,8 +709,8 @@ impl<'a> Builder<'a> {
                     file: sc.process.file.clone(),
                     line: n.line,
                     message,
-                    hint: "All catch nodes of one message name declare the same `out` variables; the messages of a \
-                           called process are named under the id of the call."
+                    hint: "All catch nodes and message boundary events of one message name declare the same `out` \
+                           variables; the messages of a called process are named under the id of the call."
                         .to_string(),
                 });
             }
@@ -752,6 +788,7 @@ impl<'a> Builder<'a> {
                 transitions,
             },
             counts: self.places.iter().map(|d| d.count).collect(),
+            capacities: self.places.iter().map(|d| d.capacity).collect(),
             description: Description {
                 schema: DataSchema {
                     variables: self.variables,

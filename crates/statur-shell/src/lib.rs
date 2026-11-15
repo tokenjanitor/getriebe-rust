@@ -8,7 +8,7 @@
 //! - `clock`: the injected clock, read only by the engine, never on the firing path;
 //! - `machine`: the state machine: scheduler, ready hints, the firing protocol, completion and the stop;
 //! - `choice`: the deterministic, weakly fair choice of the next firing of an instance;
-//! - `read`: what a firing worker reads: an instance, to prepare its firing, and the scans;
+//! - `read`: what a firing worker reads: an instance, to prepare its firing, and the scans; the stuck instances;
 //! - `outbox`: the open outbox entries, handed by kind to the effect worker and the timer service;
 //! - `effects`: the effect worker: leases, attempts, reports, results and failure tokens;
 //! - `handler`: the handlers of effects in the same process, the pool of threads that calls them, and a fake for tests;
@@ -26,5 +26,5 @@ pub mod read;
 pub mod timers;
 
 pub use clock::{Clock, SystemClock, TestClock};
-pub use engine::{Config, Delivery, Embedding, Engine, Rejection};
+pub use engine::{Config, Delivery, DeployError, Embedding, Engine, Rejection, Start, StartError};
 pub use machine::{Command, Event, Machine, Notice};

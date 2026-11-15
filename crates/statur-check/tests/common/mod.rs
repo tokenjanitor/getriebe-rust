@@ -2,8 +2,9 @@
 
 #![allow(dead_code)]
 
-use statur_check::{Names, Process};
-use statur_core::net::{Request, Transition};
+use statur_check::Process;
+use statur_core::net::{Net, Request, Transition};
+use statur_store::deploy::InboxKind;
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::expr::{Assignment, Expr};
 use statur_store::{DataSchema, EffectSpec, Variable};
@@ -20,6 +21,8 @@ pub struct Model {
     withdraw: Vec<Vec<usize>>,
     specs: Vec<TransitionSpec>,
     variables: Vec<(String, Variable)>,
+    messages: Vec<(usize, String, BTreeSet<String>)>,
+    capacities: Vec<(usize, usize)>,
 }
 
 impl Model {
@@ -35,6 +38,8 @@ impl Model {
             withdraw: Vec::new(),
             specs: Vec::new(),
             variables: Vec::new(),
+            messages: Vec::new(),
+            capacities: Vec::new(),
         }
     }
 
@@ -45,10 +50,26 @@ impl Model {
         self.places.len() - 1
     }
 
+    /// Gives place `p` the capacity `capacity` (EXEC-010); every other place has 1.
+    pub fn capacity(&mut self, p: usize, capacity: usize) {
+        self.capacities.push((p, capacity));
+    }
+
     /// An inbox place (NET-006).
     pub fn inbox(&mut self, name: &str) -> usize {
         let p = self.place(name, 0);
         self.inbox.push(p);
+        p
+    }
+
+    /// A message place for the message `message`, which may write the variables `writes` (DATA-007).
+    pub fn message_place(&mut self, name: &str, message: &str, writes: &[&str]) -> usize {
+        let p = self.inbox(name);
+        self.messages.push((
+            p,
+            message.to_string(),
+            writes.iter().map(|n| n.to_string()).collect(),
+        ));
         p
     }
 
@@ -79,8 +100,8 @@ impl Model {
             handler: "work".to_string(),
             attempt_limit: 1,
             lease_duration: 1_000,
-            inputs: BTreeSet::new(),
-            results: results.iter().map(|n| n.to_string()).collect(),
+            inputs: Default::default(),
+            results: statur_store::own_names(results.iter().copied()),
         });
     }
 
@@ -113,19 +134,28 @@ impl Model {
                 withdraw: self.withdraw[t].clone(),
             })
             .collect();
-        Process {
-            places: n,
-            inbox: self.inbox,
-            transitions,
-            initial: self.initial,
-            description: Description {
-                schema: DataSchema::new(self.variables),
-                transitions: self.specs,
-            },
-            names: Names {
-                places: self.places,
-                transitions: self.names,
-            },
+        let description = Description {
+            schema: DataSchema::new(self.variables),
+            transitions: self.specs,
+        };
+        let net = Net::new(n, self.inbox, transitions).expect("a well formed net");
+        let mut process = Process::from_net("test", &net, &self.initial, description);
+        for (place, capacity) in self.capacities {
+            process.capacities[place] = capacity;
         }
+        for (place, name, writes) in self.messages {
+            process
+                .inbox
+                .insert(place, InboxKind::Message { name, writes });
+        }
+        for (origin, name) in process.places.iter_mut().zip(&self.places) {
+            origin.name = name.clone();
+            origin.node = name.clone();
+        }
+        for (origin, name) in process.transitions.iter_mut().zip(&self.names) {
+            origin.name = name.clone();
+            origin.node = name.clone();
+        }
+        process
     }
 }

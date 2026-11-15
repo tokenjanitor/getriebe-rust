@@ -52,7 +52,8 @@ pub struct Config {
     /// The share of its lease, in percent, that must be left when an attempt would be handed out; with less, the
     /// attempt is not handed out and its lease expires (CONC-010). The last attempt is handed out regardless. Values
     /// above 100 count as 100, and 100 hands an attempt out only if the clock has not moved since its lease was
-    /// written.
+    /// written. The engine rejects a deployment with a lease that is not longer than this share of it, rounded up to a
+    /// millisecond (LANG-009, `engine::lease_margin`); at 100 that is every lease.
     pub margin: u64,
     /// How many attempts may be with handlers at a time; the engine runs as many handler threads. 0 counts as 1.
     pub handlers: usize,
@@ -68,7 +69,9 @@ impl Default for Config {
     }
 }
 
-/// The inputs of an effect: per input variable its value, or `None` if it was unset (FIRE-010).
+/// The inputs of an effect: per input variable, under its alias, its value, or `None` if it was unset (FIRE-010,
+/// DATA-009). The handler sees the names of the model, not those of the net: in a copy of a multi-instance node,
+/// `index` rather than `review.2.index`.
 pub type Inputs = BTreeMap<String, Option<Value>>;
 
 /// An attempt as it is handed to its handler.
@@ -79,7 +82,8 @@ pub struct Call {
     pub attempt: Attempt,
     /// The name of the handler.
     pub handler: String,
-    /// The copy of the inputs stored in the entry, the same for every attempt (FIRE-010).
+    /// The copy of the inputs stored in the entry, under their aliases, the same for every attempt (FIRE-010,
+    /// DATA-009).
     pub inputs: Inputs,
     /// The expiry of the lease of the attempt, in the time of the injected clock.
     pub expiry: Timestamp,
@@ -88,7 +92,8 @@ pub struct Call {
 /// What a handler reports for an attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
-    /// The values the effect writes into result variables of its request (FIRE-011).
+    /// The values the effect writes into result variables of its request, each under the alias of its variable
+    /// (FIRE-011, DATA-009); the store writes them into the variables.
     Result(Data),
     /// The attempt failed; it ends early, as if its lease had expired (CONC-008).
     Error(String),

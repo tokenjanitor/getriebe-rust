@@ -6,14 +6,54 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The examples cannot run yet, since the translation into nets is still missing; until it is there, a test runs a
-main example as a net written by hand in Rust. The drafts are the second main example, which needs boundary events and
-the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
+them. The examples approval, parallel work and waiting are compiled from their files and run on the engine; the first
+main example still runs as a net written by hand in Rust. The drafts are the second main example, which needs boundary
+events and the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
 collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
 `ordering.statur` and `payment.statur`.
 
-Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
-same order-handling setting as the introductory ones. The first is here; the second, the third and the fourth are drafted.
+Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
+examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
+setting. The first is here; the second, the third and the fourth are drafted.
+
+## Introductory examples
+
+Each introductory example claims that it ends in every case it is run in and leaves no token behind, except where an
+effect fails after its last attempt or a message comes too late, as its claim says. A test compiles the files, deploys
+them on the engine over the SQLite store and runs every case with fake handlers, a test clock and messages from outside.
+After each run the instance is complete, no token is left outside its message places, every outbox entry is closed, and
+its journal replays through the reference stepper with every firing checked against the stored description
+(`driver::check`).
+
+| Example | Claim | Evidence | Status |
+|---|---|---|---|
+| [Approval](intro/approval.statur) | An order ends as booked if the check approves it and as rejected otherwise, with no token left. A task whose effect fails after its last attempt leaves the order stuck on that task, and the engine lists it as stuck. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+| [Parallel work](intro/parallel.statur), [invoicing](intro/invoicing.statur) | Packing and invoicing run in parallel, and the order is ready to ship only when both are done, whichever ends first. The invoice that the called process writes comes back into the order. No token is left. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+| [Waiting](intro/waiting.statur) | A payment ends the wait as paid, whether it comes before the first deadline or after a reminder, and takes the deadline back; three deadlines without a payment send three reminders and end it as cancelled. A payment that comes with a deadline is not lost. No token is left, except a payment that arrives during the last reminder, which stays in its place; a payment after the end is rejected. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
+
+**Approval.** The user task `check` gets the total and answers `approved`, a `control` variable; the exclusive gateway
+books the order if it is true and takes the default edge to the rejection otherwise. The test runs an order that the
+fake check approves and one it rejects, and checks which handler got the order and at which end it ended. In a third run
+booking fails on every attempt (three, the default of the compiler): its failure token stays in the failure place of
+`book`, which no transition takes from, so the order does not complete, and `Engine::stuck` lists it with the task and
+the failed effect; a rejected order next to it ends as usual. The example has no catcher for the failure (an error
+boundary event at the task), so such an order stays stuck.
+
+**Parallel work.** The parallel split starts the embedded sub-process `pack` (pick, then box) and the call of
+`invoicing`, which the compiler puts in place: the variables of the called process are named under the call node, the
+entry copies `order` into `invoice.order` and the exit copies `invoice.invoice` back into `invoice`. The test holds the
+boxing and the writing of the invoice back and lets them report in both orders; after the first report the join has not
+fired, after the second the order completes with the invoice from the call.
+
+**Waiting.** The event-based gateway requests a timer of seven days and waits for it or for the message `payment`,
+which writes `amount`. A payment withdraws the timer in the same firing (its entry is closed as `withdrawn`); a
+deadline sends a reminder, which counts `reminders` up, and the instance waits again with a new timer, until the third
+reminder ends it as cancelled. The test pays before the first deadline and after two reminders, lets three deadlines
+pass, and runs the race of the payment against the deadline: with the deadline first, the payment arrives while the
+reminder is out, waits in its place and is taken right after the reminder; at the same instant either may win, and the
+order ends as paid either way. A payment during the third reminder is accepted but taken by no catch: the instance ends
+as cancelled and the message stays in its place, which does not keep it from completing (EXEC-007). After the end a
+payment is rejected as complete, and the same payment sent again is told as accepted before.
 
 ## Main examples
 
@@ -47,7 +87,8 @@ and every pair (24 single and 312 double crashes) runs on the durable profile wi
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
-lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
+lost effect; the example has no catcher for it (an error boundary event at the task), so the order then stays stuck
+on the failed effect.
 
 **Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
 sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.

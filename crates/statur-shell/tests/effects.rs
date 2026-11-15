@@ -472,7 +472,7 @@ fn an_entry_admitted_twice_is_leased_once() {
         attempt: 0,
         expiry: None,
         inputs: order(),
-        results: ["receipt".to_string()].into(),
+        results: statur_store::own_names(["receipt"]),
     };
     let mut effects = Effects::new(effects::Config::default());
     let first = effects.admit(id, effect.clone());
