@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate mutants.qnt: one module per mutation in mutations.txt, for the
-configuration named in the file."""
+configuration named in the file, and for the mutations of `effects` also one
+for `shell`."""
 import re
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ out = [
     "/**",
     " * Mutants of the protocol model: each module enables one deliberate defect.",
     " * mutations.txt names the property each one must violate; check.sh runs them.",
+    " * The modules shell_<name> serve the model-based tests of the shell (traces.sh).",
     " * Generated from checks.qnt and mutations.txt by gen-mutants.py; do not edit.",
     " */",
 ]
@@ -23,8 +25,10 @@ for line in (here / "mutations.txt").read_text().splitlines():
     if not line or line.startswith("#"):
         continue
     name, _expected, config = line.split()
-    body = configs[config].replace("BUGS = Set()", f'BUGS = Set("{name}")')
-    out.append(f"\nmodule {config}_{name} {{\n{body}\n}}")
+    # The mutants of `effects` also exist for `shell`, whose counterexamples the model-based tests replay.
+    for c in [config] + (["shell"] if config == "effects" else []):
+        body = configs[c].replace("BUGS = Set()", f'BUGS = Set("{name}")')
+        out.append(f"\nmodule {c}_{name} {{\n{body}\n}}")
 text = "\n".join(out) + "\n"
 if "--stdout" in sys.argv:
     sys.stdout.write(text)

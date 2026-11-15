@@ -71,6 +71,7 @@ the exit code is 1 if anything did.
 | `diagrams` | 30 s | the diagrams in `examples/README.md` match the example files (`scripts/diagrams.sh --check`) |
 | `slow-tests` | 10 min | `cargo test --release -- --ignored`: the long crash and differential tests |
 | `quint-quick` | 2 min | `models/quint/check.sh quick` |
+| `model-based-fresh` | 3 min | the fixed traces in `crates/statur-shell/tests/traces`, which run with the tests of S0, are current with the model (`models/quint/traces.sh check`); fresh traces with a random seed are replayed against the shell |
 | `quint-apalache` | 10 min | bounded model checking with Apalache |
 | `quint-tlc` | 30 min | TLC on the configuration `effects`, with liveness; weekly on all configurations (2 h) |
 | `quint-mutants` | 15 min | every mutant violates its property under TLC |
