@@ -349,6 +349,7 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
                 pre,
                 post,
                 requests,
+                withdraw: vec![],
             }
         })
         .collect();

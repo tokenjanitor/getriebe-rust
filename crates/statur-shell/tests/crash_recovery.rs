@@ -133,6 +133,7 @@ fn order_net() -> Net {
             pre: row(pre),
             post: row(post),
             requests,
+            withdraw: vec![],
         }
     };
     Net::new(

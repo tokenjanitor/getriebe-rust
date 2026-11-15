@@ -65,6 +65,7 @@ pub fn transition(
         pre: row(pre),
         post: row(post),
         requests,
+        withdraw: vec![],
     }
 }
 

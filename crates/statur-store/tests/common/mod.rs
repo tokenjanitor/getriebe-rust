@@ -479,6 +479,7 @@ fn effects_net_with(end: bool) -> Net {
         pre: row(pre),
         post: row(post),
         requests,
+        withdraw: vec![],
     };
     Net::new(
         9,

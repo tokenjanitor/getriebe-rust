@@ -629,11 +629,92 @@ pub proof fn lemma_write_inbox(net: SpecNet, m: SpecMarking, p: nat, time: Time)
     }
 }
 
+// ---- NET-010 ----
+
+/// NET-010: withdrawing the places `ws` from a marking yields a marking in which those places are empty, the others
+/// keep their tokens and the remaining tokens keep their timestamps.
+pub proof fn lemma_withdraw(net: SpecNet, m: SpecMarking, ws: Set<nat>)
+    requires
+        is_marking(net, m),
+    ensures
+        is_marking(net, withdraw(m, ws)),
+        forall|p: int| 0 <= p < net.places ==> #[trigger] withdraw(m, ws).tokens[p] == if ws.contains(p as nat) {
+            Set::<TokenId>::empty()
+        } else {
+            m.tokens[p]
+        },
+        forall|id: TokenId| #[trigger] withdraw(m, ws).time.contains_key(id) ==> withdraw(m, ws).time[id] == m.time[id],
+        withdraw(m, ws).start == m.start,
+        withdraw(m, ws).next == m.next,
+{
+    let w = withdraw(m, ws);
+    lemma_union_all(m.tokens);
+    lemma_union_all(w.tokens);
+    assert forall|p: int, q: int|
+        0 <= p < w.tokens.len() && 0 <= q < w.tokens.len() && p != q implies #[trigger] w.tokens[p].disjoint(
+        #[trigger] w.tokens[q],
+    ) by {
+        assert(m.tokens[p].disjoint(m.tokens[q]));
+    }
+    assert(w.time.dom() =~= union_all(w.tokens)) by {
+        assert forall|id: TokenId| #[trigger] union_all(w.tokens).contains(id) implies m.time.dom().contains(id) by {
+            let p = choose|p: int| 0 <= p < w.tokens.len() && #[trigger] w.tokens[p].contains(id);
+            assert(m.tokens[p].contains(id));
+        }
+    }
+}
+
+/// NET-003, NET-010: a firing with withdrawn places yields a marking; the withdrawn places are empty, the others hold
+/// what `fire` puts there, the remaining tokens keep the timestamps of `fire`, and the start time and the next id are
+/// those of `fire`.
+pub proof fn lemma_fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        is_marking(net, fire_withdraw(net, m, t, b)),
+        forall|p: int| 0 <= p < net.places ==> #[trigger] fire_withdraw(net, m, t, b).tokens[p] == if net.transitions[
+            t as int].withdraw.contains(p as nat) {
+            Set::<TokenId>::empty()
+        } else {
+            fire(net, m, t, b).tokens[p]
+        },
+        forall|id: TokenId| #[trigger] fire_withdraw(net, m, t, b).time.contains_key(id) ==> fire_withdraw(
+            net, m, t, b).time[id] == fire(net, m, t, b).time[id],
+        fire_withdraw(net, m, t, b).start == m.start,
+        fire_withdraw(net, m, t, b).next == fire(net, m, t, b).next,
+{
+    let ws = net.transitions[t as int].withdraw;
+    lemma_fire_fresh(net, m, t, b);
+    lemma_withdraw(net, fire(net, m, t, b), ws.to_set());
+    ws.to_set_ensures();
+}
+
+/// NET-010: a transition without withdrawn places fires exactly as `fire`.
+pub proof fn lemma_fire_without_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+        net.transitions[t as int].withdraw.len() == 0,
+    ensures
+        fire_withdraw(net, m, t, b) == fire(net, m, t, b),
+{
+    let f = fire(net, m, t, b);
+    let g = fire_withdraw(net, m, t, b);
+    lemma_fire_fresh(net, m, t, b);
+    lemma_fire_withdraw(net, m, t, b);
+    assert(g.tokens =~= f.tokens);
+    assert(g.time =~= f.time);
+}
+
 // ---- FIRE-004 ----
 
-/// FIRE-004: if the journal of an instance replays to its live marking `m`, then after a firing the journal extended
-/// by the entry of that firing replays to the new live marking. With `replay(net, counts, start, [])` equal to
-/// `Some(initial(counts, start))`, every live marking reached by firings and inbox writes is the replay of its journal.
+/// FIRE-004, NET-010: if the journal of an instance replays to its live marking `m`, then after a firing (with its
+/// withdrawn places emptied) the journal extended by the entry of that firing replays to the new live marking. With
+/// `replay(net, counts, start, [])` equal to `Some(initial(counts, start))`, every live marking reached by firings and
+/// inbox writes is the replay of its journal.
 pub proof fn lemma_replay_extends(
     net: SpecNet,
     counts: Seq<nat>,
@@ -647,7 +728,9 @@ pub proof fn lemma_replay_extends(
         replay(net, counts, start, j) == Some(m),
         enabled_by(net, m, t, b),
     ensures
-        replay(net, counts, start, j.push(SpecEntry::Fire { transition: t, binding: b })) == Some(fire(net, m, t, b)),
+        replay(net, counts, start, j.push(SpecEntry::Fire { transition: t, binding: b })) == Some(
+            fire_withdraw(net, m, t, b),
+        ),
 {
     let j2 = j.push(SpecEntry::Fire { transition: t, binding: b });
     assert(j2.drop_last() =~= j);
@@ -686,6 +769,7 @@ proof fn lemma_step_is_marking(net: SpecNet, m: SpecMarking, e: SpecEntry)
         SpecEntry::Fire { transition, binding } => {
             if enabled_by(net, m, transition, binding) {
                 lemma_fire_fresh(net, m, transition, binding);
+                lemma_fire_withdraw(net, m, transition, binding);
             }
         },
         SpecEntry::Inbox { place, time } => {
