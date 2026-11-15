@@ -475,9 +475,9 @@ impl State {
     /// the writes.
     ///
     /// Refuses, in this order: `Complete`; `Malformed`; the errors of the net core (`NotEnabled`, `IdsExhausted`,
-    /// `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED` or the position cannot grow; `WrongEffects`; `OutOfRange` if a deadline,
-    /// a lease duration or the new position is above `MAX_STORED`; `Data` if the writes fail the check (DATA-002);
-    /// `OutOfRange` if the position of the completion is above `MAX_STORED`.
+    /// `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED` or the position cannot grow; `WrongEffects`;
+    /// `OutOfRange` if a deadline, a lease duration or the new position is above `MAX_STORED`; `Data` if the writes
+    /// fail the check (DATA-002); `OutOfRange` if the position of the completion is above `MAX_STORED`.
     pub fn fire(
         &mut self,
         net: &Net,

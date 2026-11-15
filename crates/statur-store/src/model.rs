@@ -2,11 +2,11 @@
 //!
 //! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
 //! transactions. It runs on the reference stepper (`exec`), which the SQLite store does not use: every instance is a
-//! state of the stepper, and every write that changes an instance is a step of it: a creation, a firing with the writes and effect specs of the caller, or an
-//! answer. What the model store adds is its own reading of the rest of the store contract: instance ids, versions and
-//! their check, leases and attempts, the journal, the inbox tokens' entries and the outbox scan. A write checks
-//! everything first and then replaces entries of its maps, or changes nothing, which makes atomicity and the version
-//! check evident.
+//! state of the stepper, and every write that changes an instance is a step of it: a creation, a firing with the writes
+//! and effect specs of the caller, or an answer. What the model store adds is its own reading of the rest of the store
+//! contract: instance ids, versions and their check, leases and attempts, the journal, the inbox tokens' entries and
+//! the outbox scan. A write checks everything first and then replaces entries of its maps, or changes nothing, which
+//! makes atomicity and the version check evident.
 //!
 //! The store does not know guards and data functions; it passes the stepper a description with its schema only, so
 //! that a transition counts as enabled for the completion (FIRE-008) when the net enables it. The stepper agrees with

@@ -142,10 +142,10 @@ pub fn fire_next<S: Store + ?Sized>(
 /// (`exec`), from the initial counts, and compares the state it reaches with the stored instance:
 ///
 /// - the journal has one record per version, and the stepper takes every record: each firing is enabled in the net
-///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open entry that an
-///   earlier firing created, into the place that fits it, a timer with its deadline as the timestamp (TIME-002), and
-///   writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010, DATA-003,
-///   EXEC-005);
+///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open
+///   entry that an earlier firing created, into the place that fits it, a timer with its deadline as the timestamp
+///   (TIME-002), and writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010,
+///   DATA-003, EXEC-005);
 /// - the stored marking, instance data and version are those of the stepper (FIRE-004, DATA-004), and the proven
 ///   replay of the net core yields the same marking;
 /// - the instance is complete exactly when the stepper completed it, with the completion as the last record, right
