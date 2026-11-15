@@ -42,3 +42,6 @@ cancel_drops_messages     MessageKeptUntilConsumed    cancelmsg
 accept_withdrawn_result   NoAnswerAfterWithdrawn      cancel
 lease_after_withdraw      AtMostOneStaleHandOut       cancel
 keep_handouts_after_close NoHandOutAfterClosingSeen   cancel
+complete_before_already   MessageAnswersTrue          gateway
+ids_per_name              MessageAcceptedOnce         names
+complete_before_duplicate AcceptedNeverUndeliverable messages
