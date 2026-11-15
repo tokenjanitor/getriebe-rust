@@ -48,6 +48,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   is buried under the warnings of the dev profile), and `STATUR_SEED=<seed>` repeats the run. `not exercised within
   <n> nets` in the differential test means that the generator has made an outcome unreachable or much rarer, not that
   the stores differ. `crates/statur-shell/tests/machine.rs` still prints its seed only at the start.
+- **`driver::check` checks firings against the description.** It requires that the guard of every fired transition
+  held and that its writes are exactly those of its data function, on the replayed data before the firing. A test that
+  fires with writes of its own choosing fails that check; it uses `driver::check_stored`, which checks the rest.
 - **`Engine::wait_idle` has no timeout.** A defect in the shell that leaves an instance under way makes an engine test
   hang instead of fail. Reproduce it with the harness in `crates/statur-shell/tests/common`, which drives the state
   machine step by step over the model store.

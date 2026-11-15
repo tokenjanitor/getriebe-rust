@@ -7,6 +7,7 @@
 
 use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::expr::{self, Assignment};
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
     FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Reader, Record, Reply,
@@ -531,16 +532,8 @@ pub fn data(pairs: &[(&str, Value)]) -> Data {
         .collect()
 }
 
-/// The integer variable `name` of `data`, 0 if unset.
-fn int(data: &Data, name: &str) -> i64 {
-    match data.get(name) {
-        Some(Value::Int(i)) => *i,
-        _ => 0,
-    }
-}
-
-/// The schema of the effects net: a counter, the text of the request, the reply and a flag of the result, and a note
-/// that only the end of the effect writes.
+/// The schema of the effects net: a counter, the text of the request, the reply and a flag of the result, a note that
+/// only the end of the effect writes, and the echo of the reply.
 pub fn effects_schema() -> DataSchema {
     DataSchema::new([
         ("count".to_string(), Type::Int),
@@ -548,12 +541,13 @@ pub fn effects_schema() -> DataSchema {
         ("reply".to_string(), Type::Bytes),
         ("ok".to_string(), Type::Bool),
         ("note".to_string(), Type::Text),
+        ("echo".to_string(), Type::Bytes),
     ])
 }
 
-/// The description of the effects net. `request` counts and writes the text of its request, and its effect receives
-/// `count`, `request` and `note` (unset at that time) and may write `reply` and `ok`; `ok` writes a note with the
-/// length of the reply, `failed` clears the flag, and `finish` counts once more.
+/// The description of the effects net. `request` sets the counter to 1 and writes the text of its request, and its
+/// effect receives `count`, `request` and `note` (unset at that time) and may write `reply` and `ok`; `ok` copies the
+/// reply to `echo` and writes a note, `failed` clears the flag, and `finish` sets the counter to 2.
 pub fn effects_description() -> Description {
     let none = TransitionSpec::default;
     Description {
@@ -567,31 +561,26 @@ pub fn effects_description() -> Description {
                     inputs: names(&["count", "note", "request"]),
                     results: names(&["ok", "reply"]),
                 }],
-                data: Some(|d| {
-                    let count = int(d, "count") + 1;
-                    data(&[
-                        ("count", Value::Int(count)),
-                        ("request", Value::Text(format!("request {count}"))),
-                    ])
-                }),
-            },
-            TransitionSpec {
-                data: Some(|d| {
-                    let length = match d.get("reply") {
-                        Some(Value::Bytes(b)) => b.len(),
-                        _ => 0,
-                    };
-                    data(&[("note", Value::Text(format!("reply of {length} bytes")))])
-                }),
+                data: vec![
+                    Assignment::set("count", expr::int(1)),
+                    Assignment::set("request", expr::text("request 1")),
+                ],
                 ..none()
             },
             TransitionSpec {
-                data: Some(|_| data(&[("ok", Value::Bool(false))])),
+                data: vec![
+                    Assignment::copy("echo", "reply"),
+                    Assignment::set("note", expr::text("replied")),
+                ],
+                ..none()
+            },
+            TransitionSpec {
+                data: vec![Assignment::set("ok", expr::boolean(false))],
                 ..none()
             },
             none(),
             TransitionSpec {
-                data: Some(|d| data(&[("count", Value::Int(int(d, "count") + 1))])),
+                data: vec![Assignment::set("count", expr::int(2))],
                 ..none()
             },
         ],
@@ -736,4 +725,11 @@ fn refused<T: std::fmt::Debug>(r: Result<T, StoreError>) {
         ) => {}
         other => panic!("expected a refused write, got {other:?}"),
     }
+}
+
+/// The writes that set the values of `data`.
+pub fn sets(data: &Data) -> statur_store::Writes {
+    data.iter()
+        .map(|(n, v)| (n.clone(), Some(v.clone())))
+        .collect()
 }

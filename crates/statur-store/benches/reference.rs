@@ -21,7 +21,7 @@ use statur_core::example;
 use statur_core::net::Net;
 use statur_store::driver;
 use statur_store::{
-    Config, Data, DataSchema, FireArgs, InstanceId, Profile, Reader, Reply, SqliteStore, Stats,
+    Config, DataSchema, FireArgs, InstanceId, Profile, Reader, Reply, SqliteStore, Stats,
     StoreError, StoreHandle, StoreThread, Write,
 };
 use std::path::{Path, PathBuf};
@@ -443,7 +443,7 @@ impl Work<'_> {
                     transition,
                     binding,
                     effects: Vec::new(),
-                    writes: Data::new(),
+                    writes: Default::default(),
                 };
                 match self.handle.call(Write::Fire {
                     net: Arc::clone(self.net),

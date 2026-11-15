@@ -7,7 +7,8 @@ use common::*;
 use statur_shell::choice;
 use statur_shell::machine::{Command, Config, Event, Notice, Plan};
 use statur_store::driver::{Description, TransitionSpec};
-use statur_store::{DataError, ModelStore, Store, StoreError, Value};
+use statur_store::expr::{self, Assignment};
+use statur_store::{DataError, ModelStore, Store, StoreError};
 use std::collections::BTreeMap;
 
 fn config(workers: usize, turn: usize) -> Config {
@@ -369,13 +370,15 @@ fn the_scan_at_start_finds_every_instance() {
     let c = store.create(&fork_net, &[0, 0, 0], 0).unwrap();
     // Instance `a` fired transition 0 before the restart.
     let instance = store.load(&fork_net, a).unwrap();
-    let fire = choice::prepare(&fork_net, &plain(), &instance, None, None).unwrap();
+    let fire = choice::prepare(&fork_net, &plain(), &instance, None, None)
+        .fire
+        .unwrap();
     assert_eq!(fire.transition, 0);
     store
         .fire(&fork_net, &Default::default(), a, &fire)
         .unwrap();
 
-    let scan = statur_shell::read::scan(&mut store, &fork_net, true).unwrap();
+    let scan = statur_shell::read::scan(&mut store, &fork_net, &plain(), true).unwrap();
     assert_eq!(scan.ready, vec![a, b]);
     let mut h = Harness::start_with(store, fork(), plain(), config(1, 8), scan);
     h.run(100);
@@ -391,7 +394,9 @@ fn the_scan_at_start_finds_every_instance() {
     let mut store = ModelStore::new();
     let w = store.create(&net, &waiting_counts(), 0).unwrap();
     let instance = store.load(&net, w).unwrap();
-    let fire = choice::prepare(&net, &waiting_description(), &instance, None, None).unwrap();
+    let fire = choice::prepare(&net, &waiting_description(), &instance, None, None)
+        .fire
+        .unwrap();
     store.fire(&net, &Default::default(), w, &fire).unwrap();
     let h = Harness::start(store, waiting(), waiting_description(), config(1, 8));
     assert_eq!(
@@ -477,8 +482,8 @@ fn a_refused_firing_is_not_tried_again() {
     let description = Description {
         schema: Default::default(),
         transitions: vec![TransitionSpec {
-            effects: vec![],
-            data: Some(|_| [("undeclared".to_string(), Value::Int(1))].into()),
+            data: vec![Assignment::set("undeclared", expr::int(1))],
+            ..TransitionSpec::default()
         }],
     };
     let mut h = Harness::start(ModelStore::new(), net, description, config(1, 8));

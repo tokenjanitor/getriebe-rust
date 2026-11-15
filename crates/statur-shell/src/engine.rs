@@ -133,7 +133,7 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         config: Config,
         embedding: Embedding,
     ) -> Result<Engine<S>, StoreError> {
-        let scan = read::scan(&mut reader, &net, true)?;
+        let scan = read::scan(&mut reader, &net, &description, true)?;
         // First of the threads: if a later start fails, dropping the pool ends them.
         let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
@@ -689,7 +689,12 @@ impl Worker {
                         refused.as_ref(),
                     ),
                 },
-                Ok(Job::Scan) => Event::Scanned(read::scan(&mut self.reader, &self.net, false)),
+                Ok(Job::Scan) => Event::Scanned(read::scan(
+                    &mut self.reader,
+                    &self.net,
+                    &self.description,
+                    false,
+                )),
             };
             if self.events.send(Input::Event(event)).is_err() {
                 return;

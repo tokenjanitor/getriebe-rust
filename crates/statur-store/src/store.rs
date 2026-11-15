@@ -1,7 +1,7 @@
 //! The store interface: process instances with a version, their markings, their instance data, their journals and
 //! their outbox entries.
 
-use crate::data::{Data, DataError, DataSchema, Value};
+use crate::data::{Data, DataError, DataSchema, Value, Writes};
 use statur_core::net::{
     Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net,
     Timestamp, Token,
@@ -184,15 +184,15 @@ pub enum Answer {
     Timer,
 }
 
-/// A journal record: a firing with the values it wrote, a token written into an inbox place together with the outbox
-/// entry it answers and the values written with it (DATA-004), or the completion of the instance (FIRE-008), which is
-/// its last record. The values of a failure or a timer token are empty.
+/// A journal record: a firing with the writes it made, unset writes included, a token written into an inbox place
+/// together with the outbox entry it answers and the values written with it (DATA-004), or the completion of the
+/// instance (FIRE-008), which is its last record. The values of a failure or a timer token are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Fire {
         transition: usize,
         binding: Binding,
-        writes: Data,
+        writes: Writes,
     },
     Inbox {
         place: usize,
@@ -236,14 +236,14 @@ pub fn is_complete(net: &Net, m: &Marking, open_entry: bool) -> bool {
 
 /// What a firing names: the version it was computed on, the transition, the binding, one effect spec per effect
 /// request of the transition, in request order, and the writes that the data function of the transition computed
-/// from the instance data at that version (DATA-003).
+/// from the instance data at that version (DATA-003), unset writes included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FireArgs {
     pub version: Version,
     pub transition: usize,
     pub binding: Binding,
     pub effects: Vec<EffectSpec>,
-    pub writes: Data,
+    pub writes: Writes,
 }
 
 /// A committed firing: the version it produced, what it changed, the outbox entries it created, one per output in
@@ -279,10 +279,11 @@ pub struct Accepted {
 /// with `EntryClosed`, since a complete instance has no open entry.
 ///
 /// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
-/// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`) and is at most the limit of a
-/// value (`TooLarge`); then, if anything is written, the sum of the sizes of the instance's values after the write is
-/// at most the limit of an instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is
-/// a result variable of the request (`NotResult`).
+/// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`), lies in the declared domain
+/// (`OutOfDomain`) and is at most the limit of a value (`TooLarge`); an unset write checks only the name. Then, if
+/// anything is written, the sum of the sizes of the instance's values after the write is at most the limit of an
+/// instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is a result variable of the
+/// request (`NotResult`).
 pub trait Store {
     /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0 and no
     /// instance data (DATA-001). NET-005, NET-008. If the initial marking is complete, the instance is completed at
@@ -307,13 +308,13 @@ pub trait Store {
 
     /// Fires transition `fire.transition` of instance `id` with `fire.binding`, if the instance still has
     /// `fire.version` (FIRE-001, FIRE-002, STORE-003). On success the consumed tokens are gone, the produced tokens are
-    /// stored, the written variables hold the values of `fire.writes` while the other variables keep theirs, one outbox
-    /// entry per request is stored with the id `(id, version + 1, index)` (FIRE-009), open, and for an effect at
-    /// attempt 0 with the handler, attempt limit, lease duration and result variables of its spec and the copy of its
-    /// input variables after the writes (FIRE-010); the journal has the record with `seq = version + 1` and the writes
-    /// (DATA-004), and the instance has version `version + 1`. If the instance is complete then, the same transaction
-    /// completes it: the completion record follows with `seq = version + 2`, and the instance has version `version + 2`
-    /// (FIRE-008, STORE-011).
+    /// stored, the written variables hold the values of `fire.writes`, the variables of its unset writes are unset,
+    /// and the other variables keep theirs, one outbox entry per request is stored with the id
+    /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit,
+    /// lease duration and result variables of its spec and the copy of its input variables after the writes
+    /// (FIRE-010); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
+    /// version `version + 1`. If the instance is complete then, the same transaction completes it: the completion
+    /// record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008, STORE-011).
     ///
     /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
