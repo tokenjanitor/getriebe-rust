@@ -258,18 +258,20 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   edges has at most 2^*n* − 1 transitions for sets plus the default. A split in a branch of another inclusive block
   has one more transition, the *empty case*: it consumes the empty token of its incoming edge (TRANS-026), has no guard
   and produces an empty token on every outgoing skip edge.
-- **TRANS-026** Every edge that lies in a branch of an inclusive block, at any depth and also inside an `and` block
-  in the branch, has a twin place, its *skip edge* (`a->b.skip`), which holds the empty token of the edge; a branch
-  that has no node is one edge from *S* to *J*. Every node in a branch has, for each incoming edge, a *skip
-  transition*: it consumes the empty token of the incoming edge and produces an empty token on every outgoing edge of
-  the node. For a task that is one place to the next; for an `and` split one empty token on each branch; for an `and`
+- **TRANS-026** Every edge that lies in a branch of an inclusive block that can be left empty, at any depth and also
+  inside an `and` block in the branch, has a twin place, its *skip edge* (`a->b.skip`), which holds the empty token
+  of the edge; a branch that has no node is one edge from *S* to *J*. A branch can be left empty if a transition of
+  its split (TRANS-025) produces an empty token on its first edge; a branch that the split takes in every case has no
+  skip edges (TRANS-033). Every node in a branch with skip edges has, for each incoming edge, a *skip transition*: it
+  consumes the empty token of the incoming edge and produces an empty token on every outgoing edge of the node. For a task that is one place to the next; for an `and` split one empty token on each branch; for an `and`
   join the transition consumes the empty tokens of all incoming edges; for a nested inclusive split the empty case of
   TRANS-025, and for a nested inclusive join the empty case of TRANS-027. A skip transition has no guard, no data
   function and no request: nothing is written, requested or run. A branch that was not chosen is thus emptied node by
   node and still gives the join its arrival. An `and` block in a branch is entirely real or entirely empty.
 - **TRANS-027** An inclusive join of width *b* has two counter places, `real` and `skip`, and an arrival transition for
   every incoming edge and each of its two kinds of token, which consumes the token of the edge, or of its skip edge,
-  and produces a token in `real`, or in `skip`. For every number *a* of real arrivals that the split can produce (from
+  and produces a token in `real`, or in `skip`; an edge without a skip edge (TRANS-026) has only the first, and a
+  join none of whose edges has one has no `skip` counter. For every number *a* of real arrivals that the split can produce (from
   1 to *b*, and at most *b* − 1 if the split has a default edge, since the default is taken alone) a transition
   consumes *a* tokens of `real` and *b* − *a* of `skip` with weighted arcs and produces a real token on the outgoing
   edge. If the block lies in a branch of another inclusive block, one more transition consumes *b* tokens of `skip`
@@ -332,7 +334,8 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
   `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
   that no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the
-  split cannot produce (TRANS-027), and no empty case of a join outside a branch. What the model check reports as dead
+  split cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
+  (TRANS-026), and no empty case of a split or join outside a branch. What the model check reports as dead
   (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model.
 
 `over` and `item`, the multi-instance over a list, are rejected by the compiler for now (LANG-011).

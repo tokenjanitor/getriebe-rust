@@ -1,8 +1,9 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
 //! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
-//! TRANS-031 to TRANS-033, in `partial_join`): per process a net with its initial counts, its capacities and its
-//! description (EXEC-001), the kind of every inbox place, and the origin of every place and transition. The result is
-//! a bundle of the store (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
+//! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`):
+//! per process a net with its initial counts, its capacities and its description (EXEC-001), the kind of every inbox
+//! place, and the origin of every place and transition. The result is a bundle of the store
+//! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
 //! start node or a boundary event or out of an end node, known nodes, call targets in the bundle, no cycle of calls,
@@ -29,6 +30,8 @@
 //! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
 //! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
+//! | inclusive split `x` | `a->b.skip` for every edge in a branch | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in a branch |
+//! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before
 //! a catch) gets the id of the node the input comes from as a last part when there are several inputs, `loop` for the
@@ -41,6 +44,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod boundary;
+mod inclusive;
 mod partial_join;
 
 use statur_core::net::{Request, Transition};
@@ -124,7 +128,7 @@ struct PlaceDef {
     origin: Origin,
     inbox: Option<InboxKind>,
     count: usize,
-    /// The capacity (EXEC-010, TRANS-032): 1, except for the counters of a partial join.
+    /// The capacity (EXEC-010, TRANS-032): 1, except for the counters of a partial join or an inclusive join.
     capacity: usize,
 }
 
@@ -633,7 +637,9 @@ impl<'a> Builder<'a> {
                 }
                 // Built with its host.
                 Kind::Boundary => {}
-                // Rejected by the checks (`E-NOT-YET`): `or`, throw and event sub-process.
+                // Built with its block, after the other nodes (TRANS-025 to TRANS-027).
+                Kind::Or => {}
+                // Rejected by the checks (`E-NOT-YET`): throw and event sub-process.
                 _ => {}
             }
             if let (Some(c), Some((ran, again))) = (looping, back) {
@@ -644,6 +650,7 @@ impl<'a> Builder<'a> {
                 t.spec.guard = Some(store_expr::not(c));
             }
         }
+        self.inclusive(sc, b, layout);
     }
 
     /// The timer places of the gateway `gw` that a catch at node `catch` withdraws: those of every other timer catch.
