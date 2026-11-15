@@ -6,15 +6,14 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The introductory examples (approval, parallel work, waiting) and the first main example are compiled from their
-files and run on the engine. The drafts are the second main example, which needs boundary events and the cancel of a
-scope, the third main example, which needs a multi-instance node and a partial join, and the collaboration of an order
-and its payment in `intro/`, which needs messages between instances and has two files, `ordering.statur` and
-`payment.statur`.
+them. The introductory examples (approval, parallel work, waiting) and the first two main examples are compiled from
+their files and run on the engine. The drafts are the third main example, which needs a multi-instance node and a
+partial join, and the collaboration of an order and its payment in `intro/`, which needs messages between instances
+and has two files, `ordering.statur` and `payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
-setting. The first is here; the second, the third and the fourth are drafted.
+setting. The first two are here; the third and the fourth are drafted.
 
 ## Introductory examples
 
@@ -62,7 +61,7 @@ Each main example makes a claim that a test checks.
 | Example | Claim | Evidence | Status |
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
-| [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives later is rejected. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. | - | draft |
+| [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment, whichever is open, are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives after the cancel is taken by nothing and rejected once the order is complete. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. Wherever the process crashes around the cancel, the order ends as without the crash. The model check finds the model sound. | [timeout_cancel.rs](../crates/statur-shell/tests/timeout_cancel.rs), [timeout_cancel_crash.rs](../crates/statur-shell/tests/timeout_cancel_crash.rs), [cancel.rs](../crates/statur-check/tests/cancel.rs) | tested |
 | [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. The model check finds the model sound. | - | draft |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
@@ -99,14 +98,40 @@ on the failed effect.
 **Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
 sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.
 If it expires first, one firing resets every place of the sub-process (TRANS-018): the token that waits at the
-event-based gateway, the open payment request and the open reminder timer, with their entries closed as `withdrawn`; the
-order continues with the cancellation and ends as cancelled. The payment message is not part of the sub-process: it
-waits in its place, and a payment that arrives after the cancel is accepted if the place is free but does not keep the
-order from completing, and is rejected once the order is complete (TRANS-023). If the payment arrives first, the
-sub-process ends through its end node, which withdraws the timer of the boundary event. The payment handler may have
-charged a payment that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come
-with the compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the
-model check must find the model sound.
+event-based gateway or the busy token of the payment request or of a reminder, with the entries of the open reminder
+timer or of the open effect closed as `withdrawn`; the order continues with the cancellation and ends as cancelled. The
+payment message is not part of the sub-process: a payment that arrives after the cancel is accepted while the
+cancellation is under way, waits in its place, taken by nothing, and does not keep the order from completing; once the
+order is complete, a payment is rejected (TRANS-023). If the payment arrives first, the sub-process ends through its
+end node, which takes back the timer of the boundary event. The engine does not recall an effect that is under way
+(FIRE-012): the payment handler may have charged a payment that the cancel then closed, and its report is dropped.
+
+The tests compile the file and run the order on the engine over the SQLite store, with fake handlers and a test clock
+([timeout_cancel.rs](../crates/statur-shell/tests/timeout_cancel.rs)). Without a payment, four reminders go out and the
+deadline cancels the wait. The deadline also cancels a payment request and a reminder that are with their handlers:
+their entries are closed, and the reports of both attempts that were handed out (the second after the lease of the
+first ran out) are dropped. A payment after a reminder and one a millisecond before the deadline end the order as
+paid, with the deadline and the reminder timer withdrawn; one after the deadline stays in its place. In the race, the
+clock reaches the deadline and the payment arrives at once, at the same instant or a millisecond later; either outcome
+is accepted, and nothing of the loser is left. As a rule the earlier event wins, which the scheduler decides when it
+finds both waiting (CONC-004): a test stops the engine, writes the payment and the timer token of the deadline to the
+store, as after a crash before the engine took either, and starts a new engine, which ends the order as paid for a
+payment from before the deadline and as cancelled for one from after it. The catch of the payment and the cancel do
+not compete for a token, since the cancel resets the gateway, but the end of the sub-process and the cancel compete for
+its active token, and the firing time of the end is that of the payment. So a payment that comes after the deadline,
+in the same round of the scheduler, can be taken at the gateway and still be cancelled with the sub-process.
+
+The crash test ([timeout_cancel_crash.rs](../crates/statur-shell/tests/timeout_cancel_crash.rs)) uses the harness of
+the first main example: an order without a payment passes 108 crash points (48 commits: the deployment, the creation,
+29 firings, six leases, six results and five timer tokens; and six hand-overs), and a child process is killed at each
+of them and recovered; for every crash point from the timer token of the deadline on, the recovering child is killed
+again at each of its own crash points. Every run ends as the reference, up to the times and attempts a crash shifts:
+cancelled at the deadline, with the reminder timer withdrawn and each effect carried out once by the receiver. A crash
+after a lease delays the answer of that effect until the lease has expired, and with it the reminders that follow, so
+their deadlines are among the shifted times; the deadline of the order is not. The gates run two single crashes around the cancel
+and one double crash on the dev profile (`a_cancelled_order_ends_as_without_a_crash`); the long run is
+`cargo test -p statur-shell --test timeout_cancel_crash -- --ignored`. The model check finds the model sound
+(`main_example_2_is_sound` in [cancel.rs](../crates/statur-check/tests/cancel.rs)).
 
 **Multi-approval.** A large order is released after two approvals. The reviewers are a multi-instance user task: the
 number of copies is the variable `reviewers`, a `control` variable with the range 2..5 that the start data set, so the
@@ -143,8 +168,8 @@ rounded box with its kind in parentheses, a call activity a box with double side
 marker `×` (`xor`), `+` (`and`) or `○` (`or`), an event-based gateway a hexagon. A start event is a circle, an end
 event a circle with a thick border, an intermediate event a double circle; an event shows its trigger, in parentheses
 after the label if it has one.
-A sub-process is a frame around its block. A conditional edge carries its condition, a default edge is thick and
-says `default`.
+A sub-process is a frame around its block. A boundary event is an intermediate event joined to its host by a dotted
+line. A conditional edge carries its condition, a default edge is thick and says `default`.
 
 ### Approval
 
@@ -320,5 +345,47 @@ flowchart LR
     n_ship --> n_delivered
     classDef end_event stroke-width:4px
     class n_delivered end_event
+```
+<!-- end diagram -->
+
+### Timeout and cancel
+
+[main/timeout-cancel.statur](main/timeout-cancel.statur): the payment with its reminders runs in a sub-process; the
+deadline at the sub-process cancels it, and the order is cancelled.
+
+<!-- diagram: main/timeout-cancel.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    subgraph n_pay ["Payment with reminders"]
+        direction LR
+        n_ps(("Payment due"))
+        n_charge("Request payment (service)")
+        n_again{"× Wait again"}
+        n_wait{{"Paid or reminder"}}
+        n_paid((("message payment")))
+        n_nudge((("timer P3D")))
+        n_remind("Send reminder (service)")
+        n_pe(("Paid"))
+        n_ps --> n_charge
+        n_charge --> n_again
+        n_again --> n_wait
+        n_wait --> n_paid
+        n_paid --> n_pe
+        n_wait --> n_nudge
+        n_nudge --> n_remind
+        n_remind --> n_again
+    end
+    n_expired((("timer P14D")))
+    n_pay -.- n_expired
+    n_abandon("Cancel order (service)")
+    n_shipped(("Order paid"))
+    n_dropped(("Order cancelled"))
+    n_placed --> n_pay
+    n_pay --> n_shipped
+    n_expired --> n_abandon
+    n_abandon --> n_dropped
+    classDef end_event stroke-width:4px
+    class n_pe,n_shipped,n_dropped end_event
 ```
 <!-- end diagram -->
