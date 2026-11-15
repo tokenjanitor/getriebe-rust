@@ -466,9 +466,9 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
-        self.boundaries(p, b, owner_of);
-        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
+        self.boundaries(p, b, owner_of, counted);
+        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
         self.partial_joins(p, b, counted);
     }
@@ -1000,10 +1000,11 @@ impl<'a> Checker<'a> {
     }
 
     /// LANG-012: parallel branches from a node that produces several tokens (a node with several outgoing edges that is
-    /// no `xor`, `or` or event-based gateway, or a node with a non-interrupting boundary event) meet in an `and` join
-    /// before they reach an end node of a block or called process, an event-based gateway or a node with boundary
-    /// events (also one inside a sub-process or called process). The paths of a host go on along the edges of its
-    /// boundary events. Scopes with an event sub-process come with their translation.
+    /// no `xor`, `or` or event-based gateway) meet in an `and` join before they reach an end node of a block or called
+    /// process, an event-based gateway or a node with boundary events (also one inside a sub-process or called
+    /// process). The paths of a host go on along the edges of its boundary events. The branch of a non-interrupting
+    /// boundary event is checked on its own (LANG-013, in `boundary`). Scopes with an event sub-process come with their
+    /// translation.
     #[allow(clippy::too_many_arguments)]
     fn parallel(
         &mut self,
@@ -1031,16 +1032,13 @@ impl<'a> Checker<'a> {
                 .collect()
         };
         for (i, n) in b.nodes.iter().enumerate() {
-            let nonint = attached[i]
-                .iter()
-                .any(|&j| b.nodes[j].attr("nonint").is_some());
-            let splits =
-                outs[i].len() >= 2 && !matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw);
-            if !splits && !nonint {
+            if outs[i].len() < 2 || matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw) {
                 continue;
             }
             let mut seen = vec![false; b.nodes.len()];
-            let mut stack = next(i);
+            // The tokens of a split leave along its own edges; a boundary event of the node is an alternative to
+            // them (interrupting) or a branch of its own (LANG-013), not one of them.
+            let mut stack: Vec<usize> = outs[i].iter().map(|e| local[e.to.as_str()]).collect();
             let (mut end, mut gateway, mut host) = (false, false, false);
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut seen[j], true) {
@@ -1080,14 +1078,8 @@ impl<'a> Checker<'a> {
                     "Parallel branches from `{}` reach a node with boundary events without an `and` join.",
                     n.id
                 );
-                let hint = if nonint {
-                    "A node with boundary events holds one token at a time. The branch of a non-interrupting \
-                     boundary event may never start, so an `and` join behind it can wait for ever: let that branch \
-                     end at an end node of its own."
-                } else {
-                    "A node with boundary events holds one token at a time: join the branches with an `and` \
-                     gateway first."
-                };
+                let hint = "A node with boundary events holds one token at a time: join the branches with an \
+                            `and` gateway first.";
                 self.report(p, n.line, Code::HostParallel, message, hint);
             }
         }

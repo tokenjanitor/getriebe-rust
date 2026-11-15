@@ -166,23 +166,31 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Independently of the model check, which a caller may skip, the compiler approximates on the graph that
-  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017, TRANS-018). A node with
-  several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any
-  other node) produces a token on each of them and opens parallel branches; so does a node with a non-interrupting
-  boundary event, whose edge leaves next to the edges of the node itself. Every path from such a node to an end node of
-  a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
-  sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
-  every node except an end node and an event sub-process has an outgoing edge, a start node and a boundary event have no
-  incoming edge and an end node no outgoing edge, every node except a start node, a boundary event and an event
-  sub-process has an incoming edge, and a node with `loop` or `multi` has exactly one outgoing edge. A multi-instance
-  node counts as one token in and one token out: its copies join inside it, or at the partial join that follows
-  (LANG-019, LANG-020).
+  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017 to TRANS-019). A node
+  with several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task,
+  any other node) produces a token on each of them and opens parallel branches. Every path from such a node to an end
+  node of a sub-process block or a called process passes through an `and` join, and no path from it reaches an
+  event-based gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an
+  event sub-process, without passing an `and` join first. The paths of a node with boundary events go on along their
+  edges. The branch of a non-interrupting boundary event must not be joined: it follows LANG-013. Further: a process and
+  every block have exactly one start node, every node except an end node and an event sub-process has an outgoing edge,
+  a start node and a boundary event have no incoming edge and an end node no outgoing edge, every node except a start
+  node, a boundary event and an event sub-process has an incoming edge, and a node with `loop` or `multi` has exactly
+  one outgoing edge. A multi-instance node counts as one token in and one token out: its copies join inside it, or at
+  the partial join that follows (LANG-019, LANG-020).
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than a `receive` task
   and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
   with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
-  non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a
-  task (`E-ATTR`), since a task raises no error with a code (TRANS-021). A host may have several boundary events.
+  non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a task
+  (`E-ATTR`), since a task raises no error with a code (TRANS-021). A host may have several boundary events. A
+  non-interrupting boundary event stands at the top level of a process that no call activity calls; in the block of a
+  sub-process or of an event sub-process and in a called process it is not translated yet (`E-NOT-YET`), since the end
+  of the block would have to wait for its branch. Its *branch*, the nodes that its outgoing edges lead to, runs next to
+  the rest of the process to end nodes of its own: no node of the branch is reached from the start node of the process
+  other than through the event, and the host lies on no cycle (as LANG-020 defines it, also through the edges of its
+  boundary events) and has no `loop` (`E-NONINT-BRANCH` otherwise). So the branch carries one token at most, and nothing
+  waits for it but the completion of the instance (TRANS-019). A join behind the event would wait for ever when the
+  event does not fire.
 - **LANG-014** An event sub-process (`subprocess id event`) stands in the block of a sub-process or of another event
   sub-process and has no incoming and no outgoing edge (`E-EVENTSUB-EDGE`). Its start node names `timer`, `message` or
   `error` as its trigger; `nonint` is allowed for `timer` and `message`, not for `error` (`E-ATTR`). At the top level of
@@ -306,6 +314,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-BLOCK-SPLIT` | parallel branches inside a block or called process reach an end node without a join | LANG-012 |
 | `E-EVENTGW-PARALLEL` | parallel branches reach an event-based gateway without a join | LANG-012 |
 | `E-HOST-PARALLEL` | parallel branches reach a node with boundary events, or a scope with an event sub-process, without a join | LANG-012 |
+| `E-NONINT-BRANCH` | the branch of a non-interrupting boundary event reaches a node that the process reaches without the event too, or its host lies on a cycle or has `loop` | LANG-013 |
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-FLOW-START-END` | edge into a start node or a boundary event, or out of an end node | LANG-012 |
@@ -318,13 +327,13 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
 
 `E-OR-…` and `E-JOIN-…` belong to inclusive gateways and partial joins, `E-MULTI-…` to multi-instance nodes;
-`E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary
-events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to
-messages between instances. They are reported once those constructs are translated; until then the construct itself
-gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for boundary events at every
-host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages between instances,
-next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start. A model may produce several diagnostics in
-one run.
+`E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE`, `E-HOST-PARALLEL` and `E-NONINT-BRANCH`
+belong to boundary events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and
+`E-MSG-DATA` belong to messages between instances. They are reported once those constructs are translated; until then
+the construct itself gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for
+boundary events at every host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages
+between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start.
+A model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or
