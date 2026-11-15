@@ -322,8 +322,8 @@ pub struct Accepted {
 /// A creation or a firing that leaves the instance complete (FIRE-008, EXEC-007: no token outside its message places,
 /// no open outbox entry, no enabled transition, with the guards of the description) completes it in the same
 /// transaction: it appends the completion record and increments the version once more (STORE-011). A complete instance
-/// accepts no write: a firing and a message fail with `Completed`, and a lease or an answer with `EntryClosed`, since a
-/// complete instance has no open entry.
+/// accepts no write: a firing and a message fail with `Completed` (a message whose id it accepted before with
+/// `Duplicate`), and a lease or an answer with `EntryClosed`, since a complete instance has no open entry.
 ///
 /// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
 /// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`), lies in the declared domain

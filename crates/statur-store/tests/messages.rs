@@ -230,9 +230,9 @@ fn a_withdrawing_firing_closes_the_open_entries_in_its_transaction() {
     );
 }
 
-// NET-010, FIRE-012, FIRE-002, FIRE-007: when the timer token came first, `replied` cannot take it, but `late` can; a
-// firing of `replied` after a result removes the timer token that is there, keeps its entry as `fired`, and
-// withdraws nothing that is closed. The removed token is gone from the marking and from the answered tokens.
+// NET-010, FIRE-012, FIRE-002, FIRE-007: with the timer token and the result both in, a firing of `replied` removes the
+// timer token, keeps the timer entry as `fired` and withdraws nothing, since nothing is open any more. The removed
+// token is gone from the marking and from the answered tokens.
 #[test]
 fn a_withdraw_removes_tokens_that_answered_before() {
     both("a_withdraw_removes_tokens_that_answered_before", |store| {
@@ -294,6 +294,15 @@ fn completion_leaves_an_unconsumed_message_and_refuses_later_ones() {
             assert!(matches!(
                 store.message(id, &gateway::paid("next", T0 + 70, 2)),
                 Err(StoreError::Completed(i)) if i == id
+            ));
+            // Complete comes before the check of the name.
+            let unknown = Message {
+                name: "other".to_string(),
+                ..gateway::paid("next", T0 + 70, 2)
+            };
+            assert!(matches!(
+                store.message(id, &unknown),
+                Err(StoreError::Completed(_))
             ));
             // The id of the message it accepted is answered as accepted before, also now.
             assert!(matches!(

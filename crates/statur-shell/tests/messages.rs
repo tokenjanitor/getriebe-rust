@@ -115,10 +115,10 @@ fn a_withdraw_that_commits_first_closes_the_timer_before_its_token() {
     driver::check(&mut h.store, id).unwrap();
 }
 
-// FIRE-012, STORE-010, CONC-011, CONC-009: the same race with the timer token first. The token commits and closes its
-// entry as `fired`; then both `pay` (with the message) and `late` (with the token) are enabled, and the scheduler fires
-// one of them. Either way the instance completes and its journal replays; if `late` fired, the message stays in its
-// place (FIRE-008).
+// FIRE-012, NET-010, STORE-010, CONC-011, CONC-009: the same race with the timer token first. The token commits and
+// closes its entry as `fired`; then both `pay` (with the message) and `late` (with the token) are enabled, and the
+// cyclic choice after `open` takes `pay`. Its reset removes the timer token that came first and closes nothing, since
+// the entry is closed already; the instance completes without a token left.
 #[test]
 fn a_timer_token_that_commits_first_closes_its_entry_before_the_withdraw() {
     let mut h = harness();
@@ -128,14 +128,12 @@ fn a_timer_token_that_commits_first_closes_its_entry_before_the_withdraw() {
     h.step_at(index);
     h.run(100);
     let fired = transitions(&h, id);
-    assert_eq!(fired.len(), 3, "{fired:?}");
-    assert!(fired[1] == G_PAY || fired[1] == G_LATE, "{fired:?}");
+    assert_eq!(fired, vec![G_OPEN, G_PAY, G_END]);
     assert_eq!(h.completed(), vec![id]);
     assert_eq!(timer_records(&mut h.store, id), 1);
     let outbox = h.store.outbox(id).unwrap();
     assert_eq!(outbox[0].state, EntryState::Closed(Outcome::Fired));
-    let left = h.store.load(id).unwrap().marking.token_slice().len();
-    assert_eq!(left, usize::from(fired[1] == G_LATE));
+    assert!(h.store.load(id).unwrap().marking.token_slice().is_empty());
     driver::check(&mut h.store, id).unwrap();
 }
 

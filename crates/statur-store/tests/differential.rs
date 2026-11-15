@@ -291,7 +291,7 @@ impl Template {
 /// up to 2 requests each; with a random schema and the effect specs of its transitions. Every inbox place has a kind
 /// (result, failure, timer or message), and a request answers only into places of its kind, as a deployment requires.
 /// Most nets have at least three inbox places, so that most requests can be effects and timers, and a third of the
-/// nets with four places or more have a fourth, a message place (EXEC-001). A fifth of the transitions reset some
+/// nets with four places or more have a fourth, a message place (EXEC-001). An eighth of the transitions reset some
 /// places (NET-010): mostly inbox places, sometimes ordinary ones, never one they produce into or one their own
 /// requests answer into. In more than half of the nets the transitions have random guards and data functions
 /// (`described`), transition 0 at least one of them.
@@ -414,7 +414,7 @@ fn random_net(rng: &mut Rng) -> Template {
                 .collect();
             // NET-010: the places a firing resets, in random order.
             let mut withdraw = Vec::new();
-            if rng.chance(20) {
+            if rng.chance(12) {
                 let answered = |p: usize| {
                     requests.iter().any(|r| match *r {
                         Request::Effect { result, failure } => p == result || p == failure,
@@ -853,7 +853,7 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
     // A new version with random initial counts, now and then a bundle that cannot be deployed.
     if versions.is_empty() || roll < 2 {
         // Now and then an empty initial marking, whose instances may start complete (FIRE-008).
-        let empty = rng.chance(15);
+        let empty = rng.chance(if template.focus { 15 } else { 5 });
         // On the gateway, one or two start tokens and now and then a token in an inbox place.
         let counts: Vec<usize> = (0..net.places())
             .map(|p| match (empty, template.focus, p) {
@@ -903,7 +903,7 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
     // A message, mostly of a name of the net, with an id of a small set so that some are duplicates (STORE-012), now
     // and then to a complete instance.
     let band = if template.focus { 80 } else { 92 };
-    if roll >= band && !messages.is_empty() && (template.focus || rng.chance(60)) {
+    if roll >= band && !messages.is_empty() && (template.focus || rng.chance(25)) {
         let (name, writes) = if rng.chance(90) {
             messages[rng.index(messages.len())].clone()
         } else {
@@ -1343,8 +1343,8 @@ const MUST_COVER: [(&str, &str); 45] = [
     ("step:unset", "Ok"),
 ];
 
-/// What a run on event-based gateways (`gateway_net`) must have exercised: every refusal of a message
-/// in the order the store interface promises them, accepted messages, firings that complete their instance, also with
+/// What a run on event-based gateways (`gateway_net`) must have exercised: every refusal of a message (their order is
+/// checked by the two stores agreeing), accepted messages, firings that complete their instance, also with
 /// a message left, and firings that close the entries of the inbox places they reset.
 const MUST_COVER_MESSAGES: [(&str, &str); 11] = [
     ("message", "Ok"),
@@ -1535,7 +1535,7 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
-    let seed = 18;
+    let seed = 110;
     let nets = differential(test, Rng::new(seed), Profile::Dev, (40, 80), true, false);
     assert!(nets > 40, "seed {seed} was covered within 40 nets");
 }

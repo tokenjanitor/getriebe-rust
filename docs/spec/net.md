@@ -86,8 +86,9 @@ definitions in [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](stat
   `lemma_fire_without_reset` shows that a transition without reset places fires exactly as `fire`. So the proofs of
   NET-001 to NET-009 and FIRE-004 carry over unchanged. `step`, and so replay, and the executable `Marking::fire`
   fire with `fire_reset`; `Net::new` checks `reset_ok`. `Firing::withdrawn` holds the removed tokens in id order with
-  their timestamps: per reset place, its tokens before the firing that the binding does not consume. The store part of
-  NET-010 (closing the open entries, FIRE-012) is not implemented yet, which keeps NET-010 open.
+  their timestamps: per reset place, its tokens before the firing that the binding does not consume. The store
+  removes these tokens and closes the open entries that answer into reset inbox places (FIRE-012); its tests are the
+  evidence for that part of NET-010.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 
