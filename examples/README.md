@@ -7,8 +7,8 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 The introductory examples in `intro/` pass the checks of the compiler (`staturc check examples/intro/*.statur`,
 and a test in every gate); they cannot run yet, since the translation into nets is still missing.
 
-Planned: three small introductory examples (approval, parallel work, waiting) and four main examples (crash and
-recovery, timeout and cancel, multi-instance approval, a flawed model), all in an order-handling setting.
+Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
+same order-handling setting as the introductory ones.
 
 ## Diagrams
 
@@ -19,7 +19,8 @@ reports diagrams that are out of date ([docs/ci.md](../docs/ci.md)).
 They are Mermaid flowcharts of the process graph and follow BPMN where Mermaid has a fitting form: a task is a
 rounded box with its kind in parentheses, a call activity a box with double sides, a gateway a diamond with the
 marker `×` (`xor`), `+` (`and`) or `○` (`or`), an event-based gateway a hexagon. A start event is a circle, an end
-event a circle with a thick border, an intermediate event a double circle; events show their trigger in parentheses.
+event a circle with a thick border, an intermediate event a double circle; an event shows its trigger, in parentheses
+after the label if it has one.
 A sub-process is a frame around its block. A conditional edge carries its condition, a default edge is thick and
 says `default`.
 
@@ -30,21 +31,21 @@ says `default`.
 <!-- diagram: intro/approval.statur -->
 ```mermaid
 flowchart LR
-    s(("Order received"))
-    check("Check order (user)")
-    decide{"× Approved?"}
-    book("Book order (service)")
-    reject("Notify rejection (service)")
-    done_ok(("Booked"))
-    done_no(("Rejected"))
-    s --> check
-    check --> decide
-    decide -->|"approved"| book
-    decide ==>|"default"| reject
-    book --> done_ok
-    reject --> done_no
+    n_s(("Order received"))
+    n_check("Check order (user)")
+    n_decide{"× Approved?"}
+    n_book("Book order (service)")
+    n_reject("Notify rejection (service)")
+    n_done_ok(("Booked"))
+    n_done_no(("Rejected"))
+    n_s --> n_check
+    n_check --> n_decide
+    n_decide -->|"approved"| n_book
+    n_decide ==>|"default"| n_reject
+    n_book --> n_done_ok
+    n_reject --> n_done_no
     classDef end_event stroke-width:4px
-    class done_ok,done_no end_event
+    class n_done_ok,n_done_no end_event
 ```
 <!-- end diagram -->
 
@@ -56,29 +57,29 @@ run in parallel.
 <!-- diagram: intro/parallel.statur -->
 ```mermaid
 flowchart LR
-    s(("Order paid"))
-    split{"#43; Start work"}
-    subgraph pack ["Pack"]
+    n_s(("Order paid"))
+    n_split{"#43; Start work"}
+    subgraph n_pack ["Pack"]
         direction LR
-        ps((" "))
-        pick("Pick items (service)")
-        box("Box items (service)")
-        pe((" "))
-        ps --> pick
-        pick --> box
-        box --> pe
+        n_ps((" "))
+        n_pick("Pick items (service)")
+        n_box("Box items (service)")
+        n_pe((" "))
+        n_ps --> n_pick
+        n_pick --> n_box
+        n_box --> n_pe
     end
-    invoice[["Write invoice (call invoicing)"]]
-    join{"#43; Both done"}
-    e(("Ready to ship"))
-    s --> split
-    split --> pack
-    pack --> join
-    split --> invoice
-    invoice --> join
-    join --> e
+    n_invoice[["Write invoice (call invoicing)"]]
+    n_join{"#43; Both done"}
+    n_e(("Ready to ship"))
+    n_s --> n_split
+    n_split --> n_pack
+    n_pack --> n_join
+    n_split --> n_invoice
+    n_invoice --> n_join
+    n_join --> n_e
     classDef end_event stroke-width:4px
-    class pe,e end_event
+    class n_pe,n_e end_event
 ```
 <!-- end diagram -->
 
@@ -87,13 +88,13 @@ flowchart LR
 <!-- diagram: intro/invoicing.statur -->
 ```mermaid
 flowchart LR
-    s((" "))
-    write("Write invoice (service)")
-    e((" "))
-    s --> write
-    write --> e
+    n_s((" "))
+    n_write("Write invoice (service)")
+    n_e((" "))
+    n_s --> n_write
+    n_write --> n_e
     classDef end_event stroke-width:4px
-    class e end_event
+    class n_e end_event
 ```
 <!-- end diagram -->
 
@@ -105,25 +106,25 @@ deadline a reminder goes out, at most three times.
 <!-- diagram: intro/waiting.statur -->
 ```mermaid
 flowchart LR
-    s(("Invoice sent"))
-    retry{"× Wait again"}
-    wait{{"Payment or deadline"}}
-    paid((("message payment")))
-    late((("timer P7D")))
-    remind("Send reminder (service)")
-    again{"× Reminders left?"}
-    ok(("Paid"))
-    cancelled(("Cancelled"))
-    s --> retry
-    retry --> wait
-    wait --> paid
-    paid --> ok
-    wait --> late
-    late --> remind
-    remind --> again
-    again -->|"reminders #lt; 3"| retry
-    again ==>|"default"| cancelled
+    n_s(("Invoice sent"))
+    n_retry{"× Wait again"}
+    n_wait{{"Payment or deadline"}}
+    n_paid((("message payment")))
+    n_late((("timer P7D")))
+    n_remind("Send reminder (service)")
+    n_again{"× Reminders left?"}
+    n_ok(("Paid"))
+    n_cancelled(("Cancelled"))
+    n_s --> n_retry
+    n_retry --> n_wait
+    n_wait --> n_paid
+    n_paid --> n_ok
+    n_wait --> n_late
+    n_late --> n_remind
+    n_remind --> n_again
+    n_again -->|"reminders #lt; 3"| n_retry
+    n_again ==>|"default"| n_cancelled
     classDef end_event stroke-width:4px
-    class ok,cancelled end_event
+    class n_ok,n_cancelled end_event
 ```
 <!-- end diagram -->

@@ -188,7 +188,7 @@ write_report() {
     echo "# $STAGE $result"
     echo
     echo "- run \`$RUN_ID\`, started $STARTED, on $(hostname -s) ($(uname -sm))"
-    echo "- commit \`$COMMIT\`$(case "$COMMIT" in *+) echo " (with local changes)" ;; esac)"
+    echo "- commit \`$COMMIT\`$(case "$COMMIT" in (*+) echo " (with local changes)" ;; esac)"
     echo "- took $(fmt_secs "$total") of a budget of $(fmt_secs "$STAGE_BUDGET")"
     echo
     echo "## Steps"

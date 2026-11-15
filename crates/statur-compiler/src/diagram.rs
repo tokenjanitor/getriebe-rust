@@ -20,7 +20,7 @@
 //! its condition as text, a default edge is thick and says `default`. A loop adds `↻` to the label, a multi-instance
 //! `|||` (parallel) or `≡` (sequential).
 //!
-//! The output uses only the classic flowchart syntax and renders the same with Mermaid 10 and 11.
+//! The output uses only the classic flowchart syntax; it was checked by rendering with Mermaid 10.9, 11.4 and 12.3.
 
 use std::fmt::Write;
 
@@ -115,10 +115,10 @@ fn shape(kind: Kind) -> (&'static str, &'static str) {
 }
 
 /// The text of a node, escaped: its label (for a task or call, the id if it has none) with the markers of a loop or
-/// multi-instance, followed by its kind or event in parentheses. The text stays on one line: Mermaid 11 reads a
-/// label with `<br/>` in another way, in which the escaping of `escape` no longer holds.
+/// multi-instance, followed by its kind or event in parentheses. The text stays on one line: Mermaid 11 resolves the
+/// entity codes of a label with `<br/>` before it reads the Markdown, so the escaping of `escape` would not hold.
 fn node_label(n: &Node) -> String {
-    let label = n.label.as_deref().map(escape);
+    let label = label(n);
     let event = n.event.as_ref().map(event_text);
     let (main, detail) = match n.kind {
         Kind::Xor | Kind::And | Kind::Or => {
@@ -171,8 +171,17 @@ fn node_label(n: &Node) -> String {
     }
 }
 
+/// The label of a node, escaped, or `None` if it has none or only blanks: Mermaid rejects an empty quoted text.
+fn label(n: &Node) -> Option<String> {
+    n.label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(escape)
+}
+
 fn subprocess_title(n: &Node) -> String {
-    let mut title = n.label.as_deref().map_or_else(|| n.id.clone(), escape);
+    let mut title = label(n).unwrap_or_else(|| n.id.clone());
     if n.kind == Kind::EventSubprocess {
         title.push_str(" (event)");
     }
@@ -205,38 +214,18 @@ fn event_text(e: &Event) -> String {
     })
 }
 
-/// Words that Mermaid reads as part of its syntax. A node with such an id gets the id with a capital first letter,
-/// which no id of the notation has, so it cannot clash.
-const MERMAID_WORDS: [&str; 11] = [
-    "end",
-    "subgraph",
-    "graph",
-    "flowchart",
-    "direction",
-    "style",
-    "class",
-    "classdef",
-    "click",
-    "linkstyle",
-    "call",
-];
-
+/// The Mermaid id of a node: its id with the prefix `n_`. Mermaid reads some words as part of its syntax (`end`,
+/// `style`, `href`, `_self`, ...), all valid ids of the notation; with the prefix no id is such a word, and different
+/// ids stay different.
 fn mermaid_id(id: &str) -> String {
-    if MERMAID_WORDS.contains(&id) {
-        let mut chars = id.chars();
-        chars
-            .next()
-            .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
-            .unwrap_or_default()
-    } else {
-        id.to_string()
-    }
+    format!("n_{id}")
 }
 
-/// Text inside a quoted Mermaid string. Mermaid reads such a string as Markdown and replaces its entity codes
-/// (`#quot;`, `#35;`) only afterwards, so a character that would end the string, start HTML, or start Markdown
-/// (emphasis, code, links, headings, quotes, lists) is written as an entity code. Each piece of a label is escaped on
-/// its own and may start a line, so its first character is treated as the start of a line.
+/// Text inside a quoted Mermaid string. Mermaid reads such a string as Markdown, with formulas between `$$` and
+/// icons written `fa:name`, and replaces its entity codes (`#quot;`, `#35;`) only afterwards. So a character that
+/// would end the string or start HTML, Markdown (emphasis, code, links, headings, quotes, lists), a formula or an
+/// icon is written as an entity code. Each piece of a label is escaped on its own and may start a line, so its first
+/// character is treated as the start of a line.
 fn escape(text: &str) -> String {
     let chars: Vec<char> = text.trim().chars().collect();
     let digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
@@ -252,7 +241,7 @@ fn escape(text: &str) -> String {
             _ => None,
         };
         let numeric = match c {
-            '#' | '*' | '`' | '~' | '[' | ']' | '\\' | '!' => true,
+            '#' | '*' | '`' | '~' | '[' | ']' | '\\' | '!' | '$' | ':' => true,
             // Within a word, `_` is not emphasis.
             '_' => {
                 !(prev.is_some_and(char::is_alphanumeric)
@@ -262,8 +251,6 @@ fn escape(text: &str) -> String {
             '+' | '-' | '=' => i == 0,
             // A numbered list item.
             '.' | ')' => i == digits && digits > 0,
-            // A link.
-            ':' => next == Some('/'),
             _ => false,
         };
         match entity {

@@ -35,7 +35,7 @@ fn has(lines: &[String], line: &str) -> bool {
 fn user_task() {
     assert_eq!(
         node(r#"user check "Check order" [in=total out=approved]"#),
-        r#"check("Check order (user)")"#
+        r#"n_check("Check order (user)")"#
     );
 }
 
@@ -44,20 +44,20 @@ fn user_task() {
 fn service_task() {
     assert_eq!(
         node(r#"service book "Book order""#),
-        r#"book("Book order (service)")"#
+        r#"n_book("Book order (service)")"#
     );
 }
 
 // LANG-003
 #[test]
 fn script_task() {
-    assert_eq!(node("script sum"), r#"sum("sum (script)")"#);
+    assert_eq!(node("script sum"), r#"n_sum("sum (script)")"#);
 }
 
 // LANG-003
 #[test]
 fn send_task() {
-    assert_eq!(node(r#"send mail "Mail""#), r#"mail("Mail (send)")"#);
+    assert_eq!(node(r#"send mail "Mail""#), r#"n_mail("Mail (send)")"#);
 }
 
 // LANG-003
@@ -65,20 +65,20 @@ fn send_task() {
 fn receive_task() {
     assert_eq!(
         node(r#"receive reply "Wait" message "reply" [out=name]"#),
-        r#"reply("Wait (receive message reply)")"#
+        r#"n_reply("Wait (receive message reply)")"#
     );
 }
 
 // LANG-003
 #[test]
 fn manual_task() {
-    assert_eq!(node(r#"manual pack "Pack""#), r#"pack("Pack (manual)")"#);
+    assert_eq!(node(r#"manual pack "Pack""#), r#"n_pack("Pack (manual)")"#);
 }
 
 // LANG-003
 #[test]
 fn rule_task() {
-    assert_eq!(node(r#"rule rate "Rate""#), r#"rate("Rate (rule)")"#);
+    assert_eq!(node(r#"rule rate "Rate""#), r#"n_rate("Rate (rule)")"#);
 }
 
 // LANG-003
@@ -86,26 +86,26 @@ fn rule_task() {
 fn exclusive_gateway() {
     assert_eq!(
         node(r#"xor decide "Approved?""#),
-        r#"decide{"× Approved?"}"#
+        r#"n_decide{"× Approved?"}"#
     );
-    assert_eq!(node("xor merge"), r#"merge{"×"}"#);
+    assert_eq!(node("xor merge"), r#"n_merge{"×"}"#);
 }
 
 // LANG-003
 #[test]
 fn parallel_gateway() {
     // `+` is written as an entity code, since Mermaid would read `+ ` as a Markdown list item.
-    assert_eq!(node(r#"and split "Start""#), r##"split{"#43; Start"}"##);
+    assert_eq!(node(r#"and split "Start""#), r##"n_split{"#43; Start"}"##);
     assert_eq!(
         node(r#"and votes "2 of 3" [wait=2]"#),
-        r##"votes{"#43; 2 of 3 (wait 2)"}"##
+        r##"n_votes{"#43; 2 of 3 (wait 2)"}"##
     );
 }
 
 // LANG-003
 #[test]
 fn inclusive_gateway() {
-    assert_eq!(node("or some"), r#"some{"○"}"#);
+    assert_eq!(node("or some"), r#"n_some{"○"}"#);
 }
 
 // LANG-003
@@ -113,7 +113,7 @@ fn inclusive_gateway() {
 fn event_based_gateway() {
     assert_eq!(
         node(r#"eventgw wait "Payment or deadline""#),
-        r#"wait{{"Payment or deadline"}}"#
+        r#"n_wait{{"Payment or deadline"}}"#
     );
 }
 
@@ -122,12 +122,12 @@ fn event_based_gateway() {
 fn start_event() {
     assert_eq!(
         node(r#"start s "Order received""#),
-        r#"s(("Order received"))"#
+        r#"n_s(("Order received"))"#
     );
-    assert_eq!(node("start s"), r#"s((" "))"#);
+    assert_eq!(node("start s"), r#"n_s((" "))"#);
     assert_eq!(
         node(r#"start s "Begin" message "order" [out=amount]"#),
-        r#"s(("Begin (message order)"))"#
+        r#"n_s(("Begin (message order)"))"#
     );
 }
 
@@ -135,13 +135,13 @@ fn start_event() {
 #[test]
 fn end_event() {
     let l = lines(r#"end done "Booked""#);
-    assert_eq!(l[0], r#"done(("Booked"))"#);
+    assert_eq!(l[0], r#"n_done(("Booked"))"#);
     assert!(has(&l, "classDef end_event stroke-width:4px"), "{l:?}");
-    assert!(has(&l, "class done end_event"), "{l:?}");
-    assert_eq!(node("end stop terminate"), r#"stop(("terminate"))"#);
+    assert!(has(&l, "class n_done end_event"), "{l:?}");
+    assert_eq!(node("end stop terminate"), r#"n_stop(("terminate"))"#);
     assert_eq!(
         node(r#"end failed "Failed" error "late""#),
-        r#"failed(("Failed (error late)"))"#
+        r#"n_failed(("Failed (error late)"))"#
     );
 }
 
@@ -150,11 +150,11 @@ fn end_event() {
 fn catch_event() {
     assert_eq!(
         node(r#"catch late timer "P7D""#),
-        r#"late((("timer P7D")))"#
+        r#"n_late((("timer P7D")))"#
     );
     assert_eq!(
         node(r#"catch paid "Paid" message "payment" [out=amount]"#),
-        r#"paid((("Paid (message payment)")))"#
+        r#"n_paid((("Paid (message payment)")))"#
     );
 }
 
@@ -163,7 +163,7 @@ fn catch_event() {
 fn throw_event() {
     assert_eq!(
         node(r#"throw note message "notice" [in=amount]"#),
-        r#"note((("throw message notice")))"#
+        r#"n_note((("throw message notice")))"#
     );
 }
 
@@ -176,16 +176,16 @@ fn boundary_event() {
     assert_eq!(
         l[..5],
         [
-            r#"work("work (service)")"#,
-            r#"late((("timer PT30M")))"#,
-            "work -.- late",
-            r#"soon((("timer PT5M")))"#,
-            "work -.- soon",
+            r#"n_work("work (service)")"#,
+            r#"n_late((("timer PT30M")))"#,
+            "n_work -.- n_late",
+            r#"n_soon((("timer PT5M")))"#,
+            "n_work -.- n_soon",
         ]
     );
     // A non-interrupting boundary event has a dashed border.
     assert!(has(&l, "classDef nonint stroke-dasharray:5 5"), "{l:?}");
-    assert!(has(&l, "class soon nonint"), "{l:?}");
+    assert!(has(&l, "class n_soon nonint"), "{l:?}");
 }
 
 // LANG-003
@@ -193,7 +193,7 @@ fn boundary_event() {
 fn call_activity() {
     assert_eq!(
         node(r#"call invoice "Write invoice" [process=invoicing in=order out=invoice]"#),
-        r#"invoice[["Write invoice (call invoicing)"]]"#
+        r#"n_invoice[["Write invoice (call invoicing)"]]"#
     );
 }
 
@@ -216,25 +216,25 @@ s -> pack -> e
 "#,
     );
     let expected = r#"flowchart LR
-    s((" "))
-    subgraph pack ["Pack"]
+    n_s((" "))
+    subgraph n_pack ["Pack"]
         direction LR
-        ps((" "))
-        subgraph inner ["inner"]
+        n_ps((" "))
+        subgraph n_inner ["inner"]
             direction LR
-            is((" "))
-            ie((" "))
-            is --> ie
+            n_is((" "))
+            n_ie((" "))
+            n_is --> n_ie
         end
-        pe((" "))
-        ps --> inner
-        inner --> pe
+        n_pe((" "))
+        n_ps --> n_inner
+        n_inner --> n_pe
     end
-    e((" "))
-    s --> pack
-    pack --> e
+    n_e((" "))
+    n_s --> n_pack
+    n_pack --> n_e
     classDef end_event stroke-width:4px
-    class ie,pe,e end_event
+    class n_ie,n_pe,n_e end_event
 "#;
     assert_eq!(diagram, expected);
 }
@@ -245,10 +245,10 @@ fn event_sub_process() {
     let l = lines(
         "subprocess handler \"Handler\" event\n  start hs error \"failed\" [nonint]\n  end he\n  hs -> he",
     );
-    assert_eq!(l[0], r#"subgraph handler ["Handler (event)"]"#);
-    assert!(has(&l, "style handler stroke-dasharray:5 5"), "{l:?}");
+    assert_eq!(l[0], r#"subgraph n_handler ["Handler (event)"]"#);
+    assert!(has(&l, "style n_handler stroke-dasharray:5 5"), "{l:?}");
     // The start of a non-interrupting event sub-process has a dashed border.
-    assert!(has(&l, "class hs nonint"), "{l:?}");
+    assert!(has(&l, "class n_hs nonint"), "{l:?}");
 }
 
 // LANG-003
@@ -257,9 +257,9 @@ fn edges_show_conditions_and_defaults() {
     let l = lines(
         "data reminders: int[0..3] control\nxor again\nservice a\nservice b\nservice c\nagain -[reminders < 3]-> a\nagain ==> b\na -> c",
     );
-    assert!(has(&l, r##"again -->|"reminders #lt; 3"| a"##), "{l:?}");
-    assert!(has(&l, r#"again ==>|"default"| b"#), "{l:?}");
-    assert!(has(&l, "a --> c"), "{l:?}");
+    assert!(has(&l, r##"n_again -->|"reminders #lt; 3"| n_a"##), "{l:?}");
+    assert!(has(&l, r#"n_again ==>|"default"| n_b"#), "{l:?}");
+    assert!(has(&l, "n_a --> n_c"), "{l:?}");
 }
 
 // LANG-003
@@ -267,21 +267,21 @@ fn edges_show_conditions_and_defaults() {
 fn loops_and_multi_instance_are_marked() {
     assert_eq!(
         node("data ok: bool\nuser ask \"Ask\" [loop while=(not ok)]"),
-        r#"ask("Ask ↻ (user)")"#
+        r#"n_ask("Ask ↻ (user)")"#
     );
     assert_eq!(
         node("call c \"Call\" [process=other multi=parallel count=3]"),
-        r#"c[["Call ||| (call other)"]]"#
+        r#"n_c[["Call ||| (call other)"]]"#
     );
     assert_eq!(
         node("data items: list(text)\nrule r [multi=sequential over=items]"),
-        r#"r("r ≡ (rule)")"#
+        r#"n_r("r ≡ (rule)")"#
     );
     assert_eq!(
         node(
             "data ok: bool\nsubprocess sub \"Inner\" [loop while=(ok)]\n  start s\n  end e\n  s -> e"
         ),
-        r#"subgraph sub ["Inner ↻"]"#
+        r#"subgraph n_sub ["Inner ↻"]"#
     );
 }
 
@@ -291,31 +291,47 @@ fn text_is_escaped() {
     // Quotes, HTML and Markdown in labels and conditions reach the reader as written.
     assert_eq!(
         node(r#"user a "<b>bold</b> & *b* _c_ `d` [e](f) #1""#),
-        r##"a("#lt;b#gt;bold#lt;/b#gt; #amp; #42;b#42; #95;c#95; #96;d#96; #91;e#93;(f) #35;1 (user)")"##
+        r##"n_a("#lt;b#gt;bold#lt;/b#gt; #amp; #42;b#42; #95;c#95; #96;d#96; #91;e#93;(f) #35;1 (user)")"##
     );
-    assert_eq!(node(r#"user a "- item""#), r##"a("#45; item (user)")"##);
-    assert_eq!(node(r#"user a "1. item""#), r##"a("1#46; item (user)")"##);
+    assert_eq!(node(r#"user a "- item""#), r##"n_a("#45; item (user)")"##);
+    assert_eq!(node(r#"user a "1. item""#), r##"n_a("1#46; item (user)")"##);
     assert_eq!(
-        node(r#"user a "see http://x""#),
-        r##"a("see http#58;//x (user)")"##
+        node(r#"user a "see http://x $$x$$ fa:fa-car""#),
+        r##"n_a("see http#58;//x #36;#36;x#36;#36; fa#58;fa-car (user)")"##
     );
     // Within a word, `_` stays as it is.
     assert_eq!(
         node("user check_order"),
-        r#"check_order("check_order (user)")"#
+        r#"n_check_order("check_order (user)")"#
     );
     let l = lines("data name: text\nxor x\nservice a\nservice b\nx -[name = \"a\"]-> a\nx ==> b");
-    assert!(has(&l, r##"x -->|"name = #quot;a#quot;"| a"##), "{l:?}");
+    assert!(has(&l, r##"n_x -->|"name = #quot;a#quot;"| n_a"##), "{l:?}");
 }
 
 // LANG-003
 #[test]
-fn ids_that_mermaid_reserves_are_renamed() {
-    let l = lines("start s\nservice end\nend style\ns -> end -> style");
-    assert!(has(&l, r#"End("end (service)")"#), "{l:?}");
-    assert!(has(&l, "s --> End"), "{l:?}");
-    assert!(has(&l, "End --> Style"), "{l:?}");
-    assert!(has(&l, "class Style end_event"), "{l:?}");
+fn ids_are_prefixed() {
+    // Mermaid reads `end`, `style`, `href`, `_self` and others as syntax; every id of the notation is valid, so all
+    // get the prefix `n_`.
+    let l = lines("start _self\nservice end\nend style\n_self -> end -> style");
+    assert!(has(&l, r#"n_end("end (service)")"#), "{l:?}");
+    assert!(has(&l, "n__self --> n_end"), "{l:?}");
+    assert!(has(&l, "n_end --> n_style"), "{l:?}");
+    assert!(has(&l, "class n_style end_event"), "{l:?}");
+}
+
+// LANG-003
+#[test]
+fn blank_labels_are_left_out() {
+    // Mermaid rejects an empty quoted text.
+    assert_eq!(node(r#"start s """#), r#"n_s((" "))"#);
+    assert_eq!(node(r#"eventgw g " ""#), r#"n_g{{" "}}"#);
+    assert_eq!(node(r#"catch c "" timer "P1D""#), r#"n_c((("timer P1D")))"#);
+    assert_eq!(node(r#"user u """#), r#"n_u("u (user)")"#);
+    assert_eq!(
+        node("subprocess sp \" \"\n  start s\n  end e\n  s -> e"),
+        r#"subgraph n_sp ["sp"]"#
+    );
 }
 
 fn examples_dir() -> PathBuf {
@@ -382,7 +398,8 @@ fn diagrams_script(root: &Path, check: bool) -> Output {
 // LANG-003
 #[test]
 fn diagrams_script_reports_stale_diagrams() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("diagrams-script");
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("diagrams-script-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     copy_dir(&examples_dir(), &root.join("examples"));
     let readme = root.join("examples/README.md");
@@ -440,4 +457,42 @@ fn diagrams_script_reports_stale_diagrams() {
     let missing = diagrams_script(&root, true);
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot draw intro/missing.statur"));
+
+    // A marker that is not well formed, an end marker without a diagram and a marker inside a diagram are errors, so
+    // that a typo cannot hide a diagram from the check.
+    for (readme_text, message) in [
+        (
+            "<!-- diagram:intro/approval.statur -->\n<!-- end diagram -->\n",
+            "malformed marker",
+        ),
+        (
+            "<!-- diagram: -->\n<!-- end diagram -->\n",
+            "malformed marker",
+        ),
+        (
+            "text\n<!-- end diagram -->\n",
+            "end marker outside a diagram",
+        ),
+        (
+            "<!-- diagram: intro/approval.statur -->\n<!-- diagram: intro/waiting.statur -->\n<!-- end diagram -->\n",
+            "marker inside the diagram",
+        ),
+    ] {
+        std::fs::write(&readme, readme_text).unwrap();
+        let result = diagrams_script(&root, true);
+        assert_eq!(result.status.code(), Some(1), "{readme_text}");
+        let report = String::from_utf8_lossy(&result.stderr);
+        assert!(report.contains(message), "{readme_text}: {report}");
+    }
+
+    // Blanks and a carriage return after a marker do not hide the diagram.
+    std::fs::write(
+        &readme,
+        "<!-- diagram: intro/approval.statur --> \r\n```mermaid\nold\n```\n<!-- end diagram -->\r\n",
+    )
+    .unwrap();
+    let crlf = diagrams_script(&root, true);
+    assert_eq!(crlf.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&crlf.stderr).contains("out of date"));
+    let _ = std::fs::remove_dir_all(&root);
 }
