@@ -1,7 +1,8 @@
 //! The checks on the process graph of a bundle: data declarations, attributes, events, edges, gateways, types of the
 //! conditions (LANG-002), exhaustiveness over control data (LANG-005), the approximation of LANG-012, calls between
-//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`) and the
-//! constructs of later milestones (LANG-011). Every check reads only the graph, never the text.
+//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`), partial
+//! joins (LANG-020, in `partial_join`) and the constructs of later milestones (LANG-011). Every check reads only the
+//! graph, never the text.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +15,7 @@ use crate::parse::is_id;
 
 mod boundary;
 mod messages;
+pub(crate) mod partial_join;
 
 /// Above this number of value combinations, a split with conditions needs a default edge (LANG-005).
 pub const MAX_COMBINATIONS: u128 = 4096;
@@ -466,6 +468,7 @@ impl<'a> Checker<'a> {
         self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
+        self.partial_joins(p, b, counted);
     }
 
     /// Kind, event and attributes of one node.
@@ -682,9 +685,6 @@ impl<'a> Checker<'a> {
             .any(|k| n.attr(k).is_some())
         {
             self.not_yet(p, n.line, "Multi-instance");
-        }
-        if n.attr("wait").is_some() {
-            self.not_yet(p, n.line, "The partial join (`wait`)");
         }
     }
 

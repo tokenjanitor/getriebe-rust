@@ -41,6 +41,9 @@ pub enum Code {
     BoundaryHost,
     ErrorAmbiguous,
     HostParallel,
+    JoinWait,
+    JoinBlock,
+    JoinCycle,
 }
 
 impl Code {
@@ -82,6 +85,9 @@ impl Code {
             Code::BoundaryHost => "E-BOUNDARY-HOST",
             Code::ErrorAmbiguous => "E-ERROR-AMBIGUOUS",
             Code::HostParallel => "E-HOST-PARALLEL",
+            Code::JoinWait => "E-JOIN-WAIT",
+            Code::JoinBlock => "E-JOIN-BLOCK",
+            Code::JoinCycle => "E-JOIN-CYCLE",
         }
     }
 }

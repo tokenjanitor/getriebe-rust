@@ -1,8 +1,8 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
-//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`): per process a net
-//! with its initial counts and its description (EXEC-001), the kind of every inbox place, and the origin of every place
-//! and transition. The result is a bundle of the store
-//! (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
+//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
+//! TRANS-031 to TRANS-033, in `partial_join`): per process a net with its initial counts, its capacities and its
+//! description (EXEC-001), the kind of every inbox place, and the origin of every place and transition. The result is
+//! a bundle of the store (`statur_store::deploy::Bundle`), which a store deploys as it is (STORE-013).
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
 //! start node or a boundary event or out of an end node, known nodes, call targets in the bundle, no cycle of calls,
@@ -22,6 +22,7 @@
 //! | message catch or receive `c` | `message "<name>"`, one per message name | `c` |
 //! | exclusive gateway `x` | | `x` for a merge with one input, `x.<target>` for each edge of a split |
 //! | parallel gateway `a` | | `a` |
+//! | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, `q.<source>` per input |
 //! | event-based gateway `g` | `g.waiting`, and `c.timer` for every timer catch `c` after it | `g` |
 //! | end `e` | | `e` |
 //! | sub-process `b` | | `b.entry` |
@@ -40,6 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod boundary;
+mod partial_join;
 
 use statur_core::net::{Request, Transition};
 use statur_store::EffectSpec;
@@ -122,7 +124,7 @@ struct PlaceDef {
     origin: Origin,
     inbox: Option<InboxKind>,
     count: usize,
-    /// The capacity (EXEC-010): 1 for every place of the schemes translated so far (TRANS-032).
+    /// The capacity (EXEC-010, TRANS-032): 1, except for the counters of a partial join.
     capacity: usize,
 }
 
@@ -364,6 +366,8 @@ impl<'a> Builder<'a> {
     /// The transitions of the nodes of block `b`; its end nodes produce a token on every place of `exit` (none at the
     /// top level of a process).
     fn nodes(&mut self, sc: &Scope, b: &Block, layout: &Layout, exit: &[usize]) {
+        // The counters of the partial joins, which their openers produce into (TRANS-031).
+        let joins = self.partial_joins(sc, b);
         // The boundary events of each host, which the scheme of the host builds (TRANS-017).
         let mut attached: Vec<Vec<usize>> = vec![Vec::new(); b.nodes.len()];
         for (j, n) in b.nodes.iter().enumerate() {
@@ -550,11 +554,16 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                // TRANS-011
-                Kind::And => {
-                    let pre = ins.iter().map(|i| i.place).collect();
-                    self.transition(sc, n, &[], pre, outs.clone());
-                }
+                // TRANS-011, and the partial join of TRANS-031
+                Kind::And => match joins.of(i) {
+                    Some(c) => self.partial_join(sc, n, &ins, c, outs.clone()),
+                    None => {
+                        let pre = ins.iter().map(|i| i.place).collect();
+                        let mut post = outs.clone();
+                        post.extend(joins.gate(i));
+                        self.transition(sc, n, &[], pre, post);
+                    }
+                },
                 // TRANS-014
                 Kind::EventGw => {
                     let gw = &layout.gateways[&i];
