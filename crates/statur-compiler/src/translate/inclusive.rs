@@ -10,7 +10,7 @@
 //!   request;
 //! - per split, a transition for every set of conditions that can hold together (`x.a+b`), the default (`x.default`)
 //!   and, in a branch of another block, the empty case (`x.skip`);
-//! - per join, the counters `j.real` and `j.skip` with their capacities ([`Builder::counter`]), an arrival per incoming
+//! - per join, the counters `j.real` and `j.skip` with their capacities (`Builder::counter`), an arrival per incoming
 //!   edge and kind of token (`j.a`, `j.a.skip`), a transition per number of real arrivals the split can produce
 //!   (`j.fire.1`) and, in a branch of another block, the empty case (`j.none`).
 //!
@@ -49,13 +49,6 @@ impl Builder<'_> {
         post: Vec<usize>,
     ) {
         self.transition(sc, n, parts, pre, post);
-    }
-
-    /// A counter place `<n>.<role>` of node `n` with the given capacity (TRANS-032).
-    pub(super) fn counter(&mut self, sc: &Scope, n: &Node, role: &str, capacity: usize) -> usize {
-        let place = self.node_place(sc, n, role, None);
-        self.places[place].capacity = capacity;
-        place
     }
 
     /// The dead-path elimination of the inclusive blocks of graph block `b`, whose edges have the places of

@@ -248,6 +248,13 @@ impl<'a> Builder<'a> {
         self.place(origin, inbox)
     }
 
+    /// A counter place `<n>.<role>` of node `n` with the given capacity (TRANS-032).
+    fn counter(&mut self, sc: &Scope, n: &Node, role: &str, capacity: usize) -> usize {
+        let place = self.node_place(sc, n, role, None);
+        self.places[place].capacity = capacity;
+        place
+    }
+
     /// A transition of node `n`, named `<n>` followed by `parts` (empty parts left out), consuming one token of every
     /// place of `pre` and producing one on every place of `post`.
     fn transition(
