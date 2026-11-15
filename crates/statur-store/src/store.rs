@@ -428,14 +428,15 @@ pub trait Store {
     /// Accepts `message` for instance `id` (STORE-012, EXEC-006, DATA-007): writes a token with the time of the
     /// message into the message place of its name, writes its values into the instance data, appends the journal
     /// record with the place, name, id and values (DATA-004) and increments the version current in this transaction
-    /// (STORE-003), all in one transaction. The id stays recorded in the journal, so a message with the same id is
-    /// never accepted twice by the instance, whatever its name. A message never completes an instance (FIRE-008).
+    /// (STORE-003), all in one transaction. The id stays recorded in the journal, also after the completion, so a
+    /// message with the same id is never accepted twice by the instance, whatever its name, and is answered as accepted
+    /// before whatever else is the case. A message never completes an instance (FIRE-008).
     ///
-    /// Fails, in this order: `OutOfRange` if the time is above `MAX_STORED`; `NoInstance`; `Completed`; `Duplicate`
-    /// if the instance has accepted a message with this id; `NoMessagePlace` if its process version has no message
-    /// place for the name; `MessageWaiting` if that place holds a token; `IdsExhausted` if the token needs an id above
-    /// `Id::MAX`; `OutOfRange` if the new id or the new version is above `MAX_STORED`; `Data` if the values fail the
-    /// check (DATA-002, DATA-007).
+    /// Fails, in this order: `NoInstance`; `Duplicate` if the instance has accepted a message with this id;
+    /// `OutOfRange` if the time is above `MAX_STORED`; `Completed`; `NoMessagePlace` if its process version has no
+    /// message place for the name; `MessageWaiting` if that place holds a token; `IdsExhausted` if the token needs an
+    /// id above `Id::MAX`; `OutOfRange` if the new id or the new version is above `MAX_STORED`; `Data` if the values
+    /// fail the check (DATA-002, DATA-007).
     fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError>;
 
     /// The outbox entries of instance `id`, open and closed, in id order.

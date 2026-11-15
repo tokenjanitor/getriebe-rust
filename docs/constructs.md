@@ -2,7 +2,8 @@
 
 The workflow layer follows BPMN 2.0 semantics and terminology where BPMN has a clear, verifiable interpretation. This
 page names each construct as core, deferred or dropped. The translation scheme of each construct is a requirement in
-[translation.md](spec/translation.md); a net picture is added here as the construct is implemented.
+[translation.md](spec/translation.md); [Translation schemes](#translation-schemes) below shows a net picture of each
+scheme that the compiler implements.
 
 ## Core
 
@@ -21,8 +22,8 @@ page names each construct as core, deferred or dropped. The translation scheme o
 | Inclusive split; inclusive join in acyclic blocks | dead-path elimination; compile error in a cycle | open |
 | Partial join (n out of m) | counter place; later arrivals are ignored | open |
 | Intermediate timer and message catch | time and messages as tokens in inbox places | TRANS-013 |
-| Message start, throw, message end | message events between instances | open |
-| Message flow between processes, correlation | outbox and inbox; correlation by key fields | open |
+| Message start, throw, message end, send task | message events between instances; the sender does not wait; the receiver is picked by process and key | TRANS-007, TRANS-024 |
+| Message flow between processes, correlation | outbox and inbox; one correlation variable per process; order per sender, receiver and name; a message that cannot be delivered stays visible as undeliverable | TRANS-007, TRANS-024, CONC-006, CONC-007, CONC-012 |
 
 ## Model check
 
@@ -60,6 +61,16 @@ check with their steps in the reference stepper.
   their entries are closed, a late answer is rejected, and no further attempt is handed out (FIRE-012), but the
   handler may have carried the effect out or still does. There is no compensation. Handlers must work idempotently on
   the effect id.
+- **Messages between instances.** A message to another instance is sent without waiting for an answer, as a send task
+  or a throw event does in BPMN, and also without an answer about its delivery (TRANS-007). A BPMN correlation key may
+  combine several properties; here a process declares one correlation variable, a sender names the receiving process
+  and the key variable, and the key value belongs to one instance for ever, also after it has completed, so a late or
+  repeated message can never start a second instance (STORE-014). A message waits while the place of its name is taken
+  or an earlier message of the same name is still on its way, and the sender is not complete before (CONC-012); a
+  message that can never be accepted, for example to a completed instance, stays as a closed entry with the outcome
+  undeliverable and does not vanish (STORE-015). A message with a key that no instance has yet is tried again for a
+  while, since the instance may be started by another message, and then closed as undeliverable (STORE-016). Messages
+  of different names are not ordered with respect to each other.
 - **A message after a cancel.** A cancel leaves the message places alone (TRANS-023): a message that waits there stays
   for a later catch, and one that arrives after the cancel is accepted and waits (it never keeps the instance from
   completing). A message boundary event or a message start of an event sub-process consumes a message that arrived
@@ -81,3 +92,115 @@ check with their steps in the reference stepper.
 
 The complex gateway with a free activation condition (only its n-out-of-m case is well defined, and that is the partial
 join) and recursion (needs dynamic instantiation of nets).
+
+## Translation schemes
+
+The pictures show the net that the compiler makes of a small model of each construct, with the names it gives
+(TRANS-001). Circles are places, double circles inbox places, boxes transitions with their guard; a dotted arrow is a
+request (an effect or a timer), whose answer arrives in the inbox place from outside, and `withdraw` in a box names
+the inbox places that its firing empties (NET-010). A place with `•` holds a token in the initial marking. Where a
+construct has several inputs (incoming edges, or the loop of the node), it has one consuming transition per input,
+named after the node the edge comes from or `loop` (`m.a` and `m.b`, `t.start.s` and `t.start.loop`); several
+outgoing edges get a token each. The names of a called process carry the id of the call as a first part; its origins
+keep the node ids and lines of its own file.
+
+| Construct | Places | Transitions |
+|---|---|---|
+| edge `a -> b` | `a->b` | |
+| task `t` | `t.busy`, `t.result`, `t.failure` | `t.start`, `t.done` |
+| timer catch `c` | `c.waiting`, `c.timer` | `c.start`, `c.done`; `c` after an event-based gateway |
+| message catch or receive `c` | `message "<name>"`, one per message name | `c` |
+| exclusive gateway `x` | | `x.<target>` per edge of a split, `x` for a merge with one input |
+| parallel gateway `a`, end `e` | | `a`, `e` |
+| event-based gateway `g` | `g.waiting` | `g` |
+| sub-process `b` | | `b.entry` |
+| call `c` | `c.exit`, and the names of the called process under `c.` | `c.entry`, `c.return` |
+| `[loop while=(…)]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
+
+**Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
+token stays in `t.failure` next to the busy token, and the instance is stuck.
+
+```mermaid
+flowchart LR
+  st(("s->t •")) --> tstart["t.start"] --> busy(("t.busy")) --> tdone["t.done"] --> te(("t->e")) --> e["e"]
+  tstart -.->|"effect t, in x, out y"| res((("t.result")))
+  tstart -.-> fail((("t.failure")))
+  res --> tdone
+```
+
+**Exclusive split and merge** (TRANS-003): `x -[c1]-> a`, `x -[c2]-> b`, `x ==> d`; the merge `m` has one transition
+per incoming edge.
+
+```mermaid
+flowchart LR
+  in(("s->x")) --> xa["x.a<br/>c1"] --> pa(("x->a"))
+  in --> xb["x.b<br/>c2 and not c1"] --> pb(("x->b"))
+  in --> xd["x.d<br/>not c1 and not c2"] --> pd(("x->d"))
+  ma(("a->m")) --> mta["m.a"] --> out(("m->n"))
+  mb(("b->m")) --> mtb["m.b"] --> out
+```
+
+**Parallel split and join** (TRANS-011): `f` splits into `a` and `b`, `j` joins them.
+
+```mermaid
+flowchart LR
+  in(("s->f")) --> f["f"] --> fa(("f->a")) & fb(("f->b"))
+  aj(("a->j")) & bj(("b->j")) --> j["j"] --> out(("j->e"))
+```
+
+**Standard loop** (TRANS-012): `service n [loop while=(c)]`; the node runs as its own scheme from either input and
+tests the condition after each run.
+
+```mermaid
+flowchart LR
+  in(("s->n")) --> run(["n, as its scheme"]) --> ran(("n.ran"))
+  ran --> again["n.again<br/>c"] --> back(("n.back")) --> run
+  ran --> leave["n.leave<br/>not c"] --> out(("n->e"))
+```
+
+**Timer and message catch** (TRANS-013): `catch t timer "PT1H"` and `catch m message "go"`; all catches and receive
+tasks of one message name share its place.
+
+```mermaid
+flowchart LR
+  in(("s->t")) --> tstart["t.start"] --> waiting(("t.waiting")) --> tdone["t.done"] --> tm(("t->m"))
+  tstart -.->|"timer PT1H"| timer((("t.timer")))
+  timer --> tdone
+  tm --> m["m"] --> out(("m->e"))
+  msg((("message #quot;go#quot;"))) --> m
+```
+
+**Event-based gateway** (TRANS-014): `g -> paid` (`message "payment"`), `g -> late` (`timer "P7D"`) and `g -> soon`
+(`timer "P1D"`). The gateway requests every timer, and each catch withdraws the timers of the others.
+
+```mermaid
+flowchart LR
+  in(("s->g")) --> g["g"] --> w(("g.waiting"))
+  g -.-> lt((("late.timer")))
+  g -.-> st((("soon.timer")))
+  w --> paid["paid<br/>withdraw late.timer, soon.timer"]
+  w --> late["late<br/>withdraw soon.timer"]
+  w --> soon["soon<br/>withdraw late.timer"]
+  msg((("message #quot;payment#quot;"))) --> paid
+  lt --> late
+  st --> soon
+```
+
+**Embedded sub-process** (TRANS-015): `subprocess b` with the block `bs -> x -> be`.
+
+```mermaid
+flowchart LR
+  in(("s->b")) --> entry["b.entry"] --> bsx(("bs->x")) --> x(["x, as its scheme"]) --> xbe(("x->be"))
+  xbe --> be["be"] --> out(("b->e"))
+```
+
+**Call activity** (TRANS-016): `call c [process=q in=a out=r]`, where `q` is `s -> w -> e` and declares `a`, `r` and
+`tmp`. The called net is inlined under `c.`, with its own variables `c.a`, `c.r` and `c.tmp`.
+
+```mermaid
+flowchart LR
+  in(("s->c")) --> entry["c.entry<br/>unset c.a, c.r, c.tmp<br/>c.a := a"] --> sw(("c.s->c.w"))
+  sw --> w(["c.w, as its scheme"]) --> we(("c.w->c.e")) --> ce["c.e"] --> exit(("c.exit"))
+  exit --> ret["c.return<br/>r := c.r"] --> out(("c->d"))
+```
+

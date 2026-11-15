@@ -705,9 +705,10 @@ fn gateway_apply(
 }
 
 // EXEC-006, EXEC-002, STORE-012, DATA-007: the message step writes a token with its time into the message place of its
-// name, writes its values and remembers its id. It refuses, in this order and changing nothing: a time above the range
-// of the store, an id accepted before (whatever the name), an unknown name, a place that holds a token, and values
-// that the name does not write or that fail the check. After the token is consumed, the next message is accepted.
+// name, writes its values and remembers its id. It refuses, in this order and changing nothing: an id accepted before,
+// whatever the name and the time, a time above the range of the store, an unknown name, a place that holds a token,
+// and values that the name does not write or that fail the check. After the token is consumed, the next message is
+// accepted.
 #[test]
 fn the_message_step_takes_one_message_of_a_name_at_a_time() {
     let (net, d, inbox, mut s) = gateway_state();
@@ -730,6 +731,10 @@ fn the_message_step_takes_one_message_of_a_name_at_a_time() {
     };
     let late = Step::Message(gateway::paid("b", u64::MAX, 0));
     for (step, refusal) in [
+        (
+            Step::Message(gateway::paid("a", u64::MAX, 0)),
+            Refusal::Duplicate("a".to_string()),
+        ),
         (late, Refusal::OutOfRange),
         (message("a", 5), Refusal::Duplicate("a".to_string())),
         (renamed("a"), Refusal::Duplicate("a".to_string())),
@@ -830,5 +835,12 @@ fn a_firing_closes_what_it_withdraws_and_completion_leaves_a_message() {
         &mut s,
         Step::Message(gateway::paid("n", START + 70, 1)),
         Some(Refusal::Complete(3)),
+    );
+    // STORE-012: the id it accepted is answered as accepted before, whatever else is the case.
+    gateway_apply(
+        p,
+        &mut s,
+        Step::Message(gateway::paid("m", u64::MAX, 1)),
+        Some(Refusal::Duplicate("m".to_string())),
     );
 }

@@ -245,12 +245,23 @@ fn flow_cross_scope() {
     assert_eq!(codes(text), [Code::FlowCrossScope]);
 }
 
-// LANG-001
+// LANG-001, TRANS-014
 #[test]
 fn eventgw_target() {
     let text = "process p\nstart s\neventgw w\ncatch t timer \"PT1H\"\nservice a\nend e\n\
                 s -> w\nw -> t -> e\nw -> a -> e\n";
     assert_eq!(codes(text), [Code::EventGwTarget]);
+    // a catch after the gateway is reached only from it (TRANS-014)
+    let shared = "process p\nstart s\neventgw w\ncatch t timer \"PT1H\"\ncatch m message \"go\"\nservice a\n\
+                  end e\ns -> w\nw -> t -> e\nw -> m -> a -> t\n";
+    assert_eq!(codes(shared), [Code::EventGwTarget]);
+    let twice = "process p\nstart s\neventgw w\ncatch m message \"go\"\nend e\ns -> w\nw -> m\nw -> m\nm -> e\n";
+    assert_eq!(codes(twice), [Code::EventGwTarget]);
+    // the loop of a receive task after the gateway is no edge
+    let looping = "process p\ndata n: int\nstart s\neventgw w\ncatch t timer \"PT1H\"\n\
+                   receive r message \"go\" [out=n loop while=(n < 3)]\nend e\nend f\n\
+                   s -> w\nw -> t -> e\nw -> r -> f\n";
+    assert_eq!(codes(looping), []);
 }
 
 // LANG-008
@@ -462,6 +473,8 @@ fn duration() {
         "P1W2D",
         "P1DT",
         "P99999999999999999999D",
+        // above the range of the store in milliseconds
+        "PT9223372036854776S",
     ] {
         assert_eq!(timer(invalid), [Code::Duration], "{invalid}");
     }
@@ -490,7 +503,7 @@ fn start_many() {
     );
 }
 
-// LANG-011
+// LANG-011, LANG-016, LANG-017, LANG-018
 #[test]
 fn not_yet() {
     let cases = [
@@ -501,8 +514,10 @@ fn not_yet() {
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
         "process p\nstart s\nend e terminate\ns -> e\n",
         "process p\nstart s\nend e error \"failed\"\ns -> e\n",
-        "process p\nstart s\nend e message \"done\"\ns -> e\n",
-        "process p\nstart s\nthrow t message \"invoice\"\nend e\ns -> t -> e\n",
+        "process p\ndata k: text\nstart s\nend e message \"done\" [to=q key=k]\ns -> e\n",
+        "process p\ndata k: text\nstart s\nthrow t message \"invoice\" [to=q key=k in=k]\nend e\ns -> t -> e\n",
+        "process p\ndata k: text\nstart s\nsend t message \"invoice\" [to=q key=k attempts=2 retry=PT5S]\nend e\ns -> t -> e\n",
+        "process p\ndata k: text correlation\nstart s\nend e\ns -> e\n",
         "process p\nstart s message \"order\"\nend e\ns -> e\n",
         "process p\ndata items: list(int)\nstart s\nend e\ns -> e\n",
     ];
@@ -515,6 +530,23 @@ fn not_yet() {
         found[0].message.contains("inclusive gateway"),
         "{}",
         found[0]
+    );
+}
+
+// LANG-017: a message to another instance needs `to` and `key`, and `key` names a declared variable.
+#[test]
+fn message_attributes() {
+    let text = |attrs: &str| {
+        format!(
+            "process p\ndata k: text\nstart s\nthrow t message \"m\" {attrs}\nend e\ns -> t -> e\n"
+        )
+    };
+    assert_eq!(codes(&text("[to=q key=k]")), [Code::NotYet]);
+    assert_eq!(codes(&text("")), [Code::NotYet, Code::Attr, Code::Attr]);
+    assert_eq!(codes(&text("[to=q]")), [Code::NotYet, Code::Attr]);
+    assert_eq!(
+        codes(&text("[to=q key=nope]")),
+        [Code::NotYet, Code::DataUnknown]
     );
 }
 
@@ -531,9 +563,9 @@ fn block_split() {
     assert_eq!(block(joined), []);
     let split = "  end be\n  end bf\n  bs -> f\n  f -> x -> be\n  f -> y -> bf";
     assert_eq!(block(split), [Code::BlockSplit]);
-    let from_start = "  end be\n  end bf\n  bs -> x -> be\n  bs -> y -> bf\n  f -> be";
+    let from_start = "  end be\n  end bf\n  bs -> x -> be\n  bs -> y -> f -> bf";
     assert_eq!(block(from_start), [Code::BlockSplit]);
-    let from_task = "  end be\n  end bf\n  bs -> x\n  x -> y -> be\n  x -> bf\n  f -> be";
+    let from_task = "  end be\n  end bf\n  bs -> x\n  x -> y -> be\n  x -> f -> bf";
     assert_eq!(block(from_task), [Code::BlockSplit]);
     // in the top level of a process that is not called, parallel branches may end on their own
     let top = "process p\nstart s\nservice x\nservice y\nend e\nend f\ns -> x -> e\ns -> y -> f\n";
@@ -573,9 +605,41 @@ fn eventgw_parallel() {
 #[test]
 fn flow_dangling() {
     assert_eq!(
-        codes(&BASE.replace("s -> a -> e", "s -> a")),
+        codes(&BASE.replace("s -> a -> e", "s -> a\ns -> e")),
         [Code::FlowDangling]
     );
+}
+
+// LANG-012, TRANS-008
+#[test]
+fn flow_start_end() {
+    assert_eq!(
+        codes("process p\nstart s\nservice a\nend e\ns -> a -> e\na -> s\n"),
+        [Code::FlowStartEnd]
+    );
+    let after_end =
+        "process p\nstart s\nservice a\nservice b\nend e\nend f\ns -> a -> e -> b -> f\n";
+    assert_eq!(codes(after_end), [Code::FlowStartEnd]);
+    // in a block as well
+    let block = "process p\ndata ok: bool control\nstart s\nsubprocess b\n  start bs\n  xor x\n  end be\n\
+                 \x20 bs -> x\n  x -[ok]-> bs\n  x ==> be\nend e\ns -> b -> e\n";
+    assert_eq!(codes(block), [Code::FlowStartEnd]);
+}
+
+// LANG-012, TRANS-008
+#[test]
+fn flow_orphan() {
+    assert_eq!(
+        codes(&BASE.replace("end e", "end e\nservice b\nb -> e")),
+        [Code::FlowOrphan]
+    );
+    let block = "process p\nstart s\nsubprocess b\n  start bs\n  service x\n  service y\n  end be\n\
+                 \x20 bs -> x -> be\n  y -> be\nend e\ns -> b -> e\n";
+    assert_eq!(codes(block), [Code::FlowOrphan]);
+    // a boundary event has no incoming edge; it is not translated yet
+    let boundary = "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a\nend e\nend f\n\
+                    s -> a -> e\nb -> f\n";
+    assert_eq!(codes(boundary), [Code::NotYet]);
 }
 
 // LANG-012
@@ -584,4 +648,11 @@ fn loop_out() {
     let text = "process p\ndata ok: bool control\nstart s\nservice a [loop while=(ok)]\nend e\nend f\n\
                 s -> a\na -> e\na -> f\n";
     assert_eq!(codes(text), [Code::LoopOut]);
+}
+
+// LANG-001: a message has a name; the store keeps one message place per name (EXEC-001).
+#[test]
+fn empty_message_name() {
+    let text = "process p\nstart s\ncatch m message \"\"\nend e\ns -> m -> e\n";
+    assert_eq!(codes(text), [Code::Attr]);
 }

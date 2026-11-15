@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::diag::{Code, Diagnostic};
 use crate::expr::{self, Expr, Val};
 use crate::graph::{
-    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_seconds,
+    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_millis,
 };
 use crate::parse::is_id;
 
@@ -36,10 +36,10 @@ impl Form {
             "handler" => Form::Handler,
             "in" | "out" => Form::Ids,
             "attempts" | "count" | "wait" => Form::Count,
-            "lease" => Form::Duration,
+            "lease" | "retry" => Form::Duration,
             "loop" | "nonint" => Form::Flag,
             "while" => Form::Condition,
-            "process" | "over" => Form::Id,
+            "process" | "over" | "to" | "key" => Form::Id,
             "multi" => Form::OneOf(&["parallel", "sequential"]),
             _ => return None,
         })
@@ -61,7 +61,14 @@ impl Form {
 
 const LOOP_ATTRS: [&str; 5] = ["loop", "while", "multi", "over", "count"];
 
-fn allowed(kind: Kind) -> Vec<&'static str> {
+/// The attributes of a node. A node that sends a message to another instance (LANG-017) takes other ones than the
+/// same kind without a message.
+fn allowed(kind: Kind, event: &Option<Event>) -> Vec<&'static str> {
+    if matches!(kind, Kind::Throw | Kind::End | Kind::Send)
+        && matches!(event, Some(Event::Message(_)))
+    {
+        return vec!["in", "to", "key", "attempts", "retry"];
+    }
     let with_loop = |attrs: &[&'static str]| [attrs, &LOOP_ATTRS].concat();
     match kind {
         k if k.is_handler_task() => with_loop(&["handler", "in", "out", "attempts", "lease"]),
@@ -257,6 +264,9 @@ impl<'a> Checker<'a> {
             Type::List(_) => self.not_yet(p, d.line, "The list type"),
             _ => {}
         }
+        if d.correlation {
+            self.not_yet(p, d.line, "The correlation variable");
+        }
         if d.control && !matches!(d.ty, Type::Bool | Type::Int(Some(_)) | Type::Enum(_)) {
             let message = format!(
                 "`{}` is marked control, but its type {} has no finite domain.",
@@ -314,7 +324,7 @@ impl<'a> Checker<'a> {
                     true
                 }
                 (Form::Duration, Value::Words(w)) if w.len() == 1 => {
-                    if duration_seconds(&w[0]).is_none() {
+                    if duration_millis(&w[0]).is_none() {
                         let message = format!("`{}` is not a duration of the allowed form.", w[0]);
                         self.report(p, a.line, Code::Duration, message, DURATION_HINT);
                     }
@@ -361,9 +371,17 @@ impl<'a> Checker<'a> {
         let mut ins = vec![0usize; b.nodes.len()];
         // Whether a node has an outgoing edge at all, also one that is reported as unknown or crossing.
         let mut leaves = vec![false; b.nodes.len()];
+        // Likewise, whether a node has an incoming edge at all, and whether an edge names an unknown target, which may
+        // be the node meant.
+        let mut enters = vec![false; b.nodes.len()];
+        let mut lost = false;
         for e in &b.edges {
             if let Some(&f) = local.get(e.from.as_str()) {
                 leaves[f] = true;
+            }
+            match local.get(e.to.as_str()) {
+                Some(&t) => enters[t] = true,
+                None => lost = true,
             }
             match (local.get(e.from.as_str()), local.get(e.to.as_str())) {
                 (Some(&f), Some(&t)) => {
@@ -429,6 +447,7 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
+        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
     }
@@ -462,6 +481,9 @@ impl<'a> Checker<'a> {
             (Kind::End, Some(Event::Error(_))) => self.not_yet(p, n.line, "The error end event"),
             (Kind::End, Some(Event::Message(_))) => {
                 self.not_yet(p, n.line, "The message end event")
+            }
+            (Kind::Send, Some(Event::Message(_))) => {
+                self.not_yet(p, n.line, "The send task with a message")
             }
             (_, Some(e)) => {
                 let message = format!("A `{kind}` node cannot have the event `{e}`.");
@@ -500,8 +522,20 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+        if let Some(Event::Message(m)) = &n.event
+            && m.is_empty()
+        {
+            let message = format!("The message name of `{}` is empty.", n.id);
+            self.report(
+                p,
+                n.line,
+                Code::Attr,
+                message,
+                "Name the message, for example `message \"payment\"`.",
+            );
+        }
         if let Some(Event::Timer(d)) = &n.event
-            && duration_seconds(d).is_none()
+            && duration_millis(d).is_none()
         {
             self.report(
                 p,
@@ -547,14 +581,14 @@ impl<'a> Checker<'a> {
         let allowed = if timer_catch {
             Vec::new()
         } else {
-            allowed(n.kind)
+            allowed(n.kind, &n.event)
         };
         let what = format!(
             "a `{kind}` node{}",
             if timer_catch { " with a timer" } else { "" }
         );
         self.attrs(p, &n.attrs, &allowed, &what);
-        for key in ["in", "out"] {
+        for key in ["in", "out", "key"] {
             for v in n.words(key) {
                 if is_id(v) && declared(p, v).is_none() {
                     let message = format!(
@@ -586,6 +620,23 @@ impl<'a> Checker<'a> {
         };
         if let Some(message) = pointless {
             self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
+        }
+        if matches!(n.kind, Kind::Throw | Kind::End | Kind::Send) && message_event {
+            for (key, hint) in [
+                (
+                    "to",
+                    "Write `to=<process id>`: the process that receives the message.",
+                ),
+                (
+                    "key",
+                    "Write `key=<variable>`: the variable that holds the key of the receiver.",
+                ),
+            ] {
+                if n.attr(key).is_none() {
+                    let message = format!("A message to another instance needs `{key}`.");
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
         }
         if n.kind == Kind::Call && n.attr("process").is_none() {
             let hint = "Write `[process=<id>]`.";
@@ -752,6 +803,67 @@ impl<'a> Checker<'a> {
             let hint =
                 "A node with `loop` has exactly one outgoing edge; split after it with a gateway.";
             self.report(p, n.line, Code::LoopOut, message, hint);
+        }
+    }
+
+    /// LANG-012: a start node has no incoming edge, an end node no outgoing edge, and every other node an incoming
+    /// edge, except the nodes that are not reached by edges (boundary events and event sub-processes). The targets of
+    /// an event-based gateway have no other incoming edge (TRANS-014).
+    #[allow(clippy::too_many_arguments)]
+    fn ends(
+        &mut self,
+        p: &Process,
+        b: &Block,
+        outs: &[Vec<&Edge>],
+        ins: &[usize],
+        enters: &[bool],
+        lost: bool,
+        local: &HashMap<&str, usize>,
+    ) {
+        // Without a start node (`E-START-MISSING`) nothing is reached, a duplicated node (`E-ID-DUP`) gets no edges,
+        // and an edge to an unknown node (`E-NODE-UNKNOWN`) may have meant the node; none is reported again.
+        let started = b.nodes.iter().any(|n| n.kind == Kind::Start) && !lost;
+        for (i, n) in b.nodes.iter().enumerate() {
+            match n.kind {
+                Kind::Start if ins[i] > 0 => {
+                    let message = format!("Start node `{}` has an incoming edge.", n.id);
+                    let hint =
+                        "A start node begins its process or block; lead the edge to another node.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::End if !outs[i].is_empty() => {
+                    let message = format!("End node `{}` has an outgoing edge.", n.id);
+                    let hint = "An end node ends its path; let the edge leave the node before it.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::Start | Kind::Boundary | Kind::EventSubprocess => {}
+                _ if !enters[i] && started && local[n.id.as_str()] == i => {
+                    let message =
+                        format!("`{}` has no incoming edge, so no path reaches it.", n.id);
+                    let hint = "Connect it from the node before it, or remove it.";
+                    self.report(p, n.line, Code::FlowOrphan, message, hint);
+                }
+                _ => {}
+            }
+            if n.kind != Kind::EventGw {
+                continue;
+            }
+            let mut reported = HashSet::new();
+            for e in &outs[i] {
+                let t = local[e.to.as_str()];
+                if matches!(b.nodes[t].kind, Kind::Catch | Kind::Receive)
+                    && ins[t] > 1
+                    && reported.insert(t)
+                {
+                    let message = format!(
+                        "`{}` follows event-based gateway `{}` and has another incoming edge.",
+                        e.to, n.id
+                    );
+                    let hint = "The events after an event-based gateway are reached only from it; put a merge \
+                                before the gateway instead.";
+                    self.report(p, e.line, Code::EventGwTarget, message, hint);
+                }
+            }
         }
     }
 

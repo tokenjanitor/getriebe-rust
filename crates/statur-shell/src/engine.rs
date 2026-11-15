@@ -107,7 +107,7 @@ pub enum Delivery {
     /// version it produced.
     Accepted(Accepted),
     /// The instance accepted a message with the same id before; this one changes nothing. A sender that sends a
-    /// message again after a lost reply learns that it got through.
+    /// message again after a lost reply learns that it got through, also once the instance has completed.
     AlreadyAccepted,
     /// The instance did not take it, for this reason; nothing changed.
     Rejected(Rejection),
@@ -291,9 +291,8 @@ impl<S> Engine<S> {
     /// Writes the message `name` with the id `message` and the values `values` for instance `id` (STORE-012, EXEC-006),
     /// with the time of the clock read for its transaction as the time of its token (TIME-003), and wakes the instance:
     /// the token may enable a transition (CONC-009). Returns what became of it after the commit; a duplicate id is
-    /// `AlreadyAccepted`, also if the message has been consumed since, but a complete instance rejects every message,
-    /// a duplicate too. Fails only if the store cannot take the write (it has stopped, or a number is out of its
-    /// range).
+    /// `AlreadyAccepted` whatever else is the case, also if the message has been consumed since or the instance has
+    /// completed. Fails only if the store cannot take the write (it has stopped, or a number is out of its range).
     pub fn message(
         &self,
         id: InstanceId,

@@ -135,6 +135,10 @@ dependencies = [
 [[package]]
 name = "statur-compiler"
 version = "0.1.0"
+dependencies = [
+ "statur-core",
+ "statur-store",
+]
 
 [[package]]
 name = "statur-core"

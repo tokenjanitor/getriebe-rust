@@ -1461,13 +1461,9 @@ fn message_in(
     id: InstanceId,
     message: &Message,
 ) -> Result<Accepted, StoreError> {
-    check_stored(message.time)?;
     let row = read_instance(tx, id)?;
-    // STORE-011: a complete instance accepts no message.
-    if row.completed {
-        return Err(StoreError::Completed(id));
-    }
-    // STORE-012: the accepted ids are those of the journal, read inside the transaction that writes.
+    // STORE-012: the accepted ids are those of the journal, read inside the transaction that writes. A message whose id
+    // was accepted is answered so, whatever else is the case.
     let duplicate: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM journal WHERE instance = ?1 AND kind = 'message' AND message = ?2)",
         params![row.stored_id, message.id],
@@ -1475,6 +1471,11 @@ fn message_in(
     )?;
     if duplicate {
         return Err(StoreError::Duplicate(message.id.clone()));
+    }
+    check_stored(message.time)?;
+    // STORE-011: a complete instance accepts no message.
+    if row.completed {
+        return Err(StoreError::Completed(id));
     }
     let deployed = processes.get(tx, row.process)?;
     let (net, schema) = (&*deployed.net, &deployed.description().schema);

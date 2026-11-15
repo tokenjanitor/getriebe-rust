@@ -171,7 +171,7 @@ fn a_withdraw_prepared_before_the_timer_token_is_computed_again() {
 }
 
 // EXEC-006, STORE-012: while a message waits, the next one of its name is refused, and so is a duplicate; once `pay`
-// has consumed it and the instance has completed, every message is refused.
+// has consumed it and the instance has completed, every new message is refused.
 #[test]
 fn a_waiting_message_keeps_the_next_one_out_until_it_is_consumed() {
     let mut h = harness();
@@ -235,12 +235,12 @@ fn engine(
     (engine, rx, two, stuck)
 }
 
-// STORE-012, EXEC-006, DATA-007, CONC-009, FIRE-012, TIME-001, TIME-003, TRANS-007: `Engine::message` answers accepted,
+// STORE-012, EXEC-006, DATA-007, CONC-009, FIRE-012, TIME-001, TIME-003: `Engine::message` answers accepted,
 // already accepted, or rejected with the reason. An accepted message wakes its instance, which fires `pay` without any
 // other hint (there is no periodic scan); `pay` withdraws the timer place and so closes both timers of the instance,
 // and the timer service passes over them when the clock reaches their deadline: no timer token, no refusal told. A
-// message sent again after it got through is already accepted, also once it has been consumed; after the completion
-// every message is rejected. The token carries the time of the clock.
+// message sent again after it got through is already accepted, also once it has been consumed and after the
+// completion, which rejects every new message. The token carries the time of the clock.
 #[test]
 fn the_engine_tells_what_became_of_a_message() {
     let scratch = Scratch::new("the_engine_tells_what_became_of_a_message");
@@ -286,10 +286,7 @@ fn the_engine_tells_what_became_of_a_message() {
         message(G_NAME, "m3", amount(5)),
         Delivery::Rejected(Rejection::Complete)
     );
-    assert_eq!(
-        message(G_NAME, "m1", amount(3)),
-        Delivery::Rejected(Rejection::Complete)
-    );
+    assert_eq!(message(G_NAME, "m1", amount(3)), Delivery::AlreadyAccepted);
 
     // A message waits where no gateway takes it, and keeps the next one out.
     let other = engine.create(stuck, Data::new()).unwrap();

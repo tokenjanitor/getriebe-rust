@@ -128,21 +128,25 @@ fn refused_as<T: std::fmt::Debug>(r: Result<T, StoreError>, why: &str) {
 /// else the next write of an open entry: the timer token, or the lease and the result of the effect, the effect first
 /// in case 2. Every step is one committed write; on the way, the policy tries writes the store must refuse: the
 /// message again (`Duplicate`), a second one while it waits (`MessageWaiting`), the timer token or a lease of an entry
-/// that a firing has withdrawn (`EntryClosed`), and a message to the complete instance (`Completed`). Returns false
-/// when nothing is left to do.
+/// that a firing has withdrawn (`EntryClosed`), and a message to the complete instance (`Completed`, or `Duplicate`
+/// for the one it accepted). Returns false when nothing is left to do.
 fn gateway_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
     let instance = store.load(id)?;
     let start = instance.marking.start_time();
     let message = gateway::paid(&format!("m{id}"), start + 5, id as i64);
-    if instance.completed {
-        refused_as(store.message(id, &message), "Completed");
-        return Ok(false);
-    }
     let held = |p: usize| instance.marking.token_slice().iter().any(|k| k.place == p);
     let sent = store
         .journal(id)?
         .iter()
         .any(|r| matches!(r, Record::Message { .. }));
+    if instance.completed {
+        let late = gateway::paid(&format!("late{id}"), start + 9, 0);
+        refused_as(store.message(id, &late), "Completed");
+        if sent {
+            refused_as(store.message(id, &message), "Duplicate");
+        }
+        return Ok(false);
+    }
     let due = match id % 4 {
         0 => held(gateway::START),
         1 => held(gateway::DONE),

@@ -26,9 +26,9 @@ workflow layer become guards on transitions, which are evaluated on the instance
   expression reads an unset variable) or its writes fail the check, the firing does not take place, the shell reports
   the error, and it does not try that firing again until the instance changes or the engine restarts.
 - **DATA-004** The journal record of a firing, of an accepted result or of an accepted message, and the creation of an
-  instance, hold the values they wrote, unset writes included. Replaying the journal of an instance yields its live
-  instance data together with its marking (FIRE-004); replay applies the recorded writes and never calls a data
-  function or evaluates a guard.
+  instance, hold the values they wrote, unset writes included; that of a message start also the id of the message.
+  Replaying the journal of an instance yields its live instance data together with its marking (FIRE-004); replay
+  applies the recorded writes and never calls a data function or evaluates a guard.
 - **DATA-005** A transition may carry a guard, an expression of type `bool` (DATA-006) over the instance data. It is
   evaluated on the data at the version that the firing checks, like a data function. A guard that reads an unset
   variable cannot be evaluated: the transition is not enabled (EXEC-003), the shell reports the error, and it does
@@ -40,5 +40,8 @@ workflow layer become guards on transitions, which are evaluated on the instance
   evaluate both sides, so the outcome does not depend on the order of the operands.
 - **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its
   message name declares (the `out=` list of the catch nodes, message boundary events and message starts of that name,
-  which must agree), the start only declared variables; both are checked like any write (DATA-002). A message or a start
-  whose values fail the check is rejected with the reason, and nothing changes.
+  which must agree), the start only declared variables; both are checked like any write (DATA-002). A message from
+  another instance carries a copy of the variables of the sender's `in` list, taken after the writes of the firing
+  (FIRE-010); a variable that the receiver does not declare with that type fails the check. A message start writes,
+  besides its values, the correlation variable of the new instance from the key of the message (LANG-016). A message
+  or a start whose values fail the check is rejected with the reason, and nothing changes.

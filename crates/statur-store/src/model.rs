@@ -402,7 +402,6 @@ impl Store for ModelStore {
     }
 
     fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
-        storable(message.time)?;
         let e = self.instance(id)?;
         let mut state = e.state.clone();
         let messaged = state.message(

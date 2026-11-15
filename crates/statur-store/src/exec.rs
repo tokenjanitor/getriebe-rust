@@ -789,10 +789,11 @@ impl State {
     /// The message step (EXEC-006, STORE-012): writes a token with the time of `message` into the message place of its
     /// name (NET-009), writes its values (DATA-007) and remembers its id. A message never completes an instance: it
     /// adds a token and enables no step that completes by itself (FIRE-008). The schema of `description` checks the
-    /// values, and a value of a variable that the message name does not write fails with `NotMessage`.
+    /// values, and a value of a variable that the message name does not write fails with `NotMessage`. A message whose
+    /// id was accepted before is no step, whatever else is the case, also on a complete instance.
     ///
-    /// Refuses, in this order: `OutOfRange` if the time is above `MAX_STORED`; `Complete`; `Duplicate` if the id has
-    /// been accepted; `NoMessagePlace`; `MessageWaiting` if the place holds a token; `Malformed`; `WrongNet` or
+    /// Refuses, in this order: `Duplicate` if the id has been accepted; `OutOfRange` if the time is above `MAX_STORED`;
+    /// `Complete`; `NoMessagePlace`; `MessageWaiting` if the place holds a token; `Malformed`; `WrongNet` or
     /// `IdsExhausted` from the net core; `OutOfRange` if the new id or the new position is above `MAX_STORED`; `Data`
     /// if the values fail the check (DATA-002, DATA-007).
     pub fn message(
@@ -802,12 +803,12 @@ impl State {
         inbox: &Inbox,
         message: &Message,
     ) -> Result<Messaged, Refusal> {
+        if self.messages.contains(&message.id) {
+            return Err(Refusal::Duplicate(message.id.clone()));
+        }
         bound(message.time)?;
         if self.complete {
             return Err(Refusal::Complete(self.instance));
-        }
-        if self.messages.contains(&message.id) {
-            return Err(Refusal::Duplicate(message.id.clone()));
         }
         let (place, writes) = Self::message_place(inbox, &message.name)?;
         if self.tokens.iter().any(|k| k.place == place) {

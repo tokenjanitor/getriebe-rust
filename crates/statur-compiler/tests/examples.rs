@@ -10,7 +10,11 @@ use statur_compiler::{Code, Source, check, check_graphs, parse};
 
 /// Drafts that use constructs the compiler does not translate yet. They stay out of the bundle of the example files;
 /// `drafts_wait_for_their_constructs` shows that `E-NOT-YET` is all that the checks have against them.
-const DRAFTS: &[&str] = &["main/timeout-cancel.statur"];
+const DRAFTS: &[&str] = &[
+    "intro/ordering.statur",
+    "intro/payment.statur",
+    "main/timeout-cancel.statur",
+];
 
 fn examples() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -119,7 +123,7 @@ fn checks_work_on_graphs() {
     assert_eq!(check_graphs(std::slice::from_ref(&p)), []);
     p.body.edges.clear();
     let codes: Vec<Code> = check_graphs(&[p]).iter().map(|d| d.code).collect();
-    assert_eq!(codes, [Code::FlowDangling]);
+    assert_eq!(codes, [Code::FlowDangling, Code::FlowOrphan]);
 }
 
 // LANG-010
@@ -141,6 +145,7 @@ data amount: int
 data name: text
 data kind: enum(small, large) control
 data raw: bytes
+data cid: int correlation
 data items: list(list(text))
 effects attempts=4 lease=PT90S
 
@@ -158,7 +163,8 @@ or o
 eventgw w
 catch ct timer "P2W"
 catch cm "Paid" message "payment" [out=amount]
-throw th message "notice" [in=amount]
+throw th message "notice" [to=other key=cid in=amount attempts=2 retry=PT5S]
+send sm "Ask" message "ask" [to=other key=cid]
 boundary bt timer "PT30M" on u [nonint]
 boundary be error "failed" on sv
 call c "Call" [process=other in=amount out=name multi=parallel count=3]
@@ -175,7 +181,7 @@ subprocess handler "Handler" event
   start hs error "failed" [nonint]
   end he error
   hs -> he
-end e1 message "done"
+end e1 message "done" [to=other key=cid in=amount]
 end e2
 
 s -> u -> x
@@ -192,9 +198,14 @@ sv -> a -> e2
 fn staturc_checks_files() {
     let bin = env!("CARGO_BIN_EXE_staturc");
     let intro = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/intro");
+    // The drafts of constructs that are not translated yet are checked by `drafts_wait_for_their_constructs`.
     let mut files: Vec<PathBuf> = std::fs::read_dir(&intro)
         .unwrap()
         .map(|e| e.unwrap().path())
+        .filter(|p| {
+            !DRAFTS
+                .contains(&format!("intro/{}", p.file_name().unwrap().to_string_lossy()).as_str())
+        })
         .collect();
     files.sort();
     let ok = Command::new(bin)

@@ -84,11 +84,12 @@ fn state_of(store: &mut dyn Store, entry: OutboxId) -> EntryState {
     outbox.iter().find(|e| e.id == entry).unwrap().state
 }
 
-// STORE-012, EXEC-006, DATA-007, DATA-004, TIME-003, TRANS-007: a message is accepted into the message place of its
-// name with the time it carries and its values, journaled with its name and id, and the version grows; it is refused,
-// changing nothing, for an unknown instance, a time above the range of the store, an id accepted before (whatever its
-// name), an unknown name, a place that holds a message (at most one waits), and values its name does not write or of
-// the wrong type. After the waiting message has been consumed, the next one of the name is accepted.
+// STORE-012, EXEC-006, DATA-007, DATA-004, TIME-003: a message is accepted into the message place of its name with
+// the time it carries and its values, journaled with its name and id, and the version grows; it is refused, changing
+// nothing, for an unknown instance, an id accepted before (whatever its name and its time, before anything else), a
+// time above the range of the store, an unknown name, a place that holds a message (at most one waits), and values its
+// name does not write or of the wrong type. After the waiting message has been consumed, the next one of the name is
+// accepted.
 #[test]
 fn a_message_is_accepted_once_and_waits_alone() {
     both("a_message_is_accepted_once_and_waits_alone", |store| {
@@ -113,6 +114,7 @@ fn a_message_is_accepted_once_and_waits_alone() {
 
         let before = (store.load(id).unwrap(), store.journal(id).unwrap());
         let refusals: Vec<(Message, &str)> = vec![
+            (gateway::paid("m1", u64::MAX, 1), "Duplicate"),
             (gateway::paid("m2", u64::MAX, 1), "OutOfRange"),
             (gateway::paid("m1", T0 + 6, 8), "Duplicate"),
             (
@@ -262,8 +264,8 @@ fn a_withdraw_removes_tokens_that_answered_before() {
 
 // FIRE-008, EXEC-007, STORE-011, STORE-012: after `late`, which resets the result and failure places but not the
 // message place, a message is still accepted and waits; the firing of `end` completes the instance with the message
-// left in its place, kept in the marking and the journal. A complete instance refuses every message, also one whose id
-// it accepted (complete comes before duplicate).
+// left in its place, kept in the marking and the journal. A complete instance refuses every new message; the id of the
+// one it accepted is answered as accepted before (STORE-012).
 #[test]
 fn completion_leaves_an_unconsumed_message_and_refuses_later_ones() {
     both(
@@ -289,12 +291,15 @@ fn completion_leaves_an_unconsumed_message_and_refuses_later_ones() {
                 0
             );
             assert_eq!(store.journal(id).unwrap().last(), Some(&Record::Complete));
-            for m in ["late", "next"] {
-                assert!(matches!(
-                    store.message(id, &gateway::paid(m, T0 + 70, 2)),
-                    Err(StoreError::Completed(i)) if i == id
-                ));
-            }
+            assert!(matches!(
+                store.message(id, &gateway::paid("next", T0 + 70, 2)),
+                Err(StoreError::Completed(i)) if i == id
+            ));
+            // The id of the message it accepted is answered as accepted before, also now.
+            assert!(matches!(
+                store.message(id, &gateway::paid("late", T0 + 70, 2)),
+                Err(StoreError::Duplicate(m)) if m == "late"
+            ));
         },
     );
 }

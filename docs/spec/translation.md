@@ -18,16 +18,20 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
 
 ## Schemes
 
-- **TRANS-008** Every edge of the model is a place of the net. A process and every block have exactly one start node;
-  the initial marking holds one token in the place of every edge that leaves the start node of the process, so
-  several such edges start parallel branches. A none end node is one transition per incoming edge that consumes its
-  token and produces nothing. Every node except an end node has an outgoing edge.
-- **TRANS-009** A task is an effect. A start transition consumes the token of an incoming edge (one start transition per
-  incoming edge, so several incoming edges merge), produces a token in a busy place and requests the effect, with a
-  result place and a failure place of its own. A completion transition consumes the busy token and the result token and
-  produces a token on every outgoing edge. The handler, input variables, result variables, attempt limit and lease
-  duration come from the attributes of the task and the defaults of LANG-009. A task with boundary events does more at
-  its start and at its completion (TRANS-017).
+- **TRANS-008** Every edge of the model is a place of the net, except an edge that leaves an event-based gateway
+  (TRANS-014). A process and every block have exactly one start node, which no edge enters; the initial marking holds
+  one token in the place of every edge that leaves the start node of the process, so several such edges start parallel
+  branches. A none end node is one transition per incoming edge that consumes its token and produces nothing. Every node
+  has incoming and outgoing edges, with the exceptions that LANG-012 states (start and end nodes among them). Where a
+  scheme below produces the outgoing token of a node, it produces a token on every outgoing edge, so several outgoing
+  edges split in parallel, as for a task.
+- **TRANS-009** A task other than a `receive` task and a `send` task with a message (TRANS-007) is an effect. A start
+  transition consumes the token of an incoming edge (one start transition per incoming edge, so several incoming edges
+  merge), produces a token in a busy place and requests the effect, with a result place and a failure place of its
+  own. A completion transition consumes the busy token and the result token and produces a token on every outgoing
+  edge. The handler, input variables, result variables, attempt limit and lease duration come from the attributes of
+  the task and the defaults of LANG-009. A task with boundary events does more at its start and at its completion
+  (TRANS-017).
 - **TRANS-010** A failure token of a task for which no catcher exists (TRANS-021) stays in its failure place, together
   with the busy token. The instance then does not complete, and the engine reports it as stuck on a failed effect.
 - **TRANS-003** An exclusive split is one transition per outgoing edge, all consuming the token of the incoming edge.
@@ -43,31 +47,33 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   has exactly one outgoing edge; it runs, and then its token goes back to the node while the condition holds and to the
   outgoing edge otherwise, as an exclusive split after the node. The condition is tested after each run, as for a BPMN
   standard loop with `testBefore` false.
-- **TRANS-013** An intermediate timer catch is a transition that consumes the incoming token, produces a token in a
-  waiting place and requests a timer into a timer place of its own, and a transition that consumes the waiting token
-  and the timer token. An intermediate message catch and a receive task are one transition that consumes the incoming
-  token and a token of the message place. A process has one message place per message name.
-- **TRANS-014** An event-based gateway is a transition that consumes the incoming token, produces a token in a gateway
-  place and requests the timers of all timer catches that follow it. Each following catch is one transition that
-  consumes the gateway token and a token of its own inbox place, produces the outgoing token of the catch and
-  withdraws the timer places of all other timer catches of the gateway (NET-010). So the first event wins, and no
-  timer of the other branches is left open or leaves a token behind. Messages are not withdrawn; they wait in their
-  place (EXEC-006, EXEC-007). An event-based gateway holds at most one token at a time, since its timer places are
-  shared by all tokens that reach it; LANG-012 rejects a gateway that could hold two.
-- **TRANS-015** An embedded sub-process is translated in place: an entry transition consumes the token of its incoming
-  edge and produces a token on every edge that leaves the start node of its block, and each end node of the block is a
-  transition that consumes the token of its incoming edge and produces the token of the outgoing edge of the
-  sub-process. A run of the block therefore reaches exactly one end node with exactly one token, which LANG-012 checks.
-  The sub-process reads and writes the instance data of its parent. A sub-process is a scope (TRANS-005); with boundary
-  events or event sub-processes its entry and its ends do more (TRANS-018, TRANS-022).
+- **TRANS-013** An intermediate timer catch is a transition per incoming edge that consumes the incoming token, produces
+  a token in a waiting place and requests a timer into a timer place of its own, and a transition that consumes the
+  waiting token and the timer token and produces the outgoing token. An intermediate message catch and a receive task
+  are a transition per incoming edge that consumes the incoming token and a token of the message place and produces the
+  outgoing token. A process has one message place per message name that some catch uses.
+- **TRANS-014** An event-based gateway is a transition per incoming edge that consumes the incoming token, produces a
+  token in a gateway place and requests the timers of all timer catches that follow it. The gateway place stands for the
+  edges from the gateway to its catches, and no other edge enters such a catch. Each following catch is one transition
+  that consumes the gateway token and a token of its own inbox place, produces the outgoing token of the catch and
+  withdraws the timer places of all other timer catches of the gateway (NET-010). So the first event wins, and no timer
+  of the other branches is left open or leaves a token behind. Messages are not withdrawn; they wait in their place
+  (EXEC-006, EXEC-007). An event-based gateway holds at most one token at a time, since its timer places are shared by
+  all tokens that reach it; LANG-012 rejects a gateway that could hold two.
+- **TRANS-015** An embedded sub-process is translated in place: an entry transition per incoming edge consumes its token
+  and produces a token on every edge that leaves the start node of its block, and each end node of the block is a
+  transition per incoming edge that consumes its token and produces the outgoing token of the sub-process. A run of the
+  block therefore reaches exactly one end node with exactly one token, which LANG-012 checks. The sub-process reads and
+  writes the instance data of its parent. A sub-process is a scope (TRANS-005); with boundary events or event
+  sub-processes its entry and its ends do more (TRANS-018, TRANS-022).
 - **TRANS-016** A call activity is translated inline, like an embedded sub-process whose block is the called process
   from the same bundle: its places, transitions and variables are named under the id of the call node (for example
-  `invoice.total`). The entry transition consumes the incoming token, unsets every variable of the called process,
-  copies the `in` variables into it and starts the called net; each end node of the called process produces a token in
-  an exit place, and the exit transition consumes it, copies the `out` variables back (DATA-003) and produces the
-  outgoing token. Message names of the called process are named the same way (`invoice.reminder`), and a message to the
-  instance uses that name; handler names are kept as they are. A call activity is a scope like a sub-process
-  (TRANS-005), and its exit place belongs to its place set.
+  `invoice.total`). The entry transition (one per incoming edge) consumes the incoming token, unsets every variable of
+  the called process, copies the `in` variables into it and starts the called net; each end node of the called process
+  produces a token in an exit place, and the exit transition consumes it, copies the `out` variables back (DATA-003) and
+  produces the outgoing token. Message names of the called process are named the same way (`invoice.reminder`), and a
+  message to the instance uses that name; handler names are kept as they are. A call activity is a scope like a
+  sub-process (TRANS-005), and its exit place belongs to its place set.
 
 ## Cancellation, boundary events and errors
 
@@ -181,12 +187,48 @@ LANG-012 rejects a host that could hold two.
   a catch does (TRANS-013), while their host or scope is alive; a message that arrived before the host started triggers
   them as soon as it is alive.
 
+## Messages between instances
+
+A message is sent from one process instance to another that a *correlation key* picks: the receiver is a process, named
+in the model of the sender, and a key value that identifies one instance of it (LANG-016, LANG-017). The sender does not
+wait; the engine delivers the message in order per stream and tells the sender nothing (CONC-006, CONC-007).
+
+- **TRANS-007** A message is sent by a `throw` event, by a `send` task with a message, or by a message end node. The
+  three differ only in what the token does afterwards. Each is one transition (an end node one per incoming edge, as
+  in TRANS-008) that consumes the token of the incoming edge, produces the token on the outgoing edge (an end node
+  produces none) and carries one message request (NET-012). The description names for the request the target process
+  (`to`), the key variable (`key`), the message name, the input variables (`in`), and the attempt limit and the retry
+  delay, which the compiler takes from the attributes, else from its defaults of 5 attempts and PT10S (LANG-017). The
+  firing creates the message entry (STORE-015) with the key value and the values read after the writes of the firing
+  (FIRE-010); a variable of `key` or `in` that is unset makes the data function fail, and the firing does not take
+  place (DATA-003). Sending takes no time and waits for nothing: the token goes on at once, and the model learns
+  nothing about the message, whether it arrived or not. Only the completion of the instance waits until the entry is
+  closed (FIRE-008). A message that has been sent is not recalled by a cancel (TRANS-005, FIRE-012). A reply is a
+  message the other way round, which the first instance awaits with a catch, or with an event-based gateway that also
+  has a timer (TRANS-014).
+
+- **TRANS-024** A `start` node with a message trigger is the message start of its process. It is the ordinary start
+  node (TRANS-008): the initial marking is the same and the node has no transition of its own. The trigger adds a way
+  to start the process: a message from another instance to this process with the name of the start, whose key picks no
+  instance, creates one (STORE-016) from the newest version of the process, if that has this message start, with the
+  values of the message written into the variables of the `out` list of the start (DATA-007) and its key as the value
+  of the correlation variable (EXEC-008). A message from outside is addressed to an instance and creates none; the
+  outside way to start a process is the start with data (TRANS-002), which names the key too. A process with a message
+  start declares a correlation variable (LANG-018). A key value is used once, and a second message with this name and
+  a key that is used already finds the instance: if it has the id of the first message, it is a duplicate and is
+  delivered; any other is rejected as undeliverable with the reason `key_used` (STORE-016), also after the instance
+  has completed. The name of a message start is no name of a catch of the same process (LANG-018), so the start has no
+  message place. A process that other processes call (TRANS-016) keeps its message start and its correlation variable
+  for starts of its own; inside a call the trigger is ignored and the correlation variable is an ordinary variable
+  under the name of the call node.
+
+Names of messages that a called process sends (`message "name"` at a throw, send or end node) are those of the receiver
+and stay as they are; names that a called process receives are named under its call node (TRANS-016).
+
 ## Later constructs
 
-Constructs of later milestones (inclusive gateway, multi-instance with the `list` type, partial join, throw events,
-message start and message end) are rejected by the compiler for now (LANG-011). The following apply when they arrive.
+Constructs of later milestones (inclusive gateway, multi-instance with the `list` type, partial join) are rejected by
+the compiler for now (LANG-011). The following applies when they arrive.
 
 - **TRANS-004** An inclusive join is translated only in acyclic blocks, by dead-path elimination. Otherwise translation
   fails with a compile error.
-- **TRANS-007** A message to an unknown process instance is rejected at the boundary. A message start event creates the
-  instance. Message ids are kept at least until the instance ends.

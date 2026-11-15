@@ -4,11 +4,12 @@ Example process models live here as files in the text notation (see [the notatio
 They are compiled, and verified where possible, in CI. The documentation shows excerpts of these files and diagrams
 generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
-The introductory examples in `intro/` and the main examples in `main/` pass the checks of the compiler (`staturc check
-examples/intro/*.statur`, and a test in every gate); they cannot run yet, since the translation into nets is still
-missing. Until it is there, a test runs a main example as a net written by hand in Rust. The second main example needs
-boundary events and the cancel of a scope: the compiler reads it, and rejects it with `E-NOT-YET` until they are
-translated.
+The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
+the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
+them. The examples cannot run yet, since the translation into nets is still missing; until it is there, a test runs a
+main example as a net written by hand in Rust. The drafts are the second main example, which needs boundary events and
+the cancel of a scope, and the collaboration of an order and its payment in `intro/`, which needs messages between
+instances and has two files, `ordering.statur` and `payment.statur`.
 
 Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
 same order-handling setting as the introductory ones. The first is here; the second and the fourth are drafted.
@@ -186,6 +187,51 @@ flowchart LR
     n_again ==>|"default"| n_cancelled
     classDef end_event stroke-width:4px
     class n_ok,n_cancelled end_event
+```
+<!-- end diagram -->
+
+### Collaboration
+
+[intro/ordering.statur](intro/ordering.statur) and [intro/payment.statur](intro/payment.statur): an order asks the
+process `payment` to charge it, and waits up to 14 days for the answer. The order number is the correlation key of both
+processes. The request, a message with the key, starts an instance of the payment process (a message start); the payment
+answers with a message to the order that has the same key. The order sends and goes on, and it ends as dropped if the
+deadline comes first; an answer that arrives after the order has completed stays as an undeliverable message, visible
+in its entry. A draft: the claim, the test and the status come with the example.
+
+<!-- diagram: intro/ordering.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    n_ask("Ask for payment (send message payment_request)")
+    n_wait{{"Payment or deadline"}}
+    n_paid((("Payment done (message payment_done)")))
+    n_late((("Deadline (timer P14D)")))
+    n_ship("Ship order (service)")
+    n_shipped(("Order shipped"))
+    n_dropped(("Order dropped"))
+    n_placed --> n_ask
+    n_ask --> n_wait
+    n_wait --> n_paid
+    n_paid --> n_ship
+    n_ship --> n_shipped
+    n_wait --> n_late
+    n_late --> n_dropped
+    classDef end_event stroke-width:4px
+    class n_shipped,n_dropped end_event
+```
+<!-- end diagram -->
+
+<!-- diagram: intro/payment.statur -->
+```mermaid
+flowchart LR
+    n_requested(("Payment requested (message payment_request)"))
+    n_charge("Charge the order (service)")
+    n_done(("Payment done (message payment_done)"))
+    n_requested --> n_charge
+    n_charge --> n_done
+    classDef end_event stroke-width:4px
+    class n_done end_event
 ```
 <!-- end diagram -->
 
