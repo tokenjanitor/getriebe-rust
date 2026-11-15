@@ -117,9 +117,9 @@ the server crate keeps the libraries as light as ADR 0007 wants them.
 - The protocol model and the model-based tests need the pull mode added, and a person as an actor of the environment, so
   that an open `user_task` entry does not break the assumption that every open entry resolves. Whether the model can
   express a lease that is written only when a handler asks is not yet checked.
-- Closing an open entry without an answering token, which cancelling a scope or ending an instance needs, does not exist
-  today (STORE-010 closes only together with a token). It is decided with the cancellation of M5; until then neither a
-  user task nor an effect can be withdrawn, and ending an instance from the server waits for it.
+- Closing an open entry without an answering token is the reset of a firing (FIRE-012). An entry that no firing resets,
+  as an administrator ending an instance from the server would need, does not exist yet (STORE-010 closes only together
+  with a token or a reset); the server adds it for user tasks and effects when it needs it.
 - The API is a surface that user interfaces and handlers depend on; its queries must stay stable once a first client
   exists. A remote handler must be idempotent on the effect id, as an in-process handler must be, and a long effect needs
   a long lease, so a crash is noticed late.

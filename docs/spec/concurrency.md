@@ -34,14 +34,13 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
   is no longer open: the shell hands out no attempt for it after it has seen the closing, and an attempt whose lease
   committed before the closing may still be handed out once. Closing and hand-out are not one transaction, so the
   handler can get one call for an entry that is closed by then, and the shell cannot recall a call that runs.
-
 - **CONC-011** Two enabled transitions compete when some place holds too few tokens for both: whichever fires first
-  disables the other (the completion of a task and a boundary event on its busy token, a timer and a message at an event-based gateway, the
-  end of a scope and an event sub-process that handles it). The specification allows either outcome, and every
-  property holds for both (CONC-003). The version check (STORE-003) settles only concurrent writers, not which of the
-  two transitions the scheduler picks. What the other one asked for does not stay behind: the firing takes back its
-  requests (TRANS-014, FIRE-012), and a late answer to a closed entry is rejected (STORE-010), so a result that arrives
-  after its task was cancelled changes nothing.
+  disables the other (the completion of a task and a boundary event on its busy token, a timer and a message at an
+  event-based gateway, the end of a scope and an event sub-process that handles it). The specification allows either
+  outcome, and every property holds for both (CONC-003). The version check (STORE-003) settles only concurrent writers,
+  not which of the two transitions the scheduler picks. What the other one asked for does not stay behind: the firing
+  takes back its requests (TRANS-014, FIRE-012), and a late answer to a closed entry is rejected (STORE-010), so a
+  result that arrives after its task was cancelled changes nothing.
 
 ## Time
 

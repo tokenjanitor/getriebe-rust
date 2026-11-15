@@ -63,14 +63,19 @@ check with their steps in the reference stepper.
 - **A message after a cancel.** A cancel leaves the message places alone (TRANS-023): a message that waits there stays
   for a later catch, and one that arrives after the cancel is accepted and waits (it never keeps the instance from
   completing). A message boundary event or a message start of an event sub-process consumes a message that arrived
-  before its host started, as soon as the host runs; BPMN catches only what arrives while the host runs.
+  before its host started, as soon as the host runs.
 - **Terminate.** A terminate end event ends the nearest enclosing scope (a sub-process, an event sub-process, a called
   process) and the flow continues behind it; only at the top level of a process does it end the instance. It does not
   recall running effects.
-- **Event sub-processes.** A non-interrupting event sub-process, like a non-interrupting boundary event, triggers at most
-  once per run of its scope or host (TRANS-019); BPMN has no such limit. An event sub-process at the top level of a
-  process is not supported yet, and a scope with an event sub-process ends only after every handler that started has
-  ended. An error thrown inside an event sub-process is not caught by the event sub-processes of its own scope.
+- **Event sub-processes.** A non-interrupting event sub-process, like a non-interrupting boundary event, triggers at
+  most once per run of its scope or host (TRANS-019); a later occurrence is not handled. An event sub-process at the
+  top level of a process is not supported yet, and a scope with an event sub-process ends only after every handler
+  that started has ended. An error thrown inside an event sub-process is not caught by the event sub-processes of its
+  own scope.
+- **Failures as errors.** The failure of a task after its last attempt is caught by a catch-all (an error boundary event
+  or an error event sub-process without code), which BPMN does not define for a technical failure (TRANS-021).
+- **Boundary events at a receive task.** A receive task has no state that a boundary event could attach to, so a
+  boundary event at one is rejected; an event-based gateway with a timer catch does the same job.
 
 ## Dropped
 

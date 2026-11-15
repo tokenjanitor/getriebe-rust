@@ -142,6 +142,20 @@ A firing that resets the place set of one scope: every token inside the scope go
 answer into it. It is the only form of cancelling a scope in the core; withdraw only takes back requests.
 _Avoid_: Abort, kill
 
+**Active place**:
+The place of a scope whose token says that the scope runs. Its entry puts the token there and every ordinary end takes
+it away; whatever reacts to something from outside the scope (a boundary event, an event sub-process) consumes it, so
+it can fire only while the scope runs.
+
+**Armed token, done token**:
+The two tokens of a non-interrupting trigger. The start of its host or scope puts the armed token; the trigger
+consumes it, which is why it fires at most once per run; the done token marks that it has fired (and, for an event
+sub-process, that its handler has ended). The end of the run takes one of the two away.
+
+**Settle**:
+What every end of a run of a host does besides ending it: withdraw the timers of the host's boundary events and take
+away the armed or done tokens of its non-interrupting boundary events.
+
 **Host**:
 The task, sub-process or call activity that a boundary event is attached to.
 
@@ -156,7 +170,8 @@ A boundary event or event sub-process for errors. It is found by the walk outwar
 from the task that fails, innermost level first. A catcher with the thrown code comes before the catch-all of its level.
 
 **Catch-all**:
-A catcher without a code: it catches every error and, as the only catcher that does, the failure of a task.
+A catcher without a code: it catches every error whose code no other catcher of its level names and, as the only catcher
+that does, the failure of a task.
 
 **Event sub-process**:
 A block inside a sub-process that starts on a timer, a message or an error while the sub-process runs. Interrupting, it

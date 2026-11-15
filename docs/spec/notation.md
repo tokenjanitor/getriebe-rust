@@ -143,8 +143,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-012** Independently of the model check, which a caller may skip, the compiler approximates on the graph that
   tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017, TRANS-018). A node with
   several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any
-  other node) produces a token on each of them and opens parallel branches. Every path from such a node to an end node
-  of a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
+  other node) produces a token on each of them and opens parallel branches; so does a node with a non-interrupting
+  boundary event, whose edge leaves next to the edges of the node itself. Every path from such a node to an end node of
+  a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
   gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
   sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
   every node except an end node and an event sub-process has an outgoing edge, and a node with `loop` has exactly one
@@ -185,7 +186,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
 | `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
-| `E-MSG-OUT` | catch nodes of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
+| `E-MSG-OUT` | catch nodes, message boundary events and message starts of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
 | `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
 | `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task (not `receive`), sub-process or call activity | LANG-013 |
@@ -205,9 +206,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
 
 `E-OR-CYCLE` and `E-JOIN-WAIT` belong to constructs of later milestones; `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`,
-`E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary events, event sub-processes and error ends.
-They are reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A model may
-produce several diagnostics in one run.
+`E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary events, event sub-processes and error
+ends. They are reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A
+model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or

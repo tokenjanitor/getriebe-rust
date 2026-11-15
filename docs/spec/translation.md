@@ -24,10 +24,10 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   token and produces nothing. Every node except an end node has an outgoing edge.
 - **TRANS-009** A task is an effect. A start transition consumes the token of an incoming edge (one start transition per
   incoming edge, so several incoming edges merge), produces a token in a busy place and requests the effect, with a
-  result place and a failure place of its own. A completion transition consumes the busy token and the result token
-  and produces a token on every outgoing edge. The handler, input variables, result variables, attempt limit and lease
-  duration come from the attributes of the task and the defaults of LANG-009. A task with boundary events does more at its
-  start and at its completion (TRANS-017).
+  result place and a failure place of its own. A completion transition consumes the busy token and the result token and
+  produces a token on every outgoing edge. The handler, input variables, result variables, attempt limit and lease
+  duration come from the attributes of the task and the defaults of LANG-009. A task with boundary events does more at
+  its start and at its completion (TRANS-017).
 - **TRANS-010** A failure token of a task for which no catcher exists (TRANS-021) stays in its failure place, together
   with the busy token. The instance then does not complete, and the engine reports it as stuck on a failed effect.
 - **TRANS-003** An exclusive split is one transition per outgoing edge, all consuming the token of the incoming edge.
@@ -57,16 +57,16 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
 - **TRANS-015** An embedded sub-process is translated in place: an entry transition consumes the token of its incoming
   edge and produces a token on every edge that leaves the start node of its block, and each end node of the block is a
   transition that consumes the token of its incoming edge and produces the token of the outgoing edge of the
-  sub-process. A run of the block therefore reaches exactly one end node with exactly one token, which LANG-012
-  checks. The sub-process reads and writes the instance data of its parent. A sub-process is a scope (TRANS-005); with boundary
+  sub-process. A run of the block therefore reaches exactly one end node with exactly one token, which LANG-012 checks.
+  The sub-process reads and writes the instance data of its parent. A sub-process is a scope (TRANS-005); with boundary
   events or event sub-processes its entry and its ends do more (TRANS-018, TRANS-022).
 - **TRANS-016** A call activity is translated inline, like an embedded sub-process whose block is the called process
   from the same bundle: its places, transitions and variables are named under the id of the call node (for example
   `invoice.total`). The entry transition consumes the incoming token, unsets every variable of the called process,
-  copies the `in` variables into it and starts the called net; each end node of the called process produces a token
-  in an exit place, and the exit transition consumes it, copies the `out` variables back (DATA-003) and produces the
-  outgoing token. Message names of the called process are named the same way (`invoice.reminder`), and a message to
-  the instance uses that name; handler names are kept as they are. A call activity is a scope like a sub-process
+  copies the `in` variables into it and starts the called net; each end node of the called process produces a token in
+  an exit place, and the exit transition consumes it, copies the `out` variables back (DATA-003) and produces the
+  outgoing token. Message names of the called process are named the same way (`invoice.reminder`), and a message to the
+  instance uses that name; handler names are kept as they are. A call activity is a scope like a sub-process
   (TRANS-005), and its exit place belongs to its place set.
 
 ## Cancellation, boundary events and errors
@@ -74,26 +74,29 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
 A *host* is the task, sub-process or call activity that a boundary event is attached to. It is *alive* while one token
 lies in its busy place (a task) or in its active place (a sub-process or call activity, TRANS-005). A *trigger* is what
 sets a boundary event, an event sub-process or an error catcher off: a timer token, a token of a message place, or an
-error or a failure. To *settle* a host is to withdraw the timer places of all its boundary events and to reset the
-places that hold the armed tokens of its non-interrupting boundary events (TRANS-019), so that nothing of them is left
-once the host has ended; every transition that ends a run of the host settles it. A host holds at most one token at
-a time, since its timer places and its armed and active places are shared by all tokens that reach it (as for an
-event-based gateway, TRANS-014); LANG-012 rejects a host that could hold two.
+error or a failure. A non-interrupting boundary event keeps two places of its own at its host, *armed* and *done*
+(TRANS-019). To *settle* a host is to withdraw the timer places of all its boundary events and to take away the armed or
+done token of each of its non-interrupting boundary events: at a task by consuming it, so that a boundary event at a
+task needs no reset of ordinary places, and at a sub-process or call activity by resetting those places. Every
+transition that ends a run of the host settles it. A host holds at most one token at a time, since its timer places and
+its armed, done and active places are shared by all tokens that reach it (as for an event-based gateway, TRANS-014);
+LANG-012 rejects a host that could hold two.
 
 - **TRANS-005** A scope is the block of an embedded sub-process, of an event sub-process or of the called process of a
   call activity (TRANS-015, TRANS-016, TRANS-022), or the process itself. The *place set* of a scope holds every place
-  that the translation creates for the nodes and edges inside its block: edge, busy, result, failure, timer, gateway,
-  active, armed and done places, with those of nested scopes and with the inbox places among them. It holds no message
-  place (TRANS-023), no place of an edge that enters or leaves the block, and no timer or armed place of a boundary
-  event of the node of the scope, which lie outside. The compiler computes the place set from the nodes of the block
-  when it translates the scope, so a construct that adds places inside a block adds them to the place sets of all
-  enclosing scopes. A scope has an *active place* if its node has a boundary event or its block has an event
-  sub-process: it holds one token while the scope runs, which the entry puts there and every ordinary end takes away,
-  and a transition that reacts to something from outside the block consumes it, so that it fires only while the scope
-  runs. *Scope cancel* is a transition that resets the place set of one scope (NET-010): in one firing it removes every
-  token in the scope, closes the open requests of the scope (FIRE-012) and leaves everything outside untouched, the
-  instance data included. It is the only way in which the core cancels a scope; the withdraw of single requests
-  (TRANS-014) stays for gateways, tasks and the settling of hosts.
+  that the translation creates for the nodes and edges inside its block: edge, busy, result, failure, timer, waiting
+  (TRANS-013), gateway, exit, active, armed and done places, with those of nested scopes, with the inbox places among
+  them, and with the scope's own active place. It holds no message place (TRANS-023), no place of an edge that enters or
+  leaves the block, and no timer, armed or done place of a boundary event of the node of the scope, which lie outside.
+  The compiler computes the place set from the nodes of the block when it translates the scope, so a construct that adds
+  places inside a block adds them to the place sets of all enclosing scopes. A scope has an *active place* if its node
+  has a boundary event or its block has an event sub-process: it holds one token while the scope runs, which the entry
+  puts there and every ordinary end takes away, and a transition that reacts to something from outside the block
+  consumes it, so that it fires only while the scope runs. *Scope cancel* is a transition that resets the place set of
+  one scope (NET-010): in one firing it removes every token in the scope, the active token included, closes the open
+  requests of the scope (FIRE-012) and leaves everything outside untouched, the instance data included. It is the only
+  way in which the core cancels a scope; the withdraw of single requests (TRANS-014) stays for gateways, tasks and the
+  settling of hosts.
 - **TRANS-017** A boundary event at a task needs no reset of ordinary places. The start transition of the task
   (TRANS-009) additionally requests a timer, into a timer place of its own, for every timer boundary event, and puts a
   token in the armed place of every non-interrupting boundary event (TRANS-019); the completion transition additionally
@@ -102,10 +105,11 @@ event-based gateway, TRANS-014); LANG-012 rejects a host that could hold two.
   of the event. The trigger is a token of its timer place (timer), a token of the message place of its name (message;
   the `out` variables are written as for a catch, DATA-007), or the failure token of the task (error without code,
   TRANS-021). A non-interrupting boundary event consumes the busy token, its armed token and its trigger, and produces
-  the busy token again and a token on its outgoing edge; the task goes on. An open effect entry of the task is closed
-  with the outcome `withdrawn` (FIRE-012) when a boundary event takes the task: a result that arrives after it is
-  rejected (STORE-010), and the task's effect may have happened all the same. The completion and the boundary event
-  compete for the busy token (CONC-011).
+  the busy token again, its done token and a token on its outgoing edge; the task goes on. When an interrupting boundary
+  event takes the task, an open effect entry of the task is closed with the outcome `withdrawn` (FIRE-012): a result
+  that arrives after it is rejected (STORE-010), and the task's effect may have happened all the same. The completion
+  and an interrupting boundary event compete for the busy token (CONC-011). A loop on the task, or a cycle back to it,
+  starts every run with new timers: a deadline counts per run.
 - **TRANS-018** A sub-process or call activity with boundary events has an active place (TRANS-005). Its entry
   transition (TRANS-015, TRANS-016) additionally puts a token in the active place, requests a timer for every timer
   boundary event of its node and puts a token in the armed place of every non-interrupting boundary event; every
@@ -113,31 +117,34 @@ event-based gateway, TRANS-014); LANG-012 rejects a host that could hold two.
   the active token and settles the node. An interrupting boundary event is one transition that consumes the active token
   and its trigger (as in TRANS-017), cancels the scope of its host (TRANS-005), settles the host and produces a token on
   the outgoing edge of the event. A non-interrupting boundary event consumes the active token, its armed token and its
-  trigger, and produces the active token again and a token on its outgoing edge; the scope goes on. After a cancel
-  nothing of the block is left: no token, no open request, no timer of a nested boundary event, no running handler of an
-  event sub-process. A cancelled call activity does not copy its `out` variables, and the variables of the called
-  process keep the values they have (the instance data are not touched, NET-010).
+  trigger, and produces the active token again, its done token and a token on its outgoing edge; the scope goes on.
+  After a cancel nothing of the block is left: no token, no open request, no timer of a nested boundary event, no
+  running handler of an event sub-process. A cancelled call activity does not copy its `out` variables, and the
+  variables of the called process keep the values they have (the instance data are not touched, NET-010).
 - **TRANS-019** A non-interrupting trigger fires at most once per run of its host or scope. The start of the run puts a
-  token in an armed place of its own, the trigger consumes it, and the end of the run takes a token that is left
-  (TRANS-017, TRANS-018) or, for an event sub-process, waits for the handler (TRANS-022). A trigger that must fire for
-  every occurrence, as a timer cycle or a message after message does, is not supported; a later occurrence stays where
-  it is (a message in its place, TRANS-023).
+  token in an armed place of its own, and the trigger consumes it. A non-interrupting boundary event then puts a token
+  in its done place; an event sub-process puts it there when its handler has ended (TRANS-022). Every end of the run
+  takes the armed or the done token of each such trigger away (settling, TRANS-017, TRANS-018), and for an event
+  sub-process it needs one of the two, so that it waits for a handler that is running (TRANS-022). A trigger that must
+  fire for every occurrence, as a timer cycle or a message after message does, is not supported; a later occurrence
+  stays where it is (a message in its place, TRANS-023).
 - **TRANS-020** A terminate end node is one transition per incoming edge. It consumes the token of its incoming edge and
   cancels the nearest enclosing scope (TRANS-005): it resets the place set of that scope, and the scope then ends as
   through an ordinary end, that is, the transition settles the node of the scope and produces a token on its outgoing
   edge. In an event sub-process it ends the handler as the end of the handler does (TRANS-022). In a called process it
-  ends the scope of the call activity. At the top level of a process the scope is the whole process: the transition
-  resets every place of the process except the message places and produces nothing, and the instance completes
-  (FIRE-008), since the reset closes the open requests. Terminate recalls nothing that has left the instance: an effect
-  that runs is not stopped (FIRE-012).
+  ends the scope of the call activity and, like a cancel, copies no `out` variables (TRANS-018). At the top level of a
+  process the scope is the whole process: the transition resets every place of the process except the message places and
+  produces nothing, and the instance completes (FIRE-008), since the reset closes the open requests. Terminate recalls
+  nothing that has left the instance: an effect that runs is not stopped (FIRE-012).
 - **TRANS-006** An error is thrown by an error end node (`end … error "code"`). Its catcher is resolved statically, by
-  walking outward from the node, innermost level first: the event sub-processes of the scope that holds the node, then
-  the boundary events of the node of that scope, then the event sub-processes of the next scope, and so on up to the
-  process. At a level the catcher is the error catcher with exactly the thrown code; if there is none, the catch-all of
-  that level, an error catcher without code. The first level that has a catcher decides, and translation fails if no
-  level has one (`E-ERROR-NOCATCH`). When the walk leaves the block of an event sub-process, it skips the event
-  sub-processes of the scope that the handler belongs to and goes on with the boundary events of the node of that scope.
-  The error end node is one transition. It consumes the token of its incoming edge and acts as the trigger of its
+  walking outward from the node through *levels*, innermost first: the event sub-processes of the scope that holds the
+  node (one level), then the boundary events of the node of that scope, if it has one (the next level), then the event
+  sub-processes of the next scope, and so on up to the process. At a level the catcher is the error catcher with exactly
+  the thrown code; if there is none, the catch-all of that level, an error catcher without code. The first level that
+  has a catcher decides, and translation fails if no level has one (`E-ERROR-NOCATCH`). When the walk leaves the block
+  of an event sub-process, it skips the event sub-processes of the scope that holds it (those are siblings of the
+  handler), and goes on with the boundary events of the node of that scope, if it has one, and then with the enclosing
+  scope. The error end node is one transition. It consumes the token of its incoming edge and acts as the trigger of its
   catcher: for a boundary event it cancels the scope of the host (TRANS-018), for an event sub-process it behaves as its
   trigger does (TRANS-022), and in both cases it produces the first token of the catcher.
 - **TRANS-021** When the last attempt of an effect has expired, a failure token enters the failure place of its task
@@ -154,20 +161,26 @@ event-based gateway, TRANS-014); LANG-012 rejects a host that could hold two.
   state: an *armed* token, which the entry of S puts there while the same transition requests the timer of a timer
   start, and, for a non-interrupting handler, a *done* token that the end of the handler produces. The trigger is one
   transition that consumes the armed token, the active token of S and its trigger token (as in TRANS-017), produces the
-  active token again and puts a token on the edge that leaves the start node of the block. An interrupting handler (the
+  active token again, and puts a token on the edge that leaves the start node of the block; it is also the entry of the
+  block of the handler, which sets up that block's active place, armed tokens and timers as the entry of a sub-process
+  does. The *end* of a scope S is what happens after its ordinary end or its cancel: for a sub-process, a token on its
+  outgoing edge; for an event sub-process, the end of its handler as described here. An interrupting handler (the
   default, and the only kind for an error) resets the place set of S except the places of the block of the handler and
-  the active place, so that the rest of S ends before the handler runs; its end consumes the active token, settles the
-  node of S and produces a token on the outgoing edge of S. A non-interrupting handler (`nonint`, for timer and message)
-  resets nothing and runs next to S, at most once per run of S (TRANS-019). Every ordinary end of S consumes, for each
-  non-interrupting handler, either its armed token (the handler never started; the end withdraws its timer place) or its
-  done token, so S ends only when every handler that started has ended. A cancel of S (a boundary event of its node,
-  terminate, an error) resets the places of its handlers along with the rest of its place set.
+  the active place, so that the rest of S ends before the handler runs; its end consumes the active token of S, settles
+  the node of S and ends S. A non-interrupting handler (`nonint`, for timer and message) resets nothing and runs next to
+  S, at most once per run of S (TRANS-019); its end produces the done token. Every ordinary end of S settles its
+  handlers: it resets the armed place of each interrupting handler and withdraws its timer place, and it consumes, for
+  each non-interrupting handler, either its armed token (the handler never started; the end withdraws its timer place)
+  or its done token, so that S ends only when every handler that started has ended. A scope with k non-interrupting
+  handlers thus has an ordinary end for each of the 2^k combinations, or an equivalent chain. A cancel of S (a boundary
+  event of its node, terminate, an error) resets the places of its handlers along with the rest of its place set.
 - **TRANS-023** No reset names a message place, so no scope cancel touches one. A message that waits in its place stays
   for a later catch, inside the cancelled scope or outside it. A message that arrives after the cancel is accepted if
   its place is free (EXEC-006) and waits there; it never keeps the instance from completing (FIRE-008). A message
   boundary event and the message start of an event sub-process consume the token of the message place of their name, as
   a catch does (TRANS-013), while their host or scope is alive; a message that arrived before the host started triggers
   them as soon as it is alive.
+
 ## Later constructs
 
 Constructs of later milestones (inclusive gateway, multi-instance with the `list` type, partial join, throw events,

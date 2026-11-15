@@ -36,14 +36,14 @@ The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), t
 - **NET-009** Writing a token into an inbox place adds one token with a fresh id (as in NET-005) and a given timestamp
   to that place and changes nothing else. Its journal record names the place and the timestamp.
 - **NET-010** A transition may name places that it resets. Firing it removes, besides the tokens of its binding, every
-  token of those places, with their timestamps; it adds no token there and changes nothing else: the time of the
-  firing, its outputs and the ids it issues are those of NET-007, NET-008 and NET-005, and the instance data are not
-  touched. The places may be inbox places, ordinary places or both; a reset of inbox places only is a *withdraw*. A
-  reset place is a place of the net, is named once, has no arc from the transition itself (so the tokens a firing
-  produces never fall into the places it resets), and is none that a request of the transition answers into (a firing
-  does not take back what it asks for). The transition may consume tokens of a reset place with its binding. The store
-  closes the open outbox entries that answer into the inbox places among them in the same transaction (FIRE-012). The
-  journal record of the firing is unchanged; replay empties the places again.
+  token of those places, with their timestamps; it adds no token there and changes nothing else: the time of the firing,
+  its outputs and the ids it issues are those of NET-007, NET-008 and NET-005, and the instance data are not touched.
+  The places may be inbox places, ordinary places or both; a reset of inbox places only is a *withdraw*. A reset place
+  is a place of the net, is named once, has no arc from the transition into it (so the tokens a firing produces never
+  fall into the places it resets), and is none that a request of the transition answers into (a firing does not take
+  back what it asks for). The transition may consume tokens of a reset place with its binding. The store closes the open
+  outbox entries that answer into the inbox places among them in the same transaction (FIRE-012). The journal record of
+  the firing is unchanged; replay empties the places again.
 - **NET-011** A reset only removes tokens. After a firing with a reset, every reset place is empty. Every other place
   holds what the same firing would put there without the reset, in particular a place that the transition neither
   consumes from, produces into nor resets is unchanged. The firing leaves no more tokens than the firing without the
@@ -64,7 +64,8 @@ core and the checks of `Net::new` follow the definitions.
 
 ```rust
 /// A transition's reset places: places of the net, named once, none with an arc from the transition, none answered
-/// into by one of its requests. Replaces `withdraw_ok` and the inbox condition on withdrawn places. NET-010
+/// into by one of its requests. Replaces `withdraw_ok` (in `net.rs`) and the inbox condition on withdrawn places in
+/// `well_formed`. NET-010
 pub open spec fn reset_ok(net: SpecNet, tr: SpecTransition) -> bool {
     &&& forall|k: int| 0 <= k < tr.reset.len() ==> #[trigger] tr.reset[k] < net.places
     &&& forall|k: int|
@@ -145,7 +146,8 @@ and `lemma_replay_extends_inbox` (FIRE-004) and `lemma_ids_never_reused` (NET-00
 
 ## Where the statements are proven
 
-All statements except NET-010 for ordinary places and NET-011 are proven in [proofs.rs](../../crates/statur-core/src/proofs.rs) about the definitions in
+All statements except NET-010 for ordinary places and NET-011 are proven in
+[proofs.rs](../../crates/statur-core/src/proofs.rs) about the definitions in
 [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](status.md) lists the evidence per id.
 
 - Inbox places (NET-006): `well_formed` forbids arcs into inbox places, and `lemma_fire_spares_inbox` shows that a
@@ -157,13 +159,13 @@ All statements except NET-010 for ordinary places and NET-011 are proven in [pro
 - Inbox tokens (NET-009): `write_inbox` adds one token, `lemma_write_inbox` shows its effect, and
   `lemma_ids_never_reused` covers the ids that inbox entries issue together with those of firings (NET-005).
 - Withdraw (NET-010 for inbox places): `SpecTransition.withdraw` lists the withdrawn places, and `well_formed` requires
-  inbox places, each listed once, none of them a place that a request of the same transition answers into (`answers_into`).
-  `fire_withdraw` is `fire` followed by `withdraw`, which empties those places. `lemma_fire_without_withdraw` shows
-  that a transition without withdrawn places fires exactly as `fire`, and `lemma_fire_withdraw` relates the result to
-  `fire` for the others, so the proofs of NET-001 to NET-009 and FIRE-004 carry over. `step`, and so replay, and the
-  executable `Marking::fire` fire with `fire_withdraw`; `Net::new` checks the conditions. `Firing::withdrawn` holds
-  the removed tokens in id order with their timestamps: per withdrawn place, its tokens before the firing that the
-  binding does not consume.
+  inbox places, each listed once, none of them a place that a request of the same transition answers into
+  (`answers_into`). `fire_withdraw` is `fire` followed by `withdraw`, which empties those places.
+  `lemma_fire_without_withdraw` shows that a transition without withdrawn places fires exactly as `fire`, and
+  `lemma_fire_withdraw` relates the result to `fire` for the others, so the proofs of NET-001 to NET-009 and FIRE-004
+  carry over. `step`, and so replay, and the executable `Marking::fire` fire with `fire_withdraw`; `Net::new` checks the
+  conditions. `Firing::withdrawn` holds the removed tokens in id order with their timestamps: per withdrawn place, its
+  tokens before the firing that the binding does not consume.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 

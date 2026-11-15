@@ -48,15 +48,15 @@ lost effect; until boundary events can catch it, the order then stays stuck on t
 
 **Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
 sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.
-If it expires first, one firing resets every place of the sub-process (TRANS-018): the token that waits at the event-based
-gateway, the open payment request and the open reminder timer, with their entries closed as `withdrawn`; the order
-continues with the cancellation and ends as cancelled. The payment message is not part of the sub-process: it waits in
-its place, and a payment that arrives after the cancel is accepted if the place is free but does not keep the order from
-completing, and is rejected once the order is complete (TRANS-023). If the payment arrives first, the sub-process ends
-through its end node, which withdraws the timer of the boundary event. The payment handler may have charged a payment
-that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come with the
-compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the model check
-must find the model sound.
+If it expires first, one firing resets every place of the sub-process (TRANS-018): the token that waits at the
+event-based gateway, the open payment request and the open reminder timer, with their entries closed as `withdrawn`; the
+order continues with the cancellation and ends as cancelled. The payment message is not part of the sub-process: it
+waits in its place, and a payment that arrives after the cancel is accepted if the place is free but does not keep the
+order from completing, and is rejected once the order is complete (TRANS-023). If the payment arrives first, the
+sub-process ends through its end node, which withdraws the timer of the boundary event. The payment handler may have
+charged a payment that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come
+with the compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the
+model check must find the model sound.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one
