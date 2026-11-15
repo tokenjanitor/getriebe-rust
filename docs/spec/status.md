@@ -83,14 +83,14 @@ names is checked in review.
 | TRANS-014 | translation.md | open | - |
 | TRANS-015 | translation.md | open | - |
 | TRANS-016 | translation.md | open | crates/statur-compiler/tests/diagnostics.rs::call_missing, crates/statur-compiler/tests/diagnostics.rs::call_data |
-| EXEC-001 | execution.md | open | - |
-| EXEC-002 | execution.md | open | - |
-| EXEC-003 | execution.md | open | crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
-| EXEC-004 | execution.md | open | - |
-| EXEC-005 | execution.md | open | - |
+| EXEC-001 | execution.md | open | crates/statur-store/src/exec.rs |
+| EXEC-002 | execution.md | open | crates/statur-store/src/exec.rs |
+| EXEC-003 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
+| EXEC-004 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
+| EXEC-005 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
 | EXEC-006 | execution.md | open | - |
-| EXEC-007 | execution.md | open | - |
-| EXEC-008 | execution.md | open | - |
+| EXEC-007 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
+| EXEC-008 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs |
 | LANG-001 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::eventgw_target, crates/statur-compiler/tests/diagnostics.rs::id_dup, crates/statur-compiler/tests/diagnostics.rs::attr |
 | LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type |
 | LANG-003 | notation.md | tested | crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/diagram.rs, scripts/diagrams.sh, examples/README.md |

@@ -208,7 +208,7 @@ into inbox places, and at its end the completion, each written in the same trans
 _Avoid_: Event log, history
 
 **Model store**:
-An in-memory implementation of the store interface, written independently of the embedded store and used as the oracle in differential and crash tests.
+An in-memory implementation of the store interface, written independently of the embedded store on top of the reference stepper, and used as the oracle in differential and crash tests.
 _Avoid_: Mock, fake
 
 **Durability profile**:
