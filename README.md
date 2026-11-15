@@ -12,6 +12,7 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 | `crates/statur-store` | store: embedded SQLite store with its store thread, and in-memory model store |
 | `crates/statur-shell` | shell: state machine with scheduler, ready hints and firing protocol, driven by threads |
 | `crates/statur-compiler` | compiler: reads the text notation into process graphs, checks them and draws them as Mermaid diagrams; binary `staturc` |
+| `crates/statur-check` | model check: explores every run of a deployed process on the reference stepper and reports soundness per property |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
 | `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |

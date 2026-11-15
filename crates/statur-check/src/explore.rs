@@ -1,0 +1,731 @@
+//! The explorer: the abstract states of a process, the moves between them and the breadth-first search with a budget
+//! (SOUND-002, SOUND-003, SOUND-004, SOUND-008).
+//!
+//! The explorer does not step a net of its own. A state is a state of the reference stepper (`statur_store::exec`),
+//! and every move is a step of it: a firing through `State::fire`, an answer through `State::answer`. What the
+//! abstraction adds is around the stepper: which moves exist (the three-valued guards and the choices of the
+//! environment), which states are the same (the key of a state), and the completeness of a state, which the stepper
+//! cannot decide on the data it does not keep. The stepper's own completion flag is therefore not used; the explorer
+//! clears it after every step (a state is complete when it has no move and no token).
+//!
+//! Two states are one when they agree on the number of tokens in every place, on the control variables and on the
+//! requests of the open entries (SOUND-002). The explorer keeps one concrete state per abstract state, the one it was
+//! first reached with, and drops what the abstraction forgets: closed entries, and the time of every token.
+
+use crate::config::Configuration;
+use crate::guard::{Abstract, Tri, Write};
+use crate::process::Process;
+use crate::report::{EndState, OpenRequest, Step, StepKind, Waiting};
+use statur_core::net::{Net, NetError, Request};
+use statur_store::exec::{Kind, Refusal, Reply, State};
+use statur_store::{Data, Domain, EntryState, Type, Value, Variable, Writes};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+
+/// The start time of every explored instance; the check reads no clock and keeps no time.
+const START: u64 = 0;
+
+/// The largest domain of a control variable the explorer enumerates.
+const MAX_DOMAIN: u64 = 1 << 16;
+
+/// Why a check could not be made. These are errors of the input or of the explorer, not findings about the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    /// The net is not well formed (NET-001, NET-006, NET-007, NET-010).
+    Net(NetError),
+    /// The description does not fit its schema, or has a control variable without a finite domain (DATA-001).
+    Description(String),
+    /// The initial marking does not fit the net (TRANS-008).
+    Initial(Refusal),
+    /// The process uses something the explorer does not cover yet.
+    Unsupported(&'static str),
+    /// A control variable has a domain that is too large to enumerate.
+    Domain(String),
+    /// The reference stepper refused a move that the explorer found possible: the description does not fit the net, or
+    /// the explorer is wrong.
+    Refused { what: String, refusal: Refusal },
+    /// The explorer contradicts itself.
+    Internal(String),
+}
+
+impl fmt::Display for CheckError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CheckError::Net(e) => write!(f, "the net is not well formed: {e:?}"),
+            CheckError::Description(e) => write!(f, "the description does not fit: {e}"),
+            CheckError::Initial(r) => write!(f, "the initial marking does not fit: {r}"),
+            CheckError::Unsupported(what) => write!(f, "not supported by the model check: {what}"),
+            CheckError::Domain(name) => {
+                write!(f, "the domain of control variable {name:?} is too large")
+            }
+            CheckError::Refused { what, refusal } => {
+                write!(f, "the stepper refused {what}: {refusal}")
+            }
+            CheckError::Internal(what) => write!(f, "internal error of the model check: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for CheckError {}
+
+/// A control variable with the values of its domain, in the order of the choices of the environment.
+struct Control {
+    name: String,
+    domain: Vec<Value>,
+}
+
+/// The domain of a control variable: `false`, `true`; the values of a range in ascending order; the allowed values of
+/// an enum in text order (DATA-001).
+fn domain_of(name: &str, v: &Variable) -> Result<Vec<Value>, CheckError> {
+    match (&v.ty, &v.domain) {
+        (Type::Bool, Domain::Any) => Ok(vec![Value::Bool(false), Value::Bool(true)]),
+        (Type::Int, Domain::Range { lo, hi }) => {
+            let size = i128::from(*hi) - i128::from(*lo) + 1;
+            if size > i128::from(MAX_DOMAIN) {
+                return Err(CheckError::Domain(name.to_string()));
+            }
+            Ok((*lo..=*hi).map(Value::Int).collect())
+        }
+        (Type::Text, Domain::Values(values)) => {
+            if values.len() as u64 > MAX_DOMAIN {
+                return Err(CheckError::Domain(name.to_string()));
+            }
+            Ok(values.iter().cloned().map(Value::Text).collect())
+        }
+        _ => Err(CheckError::Description(format!(
+            "the control variable {name:?} has no finite domain"
+        ))),
+    }
+}
+
+/// The writes of one choice of the environment, and the choices in it that the model leaves open.
+type Alternative = (Writes, Vec<(String, Option<Value>)>);
+
+/// What the environment chooses for a control variable that a move writes.
+enum Choice {
+    /// A value that the model determines.
+    Fixed(Option<Value>),
+    /// Any value of the domain.
+    Values,
+    /// Any value of the domain, or unset.
+    ValuesOrUnset,
+    /// Any value of the domain, or none: an effect result may leave a result variable as it is (FIRE-011).
+    ValuesOrLeave,
+}
+
+/// A move from a state: its step in the terms of a counterexample, and the state it leads to.
+pub(crate) struct Move {
+    pub step: Step,
+    pub next: State,
+}
+
+/// What the explorer knows about a node of the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKind {
+    /// Created, not explored yet: the search ended before.
+    Pending,
+    /// Explored, with at least one move.
+    Expanded,
+    /// Explored, no move and no token (EXEC-007): the instance is complete.
+    Complete,
+    /// Explored, no move, and tokens left: the instance hangs.
+    DeadEnd,
+    /// A place holds more tokens than the bound; not explored further (SOUND-006).
+    Unsafe,
+}
+
+pub(crate) const NO_PARENT: u32 = u32::MAX;
+
+/// A node of the explored graph: a pointer to the node it was first reached from, the number of the move in the
+/// enumeration of that node (so that a run can be replayed), and its distance from the initial state.
+pub(crate) struct Node {
+    pub parent: u32,
+    pub slot: u32,
+    pub depth: u32,
+    pub kind: NodeKind,
+}
+
+/// The explored graph (SOUND-002): nodes in the order of their creation, which is breadth-first order, and edges with
+/// one edge for moves that lead to the same state.
+pub(crate) struct Graph {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<(u32, u32)>,
+    /// Whether some move fires transition `t`.
+    pub fired: Vec<bool>,
+    /// The number of initial states; they are the first nodes.
+    pub roots: usize,
+    pub budget_reached: bool,
+    /// The first node over the bound with the place and its token count, and the number of such nodes.
+    pub first_unsafe: Option<(u32, usize, usize)>,
+    pub unsafe_nodes: usize,
+}
+
+impl Graph {
+    /// Whether every reachable state was explored (SOUND-008).
+    pub fn exhaustive(&self) -> bool {
+        !self.budget_reached && self.unsafe_nodes == 0
+    }
+}
+
+/// A run from an initial state to a node: the start data that set control variables, the steps, the end state.
+pub(crate) struct Run {
+    pub start: Vec<(String, Value)>,
+    pub steps: Vec<Step>,
+    pub end: EndState,
+}
+
+pub(crate) struct Explorer<'a> {
+    process: &'a Process,
+    net: Net,
+    controls: Vec<Control>,
+    budget: usize,
+    bound: usize,
+    /// For an effect request: its transition and the index of the request, by result and failure place.
+    effects: BTreeMap<(usize, usize), (usize, usize)>,
+    /// For a timer request: its transition and the index of the request, by place.
+    timers: BTreeMap<usize, (usize, usize)>,
+}
+
+impl<'a> Explorer<'a> {
+    pub fn new(
+        process: &'a Process,
+        configuration: &Configuration,
+    ) -> Result<Explorer<'a>, CheckError> {
+        let description = &process.description;
+        description.validate().map_err(CheckError::Description)?;
+        if process.transitions.iter().any(|t| !t.withdraw.is_empty()) {
+            return Err(CheckError::Unsupported(
+                "withdrawn inbox places (the event-based gateway)",
+            ));
+        }
+        let net = process.net()?;
+        let mut controls = Vec::new();
+        for (name, v) in &description.schema.variables {
+            if v.control {
+                controls.push(Control {
+                    name: name.clone(),
+                    domain: domain_of(name, v)?,
+                });
+            }
+        }
+        let mut effects = BTreeMap::new();
+        let mut timers = BTreeMap::new();
+        for (t, transition) in process.transitions.iter().enumerate() {
+            for (i, request) in transition.requests.iter().enumerate() {
+                match *request {
+                    Request::Effect { result, failure } => {
+                        effects.entry((result, failure)).or_insert((t, i));
+                    }
+                    Request::Timer { place, .. } => {
+                        timers.entry(place).or_insert((t, i));
+                    }
+                }
+            }
+        }
+        let explorer = Explorer {
+            process,
+            net,
+            controls,
+            budget: configuration.budget().max(1),
+            bound: configuration.bound,
+            effects,
+            timers,
+        };
+        // The first initial state tells whether the initial marking fits the net.
+        explorer.initial_state(0)?;
+        Ok(explorer)
+    }
+
+    /// The number of initial states (SOUND-004): every control variable is unset or holds a value of its domain, and
+    /// each combination is one. Saturates.
+    fn initial_states(&self) -> usize {
+        self.controls
+            .iter()
+            .fold(1usize, |n, c| n.saturating_mul(c.domain.len() + 1))
+    }
+
+    /// Initial state number `n`, from the creation of an instance with the start data that set the control variables
+    /// of that combination (EXEC-008, DATA-007). The combinations are counted with the last control variable
+    /// changing fastest, unset first.
+    fn initial_state(&self, n: usize) -> Result<State, CheckError> {
+        let mut rest = n;
+        let mut values: Vec<(String, Value)> = Vec::new();
+        for c in self.controls.iter().rev() {
+            let radix = c.domain.len() + 1;
+            let digit = rest % radix;
+            rest /= radix;
+            if digit > 0 {
+                values.push((c.name.clone(), c.domain[digit - 1].clone()));
+            }
+        }
+        let data: Data = values.into_iter().collect();
+        let mut state = State::create(
+            &self.net,
+            &self.process.description,
+            0,
+            &self.process.initial,
+            START,
+            &data,
+        )
+        .map_err(CheckError::Initial)?;
+        self.normalize(&mut state);
+        Ok(state)
+    }
+
+    /// Drops what the abstraction forgets and clears the completion flag of the stepper.
+    fn normalize(&self, s: &mut State) {
+        s.complete = false;
+        s.entries.retain(|_, e| e.state == EntryState::Open);
+        for token in &mut s.tokens {
+            token.time = s.start;
+        }
+    }
+
+    /// The number of tokens in every place.
+    fn counts(&self, s: &State) -> Vec<usize> {
+        let mut counts = vec![0; self.process.places];
+        for t in &s.tokens {
+            counts[t.place] += 1;
+        }
+        counts
+    }
+
+    /// The key of the abstract state of `s` (SOUND-002).
+    fn key(&self, s: &State) -> Vec<u32> {
+        let mut key: Vec<u32> = self.counts(s).into_iter().map(|n| n as u32).collect();
+        for c in &self.controls {
+            key.push(match s.data.get(&c.name) {
+                None => 0,
+                Some(v) => c
+                    .domain
+                    .iter()
+                    .position(|d| d == v)
+                    .map_or(u32::MAX, |i| i as u32 + 1),
+            });
+        }
+        let mut open: Vec<[u32; 3]> = s
+            .entries
+            .values()
+            .filter(|e| e.state == EntryState::Open)
+            .map(|e| match &e.kind {
+                Kind::Effect(f) => [1, f.result_place as u32, f.failure_place as u32],
+                Kind::Timer { place, .. } => [2, *place as u32, 0],
+            })
+            .collect();
+        open.sort_unstable();
+        key.extend(open.into_iter().flatten());
+        key
+    }
+
+    /// The first place that holds more tokens than the bound, with its token count; message places are exempt
+    /// (SOUND-006).
+    fn over_bound(&self, s: &State) -> Option<(usize, usize)> {
+        self.counts(s)
+            .into_iter()
+            .enumerate()
+            .find(|(_, n)| *n > self.bound)
+    }
+
+    /// What the environment may choose for the control variables `targets`: the product of the options of every
+    /// target, the first target varying slowest. Returns the writes of every choice, and the choices that the model
+    /// leaves open, for the counterexample.
+    fn choices(&self, targets: &[(&str, Choice)]) -> Vec<Alternative> {
+        let mut out: Vec<Alternative> = vec![(Writes::new(), Vec::new())];
+        for (name, choice) in targets {
+            let domain = self
+                .controls
+                .iter()
+                .find(|c| c.name == *name)
+                .map_or(&[][..], |c| c.domain.as_slice());
+            // Every option, with whether the model leaves it open.
+            let mut options: Vec<(Option<Value>, bool)> = match choice {
+                Choice::Fixed(v) => vec![(v.clone(), false)],
+                _ => domain.iter().map(|v| (Some(v.clone()), true)).collect(),
+            };
+            match choice {
+                Choice::ValuesOrUnset => options.push((None, true)),
+                // The result writes nothing: the variable keeps its value; recorded as no value.
+                Choice::ValuesOrLeave => options.push((None, true)),
+                _ => {}
+            }
+            let mut next = Vec::with_capacity(out.len() * options.len());
+            for (writes, chosen) in &out {
+                for (value, open) in &options {
+                    let mut w = writes.clone();
+                    w.insert((*name).to_string(), value.clone());
+                    let mut c = chosen.clone();
+                    if *open {
+                        c.push(((*name).to_string(), value.clone()));
+                    }
+                    next.push((w, c));
+                }
+            }
+            out = next;
+        }
+        out
+    }
+
+    /// Every move from `s`, in a fixed order: the firings by transition, then the moves of the environment by outbox
+    /// entry (SOUND-003, SOUND-004). A move that leads to the same state as an earlier one stays in the list; the
+    /// graph merges them.
+    pub fn moves(&self, s: &State) -> Result<Vec<Move>, CheckError> {
+        let description = &self.process.description;
+        let marking = s
+            .marking(&self.net)
+            .map_err(|refusal| CheckError::Refused {
+                what: "the marking of a state".to_string(),
+                refusal,
+            })?;
+        let abs = Abstract {
+            schema: &description.schema,
+            data: &s.data,
+        };
+        let mut moves = Vec::new();
+        for t in 0..self.net.transition_count() {
+            let Some(binding) = marking.lowest_binding(&self.net, t) else {
+                continue;
+            };
+            let spec = description.transitions.get(t);
+            let tri = match spec.and_then(|s| s.guard.as_ref()) {
+                Some(g) => match abs.guard(g) {
+                    Ok(tri) => tri,
+                    // A guard that reads an unset control variable enables nothing (DATA-005).
+                    Err(_) => continue,
+                },
+                None => Tri::True,
+            };
+            if !tri.possible() {
+                continue;
+            }
+            let Ok(writes) = abs.writes(spec.map_or(&[], |s| s.data.as_slice())) else {
+                continue;
+            };
+            let targets: Vec<(&str, Choice)> = writes
+                .iter()
+                .map(|(n, w)| {
+                    let choice = match w {
+                        Write::Known(v) => Choice::Fixed(v.clone()),
+                        Write::Any => Choice::Values,
+                        Write::AnyOrUnset => Choice::ValuesOrUnset,
+                    };
+                    (n.as_str(), choice)
+                })
+                .collect();
+            for (writes, chosen) in self.choices(&targets) {
+                let mut next = s.clone();
+                match next.fire(
+                    &self.net,
+                    description,
+                    t,
+                    binding.clone(),
+                    description.effects(t),
+                    &writes,
+                ) {
+                    Ok(_) => {}
+                    // The writes fail the check of the schema: the firing is not enabled (EXEC-003).
+                    Err(Refusal::Data(_)) => continue,
+                    Err(refusal) => {
+                        return Err(CheckError::Refused {
+                            what: format!("a firing of transition {t}"),
+                            refusal,
+                        });
+                    }
+                }
+                self.normalize(&mut next);
+                moves.push(Move {
+                    step: Step {
+                        kind: StepKind::Fire,
+                        transition: t,
+                        request: None,
+                        open_guard: tri == Tri::Unknown,
+                        choices: chosen,
+                    },
+                    next,
+                });
+            }
+        }
+        for (id, entry) in &s.entries {
+            if entry.state != EntryState::Open {
+                continue;
+            }
+            let (kind, (transition, request), replies) = match &entry.kind {
+                Kind::Timer { place, .. } => (
+                    StepKind::Expire,
+                    self.timers.get(place).copied().unwrap_or_default(),
+                    vec![(Reply::Timer, Vec::new())],
+                ),
+                Kind::Effect(e) => {
+                    let names: Vec<&str> = e
+                        .results
+                        .iter()
+                        .filter(|n| self.controls.iter().any(|c| &c.name == *n))
+                        .map(String::as_str)
+                        .collect();
+                    let targets: Vec<(&str, Choice)> = names
+                        .into_iter()
+                        .map(|n| (n, Choice::ValuesOrLeave))
+                        .collect();
+                    let replies = self
+                        .choices(&targets)
+                        .into_iter()
+                        .map(|(writes, chosen)| {
+                            let values: Data = writes
+                                .into_iter()
+                                .filter_map(|(n, v)| v.map(|v| (n, v)))
+                                .collect();
+                            (
+                                Reply::Result {
+                                    time: s.start,
+                                    values,
+                                },
+                                chosen,
+                            )
+                        })
+                        .collect();
+                    (
+                        StepKind::Answer,
+                        self.effects
+                            .get(&(e.result_place, e.failure_place))
+                            .copied()
+                            .unwrap_or_default(),
+                        replies,
+                    )
+                }
+            };
+            for (reply, chosen) in replies {
+                let mut next = s.clone();
+                next.answer(&self.net, description, *id, &reply)
+                    .map_err(|refusal| CheckError::Refused {
+                        what: format!("an answer to outbox entry {id}"),
+                        refusal,
+                    })?;
+                self.normalize(&mut next);
+                moves.push(Move {
+                    step: Step {
+                        kind,
+                        transition,
+                        request: Some(request),
+                        open_guard: false,
+                        choices: chosen,
+                    },
+                    next,
+                });
+            }
+        }
+        Ok(moves)
+    }
+
+    /// The breadth-first search from the initial states with the budget (SOUND-008): at most `budget` states are
+    /// created. A state that holds too many tokens is a node but is not explored further (SOUND-006).
+    pub fn explore(&self) -> Result<Graph, CheckError> {
+        let mut graph = Graph {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            fired: vec![false; self.net.transition_count()],
+            roots: 0,
+            budget_reached: false,
+            first_unsafe: None,
+            unsafe_nodes: 0,
+        };
+        let mut visited: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut queue: VecDeque<(u32, State)> = VecDeque::new();
+        for n in 0..self.initial_states() {
+            if graph.nodes.len() >= self.budget {
+                graph.budget_reached = true;
+                break;
+            }
+            let state = self.initial_state(n)?;
+            let j = graph.nodes.len() as u32;
+            visited.insert(self.key(&state), j);
+            let mut kind = NodeKind::Pending;
+            if let Some((place, tokens)) = self.over_bound(&state) {
+                kind = NodeKind::Unsafe;
+                graph.unsafe_nodes += 1;
+                graph.first_unsafe.get_or_insert((j, place, tokens));
+            } else {
+                queue.push_back((j, state));
+            }
+            graph.nodes.push(Node {
+                parent: NO_PARENT,
+                slot: 0,
+                depth: 0,
+                kind,
+            });
+            graph.roots += 1;
+        }
+        'search: while let Some((i, s)) = queue.pop_front() {
+            let moves = self.moves(&s)?;
+            let count = moves.len();
+            let mut targets = Vec::with_capacity(count);
+            for (slot, m) in moves.into_iter().enumerate() {
+                if m.step.kind == StepKind::Fire {
+                    graph.fired[m.step.transition] = true;
+                }
+                let key = self.key(&m.next);
+                let j = match visited.get(&key) {
+                    Some(&j) => j,
+                    None => {
+                        if graph.nodes.len() >= self.budget {
+                            graph.budget_reached = true;
+                            break 'search;
+                        }
+                        let j = graph.nodes.len() as u32;
+                        let depth = graph.nodes[i as usize].depth + 1;
+                        let mut kind = NodeKind::Pending;
+                        if let Some((place, tokens)) = self.over_bound(&m.next) {
+                            kind = NodeKind::Unsafe;
+                            graph.unsafe_nodes += 1;
+                            graph.first_unsafe.get_or_insert((j, place, tokens));
+                        } else {
+                            queue.push_back((j, m.next));
+                        }
+                        graph.nodes.push(Node {
+                            parent: i,
+                            slot: slot as u32,
+                            depth,
+                            kind,
+                        });
+                        visited.insert(key, j);
+                        j
+                    }
+                };
+                targets.push(j);
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            graph.edges.extend(targets.into_iter().map(|j| (i, j)));
+            graph.nodes[i as usize].kind = if count > 0 {
+                NodeKind::Expanded
+            } else if s.tokens.is_empty() {
+                NodeKind::Complete
+            } else {
+                NodeKind::DeadEnd
+            };
+        }
+        Ok(graph)
+    }
+
+    /// The run to `node`, found by replaying the moves of its path from its initial state, and the end state
+    /// (SOUND-011).
+    pub fn run_to(&self, graph: &Graph, node: u32) -> Result<Run, CheckError> {
+        let mut slots = Vec::new();
+        let mut at = node;
+        while graph.nodes[at as usize].parent != NO_PARENT {
+            slots.push(graph.nodes[at as usize].slot as usize);
+            at = graph.nodes[at as usize].parent;
+        }
+        slots.reverse();
+        // The initial states are the first nodes, in the order of their numbers.
+        let mut state = self.initial_state(at as usize)?;
+        let start = self
+            .controls
+            .iter()
+            .filter_map(|c| state.data.get(&c.name).map(|v| (c.name.clone(), v.clone())))
+            .collect();
+        let mut steps = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let m = self
+                .moves(&state)?
+                .into_iter()
+                .nth(slot)
+                .ok_or_else(|| CheckError::Internal("a path does not replay".to_string()))?;
+            steps.push(m.step);
+            state = m.next;
+        }
+        if steps.len() != graph.nodes[node as usize].depth as usize {
+            return Err(CheckError::Internal(
+                "a path has not the length of its depth".to_string(),
+            ));
+        }
+        let consistent = match graph.nodes[node as usize].kind {
+            NodeKind::DeadEnd => self.moves(&state)?.is_empty() && !state.tokens.is_empty(),
+            NodeKind::Complete => self.moves(&state)?.is_empty() && state.tokens.is_empty(),
+            NodeKind::Unsafe => self.over_bound(&state).is_some(),
+            NodeKind::Pending | NodeKind::Expanded => true,
+        };
+        if !consistent {
+            return Err(CheckError::Internal(
+                "the end of a replayed path is not the node it replays".to_string(),
+            ));
+        }
+        Ok(Run {
+            start,
+            steps,
+            end: self.end_state(&state),
+        })
+    }
+
+    /// The end state of a counterexample (SOUND-011).
+    fn end_state(&self, s: &State) -> EndState {
+        let counts = self.counts(s);
+        let tokens = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(p, n)| (p, *n))
+            .collect();
+        let open = s
+            .entries
+            .values()
+            .filter(|e| e.state == EntryState::Open)
+            .map(|e| match &e.kind {
+                Kind::Effect(f) => {
+                    let (transition, request) = self
+                        .effects
+                        .get(&(f.result_place, f.failure_place))
+                        .copied()
+                        .unwrap_or_default();
+                    OpenRequest {
+                        kind: StepKind::Answer,
+                        transition,
+                        request,
+                    }
+                }
+                Kind::Timer { place, .. } => {
+                    let (transition, request) = self.timers.get(place).copied().unwrap_or_default();
+                    OpenRequest {
+                        kind: StepKind::Expire,
+                        transition,
+                        request,
+                    }
+                }
+            })
+            .collect();
+        let control = self
+            .controls
+            .iter()
+            .map(|c| (c.name.clone(), s.data.get(&c.name).cloned()))
+            .collect();
+        let waiting = self
+            .process
+            .transitions
+            .iter()
+            .enumerate()
+            .filter_map(|(transition, t)| {
+                let holds_some = t
+                    .pre
+                    .iter()
+                    .zip(&counts)
+                    .any(|(need, have)| *need > 0 && *have > 0);
+                let missing: Vec<usize> = t
+                    .pre
+                    .iter()
+                    .zip(&counts)
+                    .enumerate()
+                    .filter(|(_, (need, have))| need > have)
+                    .map(|(p, _)| p)
+                    .collect();
+                (holds_some && !missing.is_empty()).then_some(Waiting {
+                    transition,
+                    missing,
+                })
+            })
+            .collect();
+        EndState {
+            tokens,
+            open,
+            control,
+            waiting,
+        }
+    }
+}
