@@ -1,6 +1,6 @@
 //! Differential tests: random sequences of store calls on random nets with random schemas run against the model store
-//! and the SQLite store; after every call both return the same result and hold the same instances, markings, instance
-//! data, journals and outbox entries. A second test injects a commit or sync error into one accepted write and checks
+//! and the SQLite store; after every call both return the same result and hold the same process versions (each as it
+//! was deployed), instances, markings, instance data, journals and outbox entries. A second test injects a commit or sync error into one accepted write and checks
 //! both outcomes after a restart. The same sequences of writes run through the store thread, with and without group
 //! commit, and with a commit or sync error in a full group.
 
@@ -14,9 +14,10 @@ use statur_store::driver::{Description, TransitionSpec};
 use statur_store::expr::{self, Assignment, Expr};
 use statur_store::fault::{self, Durability, Fault, Faulty};
 use statur_store::{
-    Answer, Config, Data, DataSchema, Domain, EffectSpec, EntryKind, EntryState, FireArgs,
-    InstanceId, Limits, ModelStore, OutboxEntry, OutboxId, Profile, SqliteStore, Store, StoreError,
-    StoreThread, Type, Value, Variable, Write,
+    Answer, Bundle, Config, Data, DataSchema, DeploymentId, Domain, EffectSpec, EntryKind,
+    EntryState, FireArgs, InboxKind, InstanceId, Limits, ModelStore, OutboxEntry, OutboxId,
+    Process, ProcessId, Profile, SqliteStore, Store, StoreError, StoreThread, Type, Value,
+    Variable, Write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
@@ -213,15 +214,14 @@ fn random_guard(rng: &mut Rng, schema: &DataSchema, depth: usize) -> Expr {
 }
 
 /// A random data function (DATA-003): up to 3 assignments, each setting a variable to a literal, a variable or a guard
-/// expression, copying a variable or unsetting one; now and then of an undeclared variable or of the wrong type, so
-/// that its writes fail the check.
+/// expression, copying a variable or unsetting one. It is well typed, as a deployment requires (`Bundle::validate`),
+/// but a literal may lie outside the domain or above the limit of a value, so that its writes fail the check.
 fn random_data_function(rng: &mut Rng, schema: &DataSchema) -> Vec<Assignment> {
     let declared: Vec<(&String, &Variable)> = schema.variables.iter().collect();
     let mut out = Vec::new();
     for _ in 0..rng.index(4) {
-        if declared.is_empty() || rng.chance(4) {
-            out.push(Assignment::set("undeclared", expr::int(1)));
-            continue;
+        if declared.is_empty() {
+            break;
         }
         let (target, v) = declared[rng.index(declared.len())];
         let same: Vec<&String> = declared
@@ -237,11 +237,6 @@ fn random_data_function(rng: &mut Rng, schema: &DataSchema) -> Vec<Assignment> {
                 Assignment::set(target, expr::var(same[rng.index(same.len())]))
             }
             5 if v.ty == Type::Bool => Assignment::set(target, random_guard(rng, schema, 1)),
-            // The wrong type now and then.
-            6 if rng.chance(30) => {
-                let ty = TYPES[rng.index(3)];
-                Assignment::set(target, literal(rng, ty, None, limit))
-            }
             _ if v.ty == Type::Bytes => Assignment::copy(target, same[rng.index(same.len())]),
             _ => Assignment::set(target, literal(rng, v.ty, Some(v), limit)),
         });
@@ -258,17 +253,38 @@ fn described(description: &Description) -> bool {
         .any(|s| s.guard.is_some() || !s.data.is_empty())
 }
 
+/// The net of a run with its description and the kinds of its inbox places: what every deployment of the run deploys,
+/// with initial counts of its own.
+struct Template {
+    net: Net,
+    description: Description,
+    /// The kinds of the inbox places; `None` takes them from the requests (`Process::from_net`).
+    inbox: Option<BTreeMap<usize, InboxKind>>,
+}
+
+impl Template {
+    /// The process `p` of this template with the initial counts `counts`.
+    fn process(&self, counts: &[usize]) -> Process {
+        let mut process = Process::from_net("p", &self.net, counts, self.description.clone());
+        if let Some(inbox) = &self.inbox {
+            process.inbox = inbox.clone();
+        }
+        process
+    }
+}
+
 /// A random net with up to 6 places, some of them inbox places, and up to 6 transitions with arc weights up to 2 and
-/// up to 2 requests each; with a random schema and the effect specs of its transitions. Most nets have at least two
-/// inbox places, so that most requests can be effects. In more than half of the nets the transitions have random
-/// guards and data functions (`described`), transition 0 at least a data function.
-fn random_net(rng: &mut Rng) -> (Net, Description) {
+/// up to 2 requests each; with a random schema and the effect specs of its transitions. Every inbox place has a kind
+/// (result, failure or timer), and a request answers only into places of its kind, as a deployment requires. Most
+/// nets have at least three inbox places, so that most requests can be effects and timers. In more than half of the
+/// nets the transitions have random guards and data functions (`described`), transition 0 at least one of them.
+fn random_net(rng: &mut Rng) -> Template {
     let schema = random_schema(rng);
     let with_functions = rng.chance(60);
     let places = 1 + rng.index(6);
     let mut inbox: Vec<usize> = (0..places).filter(|_| rng.chance(30)).collect();
     if places >= 3 && rng.chance(80) {
-        while inbox.len() < 2 {
+        while inbox.len() < 3.min(places) {
             let p = rng.index(places);
             if !inbox.contains(&p) {
                 inbox.push(p);
@@ -276,6 +292,31 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
         }
         inbox.sort();
     }
+    // The kinds: a result, a failure and a timer place first, in random order of the places, then random ones.
+    let mut order = inbox.clone();
+    rng.shuffle(&mut order);
+    let mut kinds = BTreeMap::new();
+    for (i, &p) in order.iter().enumerate() {
+        let kind = match i {
+            0 => InboxKind::Result,
+            1 => InboxKind::Failure,
+            2 => InboxKind::Timer,
+            _ => [InboxKind::Result, InboxKind::Failure, InboxKind::Timer][rng.index(3)].clone(),
+        };
+        kinds.insert(p, kind);
+    }
+    let of_kind = |kind: InboxKind| -> Vec<usize> {
+        kinds
+            .iter()
+            .filter(|(_, k)| **k == kind)
+            .map(|(p, _)| *p)
+            .collect()
+    };
+    let (results, failures, timers) = (
+        of_kind(InboxKind::Result),
+        of_kind(InboxKind::Failure),
+        of_kind(InboxKind::Timer),
+    );
     // A draining net, in which every transition consumes and produces little, runs its instances out of tokens, so that
     // firings complete them (FIRE-008).
     let draining = rng.chance(40);
@@ -285,31 +326,33 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
             let mut requests = Vec::new();
             let mut effects = Vec::new();
             for _ in 0..rng.index(3) {
-                if inbox.len() >= 2 && rng.chance(75) {
-                    let result = inbox[rng.index(inbox.len())];
-                    let others: Vec<usize> =
-                        inbox.iter().copied().filter(|&p| p != result).collect();
-                    let failure = others[rng.index(others.len())];
+                if !results.is_empty()
+                    && !failures.is_empty()
+                    && (timers.is_empty() || rng.chance(75))
+                {
+                    let result = results[rng.index(results.len())];
+                    let failure = failures[rng.index(failures.len())];
                     requests.push(Request::Effect { result, failure });
                     effects.push(EffectSpec {
                         handler: format!("h{}", rng.index(3)),
                         attempt_limit: 1 + rng.index(3) as u32,
+                        // At the top of the range of the store now and then, so that a lease expiry lies above it.
                         lease_duration: if rng.chance(3) {
-                            ABOVE[rng.index(3)]
+                            MAX_STORED - rng.below(2)
                         } else {
                             rng.below(1000)
                         },
                         inputs: some_names(rng, &schema),
                         results: some_names(rng, &schema),
                     });
-                } else if !inbox.is_empty() {
+                } else if !timers.is_empty() {
                     let duration = if rng.chance(5) {
-                        ABOVE[rng.index(3)]
+                        MAX_STORED - rng.below(2)
                     } else {
                         rng.below(100)
                     };
                     requests.push(Request::Timer {
-                        place: inbox[rng.index(inbox.len())],
+                        place: timers[rng.index(timers.len())],
                         duration,
                     });
                 }
@@ -317,10 +360,11 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
             let (guard, data) = if with_functions {
                 let guard = rng.chance(60).then(|| random_guard(rng, &schema, 2));
                 let mut data = random_data_function(rng, &schema);
+                let mut guard = guard;
                 if specs.is_empty() && data.is_empty() && guard.is_none() {
-                    data.push(Assignment::set("undeclared", expr::int(1)));
-                    if let Some(name) = schema.variables.keys().next() {
-                        data[0] = Assignment::unset(name);
+                    match schema.variables.keys().next() {
+                        Some(name) => data.push(Assignment::unset(name)),
+                        None => guard = Some(expr::boolean(true)),
                     }
                 }
                 (guard, data)
@@ -362,13 +406,14 @@ fn random_net(rng: &mut Rng) -> (Net, Description) {
             }
         }
     }
-    (
-        Net::new(places, inbox, transitions).unwrap(),
-        Description {
+    Template {
+        net: Net::new(places, inbox, transitions).unwrap(),
+        description: Description {
             schema,
             transitions: specs,
         },
-    )
+        inbox: Some(kinds),
+    }
 }
 
 /// A random binding that enables `t` in `m`, if there is one.
@@ -432,17 +477,25 @@ fn spoil(rng: &mut Rng, mut b: Binding, next: u64) -> Binding {
 /// A call of the store interface.
 #[derive(Debug)]
 enum Call {
-    Create {
+    /// The deployment of a new version of the run's process with the initial counts `counts`; with `broken`, of a
+    /// bundle that fails `Bundle::validate` in the way it names.
+    Deploy {
         counts: Vec<usize>,
-        start: u64,
+        broken: Option<&'static str>,
     },
+    Create {
+        process: ProcessId,
+        start: u64,
+        data: Data,
+    },
+    Processes,
+    Process(ProcessId),
+    Sources(DeploymentId),
     Load(InstanceId),
     Journal(InstanceId),
-    /// With `wrong_net`, the call passes a net that does not fit the instance.
     Fire {
         id: InstanceId,
         fire: FireArgs,
-        wrong_net: bool,
     },
     Lease {
         entry: OutboxId,
@@ -452,7 +505,6 @@ enum Call {
     Answer {
         entry: OutboxId,
         answer: Answer,
-        wrong_net: bool,
     },
     Outbox(InstanceId),
     Scan,
@@ -469,6 +521,7 @@ impl Call {
     /// The kind of write, or `None` for a read.
     fn write(&self) -> Option<&'static str> {
         match self {
+            Call::Deploy { .. } => Some("deploy"),
             Call::Create { .. } => Some("create"),
             Call::Fire { .. } => Some("fire"),
             Call::Lease { .. } => Some("lease"),
@@ -500,42 +553,58 @@ impl Call {
     }
 }
 
+/// The bundle that a deployment of `template` with `counts` stores, broken as `broken` says.
+fn bundle_of(template: &Template, counts: &[usize], broken: Option<&str>) -> Bundle {
+    let mut bundle = Bundle::of(vec![template.process(counts)]);
+    match broken {
+        None => {}
+        Some("counts") => bundle.processes[0].counts.push(1),
+        Some("source") => bundle.sources.clear(),
+        Some("name") => bundle.processes.push(bundle.processes[0].clone()),
+        Some("empty") => bundle.processes.clear(),
+        Some(other) => unreachable!("{other}"),
+    }
+    bundle
+}
+
 /// Runs `call` against `store`; the success value as text.
 fn apply<S: Store + ?Sized>(
     call: &Call,
-    net: &Net,
-    description: &Description,
+    template: &Template,
     store: &mut S,
 ) -> Result<String, StoreError> {
-    let schema = &description.schema;
     fn text<T: std::fmt::Debug>(r: Result<T, StoreError>) -> Result<String, StoreError> {
         r.map(|v| format!("{v:?}"))
     }
-    // A net with one more place than `net`: it fits no instance of `net`.
-    let other = Net::new(net.places() + 1, vec![], vec![]).unwrap();
-    let pick = |wrong: bool| if wrong { &other } else { net };
     match call {
-        Call::Create { counts, start } => text(store.create(net, counts, *start)),
-        Call::Load(id) => text(store.load(net, *id)),
+        Call::Deploy { counts, broken } => {
+            text(store.deploy(&bundle_of(template, counts, *broken)))
+        }
+        Call::Create {
+            process,
+            start,
+            data,
+        } => text(store.create(*process, *start, data)),
+        Call::Processes => text(store.processes()),
+        // TRANS-002, STORE-013: what a store hands out is what was deployed.
+        Call::Process(id) => text(
+            store
+                .process(*id)
+                .map(|d| (d.version.clone(), d.process.clone())),
+        ),
+        Call::Sources(id) => text(store.sources(*id)),
+        Call::Load(id) => text(store.load(*id)),
         Call::Journal(id) => text(store.journal(*id)),
-        Call::Fire {
-            id,
-            fire,
-            wrong_net,
-        } => text(store.fire(pick(*wrong_net), schema, *id, fire)),
+        Call::Fire { id, fire } => text(store.fire(*id, fire)),
         Call::Lease {
             entry,
             attempt,
             now,
         } => text(store.lease(*entry, *attempt, *now)),
-        Call::Answer {
-            entry,
-            answer,
-            wrong_net,
-        } => text(store.answer(pick(*wrong_net), schema, *entry, answer.clone())),
+        Call::Answer { entry, answer } => text(store.answer(*entry, answer.clone())),
         Call::Outbox(id) => text(store.outbox(*id)),
         Call::Scan => text(store.open_entries()),
-        Call::Step { id, .. } => text(driver::fire_next(store, net, description, *id)),
+        Call::Step { id, .. } => text(driver::fire_next(store, *id)),
     }
 }
 
@@ -637,25 +706,41 @@ fn some_time(rng: &mut Rng) -> u64 {
 }
 
 /// A random call, chosen with the help of the model store's state.
-fn random_call(
-    rng: &mut Rng,
-    net: &Net,
-    description: &Description,
-    model: &mut ModelStore,
-) -> Call {
+fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Call {
+    let (net, description) = (&template.net, &template.description);
+    let versions = model.processes().unwrap();
     let ids = model.instances().unwrap();
     let roll = rng.index(100);
-    if ids.is_empty() || roll < 8 {
-        let mut counts: Vec<usize> = (0..net.places()).map(|_| rng.index(4)).collect();
-        if rng.chance(10) {
-            counts.push(1);
-        }
+    // A new version with random initial counts, now and then a bundle that cannot be deployed.
+    if versions.is_empty() || roll < 2 {
+        let counts: Vec<usize> = (0..net.places()).map(|_| rng.index(4)).collect();
+        let broken = rng
+            .chance(15)
+            .then(|| ["counts", "source", "name", "empty"][rng.index(4)]);
+        return Call::Deploy { counts, broken };
+    }
+    if ids.is_empty() || roll < 10 {
+        let process = if rng.chance(5) {
+            versions.len() as u64 + 1 + rng.below(2)
+        } else {
+            versions[rng.index(versions.len())].id
+        };
         let start = if rng.chance(5) {
             ABOVE[rng.index(3)]
         } else {
             rng.below(1_000_000)
         };
-        return Call::Create { counts, start };
+        // Start data now and then, which may fail the check (DATA-007).
+        let data = if rng.chance(30) {
+            some_values(rng, &description.schema, None)
+        } else {
+            Data::new()
+        };
+        return Call::Create {
+            process,
+            start,
+            data,
+        };
     }
     if roll < 45 {
         if described(description) && rng.chance(45) {
@@ -712,17 +797,17 @@ fn random_call(
             },
             (false, _) => Answer::Timer,
         };
-        return Call::Answer {
-            entry: id,
-            answer,
-            wrong_net: rng.chance(14),
-        };
+        return Call::Answer { entry: id, answer };
     }
     let id = some_instance(rng, &ids);
-    match rng.index(4) {
+    let version = versions.len() as u64;
+    match rng.index(7) {
         0 => Call::Load(id),
         1 => Call::Journal(id),
         2 => Call::Outbox(id),
+        3 => Call::Processes,
+        4 => Call::Process(1 + rng.below(version + 1)),
+        5 => Call::Sources(rng.below(version + 2)),
         _ => Call::Scan,
     }
 }
@@ -735,7 +820,7 @@ fn random_step(
     id: InstanceId,
 ) -> Call {
     let mut skips = "";
-    if let Ok(instance) = model.load(net, id) {
+    if let Ok(instance) = model.load(id) {
         for t in 0..net.transition_count() {
             if !instance.marking.is_enabled(net, t) {
                 continue;
@@ -763,7 +848,7 @@ fn random_fire(
     ids: &[InstanceId],
 ) -> Call {
     let id = some_instance(rng, ids);
-    let Ok(instance) = model.load(net, id) else {
+    let Ok(instance) = model.load(id) else {
         return Call::Load(id);
     };
     let m = &instance.marking;
@@ -827,13 +912,19 @@ fn random_fire(
             effects: description.effects(transition).to_vec(),
             writes: random.clone(),
         };
-        if let Err(StoreError::Data(_)) = model.clone().fire(net, &description.schema, id, &fire) {
+        if let Err(StoreError::Data(_)) = model.clone().fire(id, &fire) {
             writes = random;
         }
     }
     let mut effects = description.effects(transition).to_vec();
     if rng.chance(6) {
-        match rng.index(4) {
+        match rng.index(5) {
+            // A lease duration above the range of the store, which a deployment does not take.
+            4 => {
+                if let Some(e) = effects.first_mut() {
+                    e.lease_duration = ABOVE[1 + rng.index(2)];
+                }
+            }
             0 => {
                 effects.pop();
             }
@@ -870,14 +961,43 @@ fn random_fire(
             effects,
             writes,
         },
-        wrong_net: rng.chance(3),
     }
 }
 
 /// Asserts that both stores hold the same instances and outbox entries, and that every instance passes the
 /// consistency check.
+/// Asserts that both stores hold the same process versions, each with the process that was deployed, and the same
+/// sources (TRANS-002, STORE-013). They change only with a deployment; the SQLite store loads them again after a
+/// reopen.
+fn assert_same_processes(model: &mut ModelStore, sqlite: &mut SqliteStore, context: &str) {
+    let versions = model.processes().unwrap();
+    assert_eq!(
+        sqlite.processes().unwrap(),
+        versions,
+        "{context}: process versions"
+    );
+    for v in &versions {
+        let (stored, expected) = (sqlite.process(v.id).unwrap(), model.process(v.id).unwrap());
+        assert_eq!(
+            stored.version, expected.version,
+            "{context}: version {}",
+            v.id
+        );
+        assert_eq!(
+            stored.process, expected.process,
+            "{context}: process {}",
+            v.id
+        );
+        assert_eq!(
+            sqlite.sources(v.deployment).unwrap(),
+            model.sources(v.deployment).unwrap(),
+            "{context}: sources of {}",
+            v.deployment
+        );
+    }
+}
+
 fn assert_same_state(
-    net: &Net,
     description: &Description,
     model: &mut ModelStore,
     sqlite: &mut SqliteStore,
@@ -887,8 +1007,8 @@ fn assert_same_state(
     assert_eq!(sqlite.instances().unwrap(), ids, "{context}: instances");
     for id in ids {
         assert_eq!(
-            sqlite.load(net, id).unwrap(),
-            model.load(net, id).unwrap(),
+            sqlite.load(id).unwrap(),
+            model.load(id).unwrap(),
             "{context}: instance {id}"
         );
         assert_eq!(
@@ -904,9 +1024,9 @@ fn assert_same_state(
         // FIRE-004, FIRE-007, FIRE-009, FIRE-010, STORE-010, DATA-004; on a described net also EXEC-003, DATA-003 and
         // DATA-005: every firing had its guard and the writes of its data function.
         if described(description) {
-            driver::check(sqlite, net, description, id).unwrap();
+            driver::check(sqlite, id).unwrap();
         } else {
-            driver::check_stored(sqlite, net, description, id).unwrap();
+            driver::check_stored(sqlite, id).unwrap();
         }
     }
     // FIRE-006: the outbox scan finds the open entries.
@@ -960,12 +1080,16 @@ impl Coverage {
 /// store interface promises them; accepted unset writes; and firing steps of the driver that pass over a transition
 /// whose guard does not hold or cannot be evaluated, or find nothing to fire. Rarer outcomes (a deadline or a value out
 /// of range in a firing, a stale failure, a result outside the domain) occur too, but are not required.
-const MUST_COVER: [(&str, &str); 42] = [
+const MUST_COVER: [(&str, &str); 45] = [
+    ("deploy", "Ok"),
+    ("deploy", "Bundle"),
+    ("create", "Ok"),
+    ("create", "NoProcess"),
+    ("create", "Data"),
     ("fire", "Ok"),
     ("fire", "Ok:completed"),
     ("fire", "Completed"),
     ("fire", "Stale"),
-    ("fire", "WrongNet"),
     ("fire", "NotEnabled"),
     ("fire", "WrongEffects"),
     ("fire", "Data:Undeclared"),
@@ -997,7 +1121,6 @@ const MUST_COVER: [(&str, &str); 42] = [
     ("timer", "NoEntry"),
     ("timer", "WrongKind"),
     ("timer", "EntryClosed"),
-    ("answer", "WrongNet"),
     ("unset", "Ok"),
     ("step", "Ok"),
     ("step", "Ok:none"),
@@ -1006,9 +1129,13 @@ const MUST_COVER: [(&str, &str); 42] = [
 ];
 
 /// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets.
-fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> (Net, Description) {
+fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> Template {
     if n == 0 && example_first {
-        (example::net(), Description::default())
+        Template {
+            net: example::net(),
+            description: Description::default(),
+            inbox: None,
+        }
     } else {
         random_net(rng)
     }
@@ -1032,23 +1159,27 @@ fn differential(
     let mut coverage = Coverage::default();
     let mut n = 0;
     while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing().is_empty()) {
-        let (net, description) = net_of_run(&mut rng, n, profile == Profile::Dev);
+        let template = net_of_run(&mut rng, n, profile == Profile::Dev);
         let scratch = Scratch::new(test);
         let mut model = ModelStore::new();
         let mut sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
         for c in 0..calls {
             // Durability across a close: reopening the store keeps every committed call. STORE-002
-            if rng.chance(5) {
+            let reopened = rng.chance(5);
+            if reopened {
                 drop(sqlite);
                 sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
             }
-            let call = random_call(&mut rng, &net, &description, &mut model);
-            let expected = apply(&call, &net, &description, &mut model);
-            let actual = apply(&call, &net, &description, &mut sqlite);
+            let call = random_call(&mut rng, &template, &mut model);
+            let expected = apply(&call, &template, &mut model);
+            let actual = apply(&call, &template, &mut sqlite);
             let context = format!("net {n} call {c} ({call:?})");
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
-            assert_same_state(&net, &description, &mut model, &mut sqlite, &context);
+            if reopened || call.write() == Some("deploy") {
+                assert_same_processes(&mut model, &mut sqlite, &context);
+            }
+            assert_same_state(&template.description, &mut model, &mut sqlite, &context);
         }
         n += 1;
     }
@@ -1064,14 +1195,15 @@ fn differential(
 }
 
 // FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-008, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009,
-// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004, DATA-005, DATA-006, EXEC-003, EXEC-004,
-// EXEC-005, EXEC-007: on random nets
-// with effects, timers and random schemas with domains the SQLite store behaves exactly like the model store: firings
-// with their writes (unset writes included) and outbox entries with their inputs, completions, leases, answers with
-// their values and the outbox scan, including failed writes (also those to complete instances), which change nothing.
-// On nets with random guards and data functions the firings are those of the description, and the firing step of the
-// driver passes over guards that do not hold or cannot be evaluated alike on both stores. The run must exercise every
-// outcome in `MUST_COVER`.
+// STORE-010, STORE-011, STORE-013, NET-003, DATA-001, DATA-002, DATA-003, DATA-004, DATA-005, DATA-006, DATA-007,
+// EXEC-001, EXEC-003, EXEC-004, EXEC-005, EXEC-007, EXEC-008, TRANS-002: on random nets with effects, timers and random
+// schemas with domains the SQLite store behaves exactly like the model store: deployments of new versions (and of
+// bundles that cannot be deployed), whose nets and descriptions read back as they were deployed, also after a reopen;
+// creations with start data; firings with their writes (unset writes included) and outbox entries with their inputs,
+// completions with the guards of the stored description, leases, answers with their values and the outbox scan,
+// including failed writes (also those to complete instances), which change nothing. On nets with random guards and
+// data functions the firings are those of the description, and the firing step of the driver passes over guards that
+// do not hold or cannot be evaluated alike on both stores. The run must exercise every outcome in `MUST_COVER`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
     let test = "sqlite_store_agrees_with_the_model_store";
@@ -1130,23 +1262,23 @@ fn a_failed_run_prints_its_seed() {
 }
 
 /// The kinds of write a fault can hit.
-const WRITES: [&str; 4] = ["create", "fire", "lease", "answer"];
+const WRITES: [&str; 5] = ["deploy", "create", "fire", "lease", "answer"];
 
 /// One run with a fault in the `skip + 1`-th accepted write of kind `target`. Returns false if the run ended before
 /// such a write came up.
 fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &str) -> bool {
-    let (net, description) = random_net(rng);
+    let template = random_net(rng);
     let scratch = Scratch::new(test);
     let mut model = ModelStore::new();
     let mut store = Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
     let mut skip = rng.below(3);
     for _ in 0..400 {
-        let call = random_call(rng, &net, &description, &mut model);
+        let call = random_call(rng, &template, &mut model);
         let mut after = model.clone();
-        let accepted = apply(&call, &net, &description, &mut after).is_ok();
+        let accepted = apply(&call, &template, &mut after).is_ok();
         if call.write() == Some(target) && accepted && skip == 0 {
             store.fail_next(fault);
-            let actual = apply(&call, &net, &description, &mut store);
+            let actual = apply(&call, &template, &mut store);
             assert!(
                 matches!(actual, Err(StoreError::CommitFailed(_))),
                 "{context}: {actual:?}"
@@ -1158,10 +1290,10 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
             }
             // STORE-005: after the error the store accepts no further calls, reads included.
             for _ in 0..5 {
-                let call = random_call(rng, &net, &description, &mut model);
+                let call = random_call(rng, &template, &mut model);
                 assert!(
                     matches!(
-                        apply(&call, &net, &description, &mut store),
+                        apply(&call, &template, &mut store),
                         Err(StoreError::Stopped)
                     ),
                     "{context}: {call:?} after the fault"
@@ -1170,16 +1302,17 @@ fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &st
             // The restart sees the write exactly if it was durable. STORE-001, STORE-002
             drop(store.into_inner());
             let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-            assert_same_state(&net, &description, &mut model, &mut sqlite, context);
+            assert_same_processes(&mut model, &mut sqlite, context);
+            assert_same_state(&template.description, &mut model, &mut sqlite, context);
             return true;
         }
         if call.write() == Some(target) && accepted {
             skip -= 1;
         }
-        let actual = apply(&call, &net, &description, &mut store);
+        let actual = apply(&call, &template, &mut store);
         assert_eq!(
             outcome(&actual),
-            outcome(&apply(&call, &net, &description, &mut model)),
+            outcome(&apply(&call, &template, &mut model)),
             "{context}: {call:?}"
         );
     }
@@ -1208,7 +1341,7 @@ fn faults(test: &str, rounds: usize) {
     }
     eprintln!(
         "{test}: {} faults in accepted writes, {runs} runs",
-        rounds * 8
+        rounds * 2 * WRITES.len()
     );
 }
 
@@ -1224,74 +1357,46 @@ fn a_failed_commit_stops_the_store_and_either_outcome_recovers() {
 
 // ---- Through the store thread ----
 
-/// The nets of a run as the store thread receives them: the net, one more place (it fits no instance), the schema.
-struct Shared {
-    net: Arc<Net>,
-    other: Arc<Net>,
-    schema: Arc<DataSchema>,
-}
-
-impl Shared {
-    fn new(net: Net, schema: &DataSchema) -> Shared {
-        let other = Net::new(net.places() + 1, vec![], vec![]).unwrap();
-        Shared {
-            net: Arc::new(net),
-            other: Arc::new(other),
-            schema: Arc::new(schema.clone()),
-        }
-    }
-
-    fn pick(&self, wrong: bool) -> Arc<Net> {
-        Arc::clone(if wrong { &self.other } else { &self.net })
-    }
-
-    /// The write that `call` stands for, or `None` for a read; as `apply` does it.
-    fn write(&self, call: &Call) -> Option<Write> {
-        Some(match call {
-            Call::Create { counts, start } => Write::Create {
-                net: Arc::clone(&self.net),
-                counts: counts.clone(),
-                start: *start,
-            },
-            Call::Fire {
-                id,
-                fire,
-                wrong_net,
-            } => Write::Fire {
-                net: self.pick(*wrong_net),
-                schema: Arc::clone(&self.schema),
-                id: *id,
-                fire: fire.clone(),
-            },
-            Call::Lease {
-                entry,
-                attempt,
-                now,
-            } => Write::Lease {
-                entry: *entry,
-                attempt: *attempt,
-                now: *now,
-            },
-            Call::Answer {
-                entry,
-                answer,
-                wrong_net,
-            } => Write::Answer {
-                net: self.pick(*wrong_net),
-                schema: Arc::clone(&self.schema),
-                entry: *entry,
-                answer: answer.clone(),
-            },
-            _ => return None,
-        })
-    }
+/// The write that `call` stands for, or `None` for a read; as `apply` does it.
+fn write_of(call: &Call, template: &Template) -> Option<Write> {
+    Some(match call {
+        Call::Deploy { counts, broken } => Write::Deploy {
+            bundle: Arc::new(bundle_of(template, counts, *broken)),
+        },
+        Call::Create {
+            process,
+            start,
+            data,
+        } => Write::Create {
+            process: *process,
+            start: *start,
+            data: data.clone(),
+        },
+        Call::Fire { id, fire } => Write::Fire {
+            id: *id,
+            fire: fire.clone(),
+        },
+        Call::Lease {
+            entry,
+            attempt,
+            now,
+        } => Write::Lease {
+            entry: *entry,
+            attempt: *attempt,
+            now: *now,
+        },
+        Call::Answer { entry, answer } => Write::Answer {
+            entry: *entry,
+            answer: answer.clone(),
+        },
+        _ => return None,
+    })
 }
 
 /// `count` random writes on the net of run `n`, with the model store after each of them (`models[k]` after `k`
 /// writes) and the outcome of each in the model store.
 struct Run {
-    description: Description,
-    shared: Shared,
+    template: Template,
     calls: Vec<Call>,
     writes: Vec<Write>,
     outcomes: Vec<String>,
@@ -1300,22 +1405,21 @@ struct Run {
 
 impl Run {
     fn new(rng: &mut Rng, n: usize, count: usize) -> Run {
-        let (net, description) = net_of_run(rng, n, true);
+        let template = net_of_run(rng, n, true);
         let mut model = ModelStore::new();
         let mut w = Run {
-            shared: Shared::new(net, &description.schema),
-            description,
+            template,
             calls: Vec::new(),
             writes: Vec::new(),
             outcomes: Vec::new(),
             models: vec![model.clone()],
         };
         while w.writes.len() < count {
-            let call = random_call(rng, &w.shared.net, &w.description, &mut model);
-            let Some(write) = w.shared.write(&call) else {
+            let call = random_call(rng, &w.template, &mut model);
+            let Some(write) = write_of(&call, &w.template) else {
                 continue;
             };
-            let r = apply(&call, &w.shared.net, &w.description, &mut model);
+            let r = apply(&call, &w.template, &mut model);
             w.outcomes.push(outcome(&r));
             w.calls.push(call);
             w.writes.push(write);
@@ -1398,13 +1502,8 @@ fn thread_differential(test: &str, nets: usize, count: usize, group_commit: bool
         let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         let mut model = w.models[count].clone();
         let context = format!("net {n} after the thread");
-        assert_same_state(
-            &w.shared.net,
-            &w.description,
-            &mut model,
-            &mut sqlite,
-            &context,
-        );
+        assert_same_processes(&mut model, &mut sqlite, &context);
+        assert_same_state(&w.template.description, &mut model, &mut sqlite, &context);
     }
     eprintln!("{test}: {refused} refused writes");
     assert!(refused > 0, "no write was refused");
@@ -1473,13 +1572,8 @@ fn a_failed_group_commit_stops_the_replies_and_either_outcome_recovers() {
                     drop(ended.store);
                     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
                     let mut model = w.models[after].clone();
-                    assert_same_state(
-                        &w.shared.net,
-                        &w.description,
-                        &mut model,
-                        &mut sqlite,
-                        &context,
-                    );
+                    assert_same_processes(&mut model, &mut sqlite, &context);
+                    assert_same_state(&w.template.description, &mut model, &mut sqlite, &context);
                 }
             }
         }

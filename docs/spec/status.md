@@ -49,14 +49,14 @@ names is checked in review.
 | STORE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect |
 | STORE-011 | firing.md | open | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs |
 | STORE-012 | firing.md | open | - |
-| STORE-013 | firing.md | open | - |
+| STORE-013 | firing.md | tested | crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs, crates/statur-shell/tests/crash_recovery.rs |
 | DATA-001 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-compiler/tests/diagnostics.rs::data_type, crates/statur-compiler/tests/diagnostics.rs::data_unknown, crates/statur-store/tests/data.rs |
-| DATA-002 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-shell/tests/effects.rs, crates/statur-store/tests/data.rs |
-| DATA-003 | data.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/machine.rs, crates/statur-store/src/expr.rs, crates/statur-store/tests/data.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/src/driver.rs::check |
-| DATA-004 | data.md | open | crates/statur-store/src/driver.rs::check, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/crash_recovery.rs, crates/statur-store/tests/data.rs |
-| DATA-005 | data.md | tested | crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/guards.rs, crates/statur-store/src/expr.rs |
+| DATA-002 | data.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-shell/tests/effects.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/deploy.rs |
+| DATA-003 | data.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/machine.rs, crates/statur-store/src/expr.rs, crates/statur-store/tests/data.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/src/driver.rs::check, crates/statur-store/tests/deploy.rs |
+| DATA-004 | data.md | open | crates/statur-store/src/driver.rs::check, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/crash_recovery.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/deploy.rs |
+| DATA-005 | data.md | tested | crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/guards.rs, crates/statur-store/src/expr.rs, crates/statur-store/tests/deploy.rs |
 | DATA-006 | data.md | tested | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type, crates/statur-store/src/expr.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs |
-| DATA-007 | data.md | open | crates/statur-compiler/tests/diagnostics.rs::msg_out |
+| DATA-007 | data.md | open | crates/statur-compiler/tests/diagnostics.rs::msg_out, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs |
 | NET-001 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/rows.rs::lemma_rows_marking, crates/statur-core/tests/net.rs |
 | NET-002 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_enabled_iff_binding, crates/statur-core/src/net.rs::Marking::is_enabled, crates/statur-core/src/net.rs::Marking::lowest_binding, crates/statur-core/tests/net.rs |
 | NET-003 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_effect, crates/statur-core/src/proofs.rs::lemma_fire_withdraw, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-store/tests/differential.rs |
@@ -67,8 +67,8 @@ names is checked in review.
 | NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-shell/tests/timers.rs |
 | NET-009 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
 | NET-010 | net.md | open | crates/statur-core/src/proofs.rs::lemma_fire_withdraw, crates/statur-core/src/proofs.rs::lemma_fire_without_withdraw, crates/statur-core/src/proofs.rs::lemma_withdraw, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs |
-| TRANS-001 | translation.md | open | - |
-| TRANS-002 | translation.md | open | - |
+| TRANS-001 | translation.md | open | crates/statur-store/tests/deploy.rs |
+| TRANS-002 | translation.md | open | crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | TRANS-003 | translation.md | open | - |
 | TRANS-004 | translation.md | open | - |
 | TRANS-005 | translation.md | open | - |
@@ -83,14 +83,14 @@ names is checked in review.
 | TRANS-014 | translation.md | open | - |
 | TRANS-015 | translation.md | open | - |
 | TRANS-016 | translation.md | open | crates/statur-compiler/tests/diagnostics.rs::call_missing, crates/statur-compiler/tests/diagnostics.rs::call_data |
-| EXEC-001 | execution.md | open | crates/statur-store/src/exec.rs |
+| EXEC-001 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs |
 | EXEC-002 | execution.md | open | crates/statur-store/src/exec.rs |
-| EXEC-003 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
+| EXEC-003 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check, crates/statur-store/tests/completion.rs, crates/statur-store/tests/deploy.rs |
 | EXEC-004 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
 | EXEC-005 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check |
 | EXEC-006 | execution.md | open | - |
-| EXEC-007 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
-| EXEC-008 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs |
+| EXEC-007 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/completion.rs |
+| EXEC-008 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs |
 | SOUND-001 | soundness.md | open | crates/statur-check/src/lib.rs, crates/statur-check/tests/model_check.rs::the_report_is_deterministic, crates/statur-check/tests/model_check.rs::input_the_check_cannot_take_is_an_error |
 | SOUND-002 | soundness.md | open | crates/statur-check/src/explore.rs, crates/statur-check/tests/model_check.rs |
 | SOUND-003 | soundness.md | open | crates/statur-check/src/explore.rs, crates/statur-check/tests/model_check.rs::the_environment_answers_effects_and_expires_timers_in_any_order |

@@ -1,7 +1,15 @@
 //! The SQLite store: one database file in WAL mode, one writing connection, one transaction per write or one per
 //! group of writes (group commit), and reading connections for scans and tools (ADR 0006).
 
-use crate::data::{Data, DataError, DataSchema, Value, Writes};
+use crate::data::{
+    Data, DataError, DataSchema, Domain, Limits, Type, Value, Variable, Writes, apply_writes,
+};
+use crate::deploy::{
+    Bundle, Deployed, Deployment, DeploymentId, InboxKind, NetParts, Origin, Process, ProcessId,
+    ProcessVersion, Source,
+};
+use crate::driver::{Description, TransitionSpec};
+use crate::expr::{self, Assignment};
 use crate::profile::{self, Profile};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
@@ -11,21 +19,46 @@ use crate::store::{
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
-    Connection, OptionalExtension, Row as SqlRow, Transaction, TransactionBehavior, params,
+    Connection, OptionalExtension, Params, Row as SqlRow, Transaction, TransactionBehavior, params,
 };
-use statur_core::net::{Binding, Id, Marking, Net, Output, Timestamp, Token};
+use statur_core::net::{Binding, Id, Marking, Output, Request, Timestamp, Token, Transition};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// The schema.
 ///
-/// - `instance`: `version` is the number of journal records, `next_id` the lowest unused token id, `counts` the
-///   initial counts per place, `start` the start time of the instance, and `completed` whether its journal ends with
-///   the completion record (FIRE-008).
+/// Deployments (STORE-013, TRANS-001, TRANS-002, EXEC-001). Every row of these tables is written by the deployment
+/// that creates it and never changed.
+///
+/// - `deployment`: one row per deployment; `source` holds the source files of its bundle, by path.
+/// - `process`: one row per process version: its deployment and position in the bundle, its name and version of that
+///   name (`UNIQUE`), the path of its source file, its place and transition counts, and the limits of its instance
+///   data (DATA-002).
+/// - `place`: per place of the net its initial count, its name with node, file and line (TRANS-001), and for an inbox
+///   place its kind (`result`, `failure`, `timer` or `message` with the message name); `message_variable` holds the
+///   variables a message of that name may write (DATA-007).
+/// - `transition`: per transition its name with node, file and line, and its guard in the stored form of `expr`
+///   (DATA-005). `arc` holds the non-zero input (`pre`) and output (`post`) weights per transition and place,
+///   `withdraw` the withdrawn places of a transition in order (NET-010), and `assignment` its data function in order
+///   (DATA-003): a `set` with the stored form of its value, a `copy` with its source, or an `unset`.
+/// - `request`: the requests of a transition in order (NET-007): a timer with its place and duration, or an effect
+///   with its result and failure place and its effect spec (handler, attempt limit, lease duration, CONC-008);
+///   `request_variable` holds the input and result variables of an effect spec (FIRE-010, FIRE-011).
+/// - `declaration`: the data schema (DATA-001): per variable its type, its domain (`any`, a `range` from `lo` to `hi`,
+///   or `values` listed in `declaration_value`) and whether it is a control variable.
+///
+/// Instances.
+///
+/// - `instance`: `process` is the process version it was created from, `version` the number of journal records,
+///   `next_id` the lowest unused token id, `start` the start time of the instance, and `completed` whether its journal
+///   ends with the completion record (FIRE-008). Its initial counts are those of its process version.
+/// - `start_value`: the start data of an instance (DATA-007), which replay starts from (DATA-004).
 /// - `token`: the live tokens with their timestamps (NET-008); a token written into an inbox place names the outbox
 ///   entry it answers (`answers_position`, `answers_index`).
 /// - `journal`: the row with `seq = s` moved the instance from version `s - 1` to `s`. It is a firing (`kind =
@@ -44,14 +77,169 @@ const SCHEMA_VERSION: i64 = 6;
 /// A value is stored in an `ANY` column as an integer (`bool` as 0 or 1, `int`), as text or as a blob (`bytes`); its
 /// `type` column names its type, and a CHECK keeps both in agreement.
 const SCHEMA: &str = "
+CREATE TABLE deployment (
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1)
+) STRICT;
+CREATE TABLE source (
+    deployment INTEGER NOT NULL REFERENCES deployment (id),
+    path TEXT NOT NULL CHECK (path <> ''),
+    text TEXT NOT NULL,
+    PRIMARY KEY (deployment, path)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE process (
+    id INTEGER PRIMARY KEY CHECK (id >= 1),
+    deployment INTEGER NOT NULL REFERENCES deployment (id),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    name TEXT NOT NULL CHECK (name <> ''),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    source TEXT NOT NULL,
+    places INTEGER NOT NULL CHECK (places >= 0),
+    transitions INTEGER NOT NULL CHECK (transitions >= 0),
+    value_limit INTEGER NOT NULL CHECK (value_limit >= 0),
+    instance_limit INTEGER NOT NULL CHECK (instance_limit >= 0),
+    UNIQUE (name, version),
+    UNIQUE (deployment, position),
+    FOREIGN KEY (deployment, source) REFERENCES source (deployment, path)
+) STRICT;
+CREATE TABLE place (
+    process INTEGER NOT NULL REFERENCES process (id),
+    idx INTEGER NOT NULL CHECK (idx >= 0),
+    count INTEGER NOT NULL CHECK (count >= 0),
+    name TEXT NOT NULL CHECK (name <> ''),
+    node TEXT NOT NULL CHECK (node <> ''),
+    file TEXT NOT NULL,
+    line INTEGER NOT NULL CHECK (line >= 1),
+    inbox TEXT CHECK (inbox IN ('result', 'failure', 'timer', 'message')),
+    message TEXT,
+    PRIMARY KEY (process, idx),
+    CHECK (CASE WHEN inbox = 'message' THEN message IS NOT NULL ELSE message IS NULL END)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE message_variable (
+    process INTEGER NOT NULL,
+    place INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (process, place, name),
+    FOREIGN KEY (process, place) REFERENCES place (process, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE transition (
+    process INTEGER NOT NULL REFERENCES process (id),
+    idx INTEGER NOT NULL CHECK (idx >= 0),
+    name TEXT NOT NULL CHECK (name <> ''),
+    node TEXT NOT NULL CHECK (node <> ''),
+    file TEXT NOT NULL,
+    line INTEGER NOT NULL CHECK (line >= 1),
+    guard TEXT,
+    PRIMARY KEY (process, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE arc (
+    process INTEGER NOT NULL,
+    transition INTEGER NOT NULL,
+    place INTEGER NOT NULL,
+    pre INTEGER NOT NULL CHECK (pre >= 0),
+    post INTEGER NOT NULL CHECK (post >= 0),
+    PRIMARY KEY (process, transition, place),
+    CHECK (pre > 0 OR post > 0),
+    FOREIGN KEY (process, transition) REFERENCES transition (process, idx),
+    FOREIGN KEY (process, place) REFERENCES place (process, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE withdraw (
+    process INTEGER NOT NULL,
+    transition INTEGER NOT NULL,
+    idx INTEGER NOT NULL CHECK (idx >= 0),
+    place INTEGER NOT NULL,
+    PRIMARY KEY (process, transition, idx),
+    FOREIGN KEY (process, transition) REFERENCES transition (process, idx),
+    FOREIGN KEY (process, place) REFERENCES place (process, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE request (
+    process INTEGER NOT NULL,
+    transition INTEGER NOT NULL,
+    idx INTEGER NOT NULL CHECK (idx >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('effect', 'timer')),
+    place INTEGER,
+    duration INTEGER CHECK (duration >= 0),
+    result_place INTEGER,
+    failure_place INTEGER,
+    handler TEXT CHECK (handler <> ''),
+    attempt_limit INTEGER CHECK (attempt_limit >= 1),
+    lease_duration INTEGER CHECK (lease_duration >= 0),
+    PRIMARY KEY (process, transition, idx),
+    FOREIGN KEY (process, transition) REFERENCES transition (process, idx),
+    FOREIGN KEY (process, place) REFERENCES place (process, idx),
+    FOREIGN KEY (process, result_place) REFERENCES place (process, idx),
+    FOREIGN KEY (process, failure_place) REFERENCES place (process, idx),
+    CHECK (CASE kind
+        WHEN 'timer' THEN place IS NOT NULL AND duration IS NOT NULL AND result_place IS NULL
+            AND failure_place IS NULL AND handler IS NULL AND attempt_limit IS NULL AND lease_duration IS NULL
+        ELSE place IS NULL AND duration IS NULL AND result_place IS NOT NULL AND failure_place IS NOT NULL
+            AND handler IS NOT NULL AND attempt_limit IS NOT NULL AND lease_duration IS NOT NULL
+    END)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE request_variable (
+    process INTEGER NOT NULL,
+    transition INTEGER NOT NULL,
+    request INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('input', 'result')),
+    name TEXT NOT NULL,
+    PRIMARY KEY (process, transition, request, role, name),
+    FOREIGN KEY (process, transition, request) REFERENCES request (process, transition, idx)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE assignment (
+    process INTEGER NOT NULL,
+    transition INTEGER NOT NULL,
+    idx INTEGER NOT NULL CHECK (idx >= 0),
+    kind TEXT NOT NULL CHECK (kind IN ('set', 'copy', 'unset')),
+    target TEXT NOT NULL,
+    source TEXT,
+    value TEXT,
+    PRIMARY KEY (process, transition, idx),
+    FOREIGN KEY (process, transition) REFERENCES transition (process, idx),
+    CHECK (CASE kind
+        WHEN 'set' THEN value IS NOT NULL AND source IS NULL
+        WHEN 'copy' THEN source IS NOT NULL AND value IS NULL
+        ELSE source IS NULL AND value IS NULL
+    END)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE declaration (
+    process INTEGER NOT NULL REFERENCES process (id),
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('bool', 'int', 'text', 'bytes')),
+    domain TEXT NOT NULL CHECK (domain IN ('any', 'range', 'values')),
+    lo INTEGER,
+    hi INTEGER,
+    control INTEGER NOT NULL CHECK (control IN (0, 1)),
+    PRIMARY KEY (process, name),
+    CHECK ((domain = 'range') = (lo IS NOT NULL) AND (domain = 'range') = (hi IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+CREATE TABLE declaration_value (
+    process INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (process, name, value),
+    FOREIGN KEY (process, name) REFERENCES declaration (process, name)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE instance (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id >= 1),
+    process INTEGER NOT NULL REFERENCES process (id),
     version INTEGER NOT NULL CHECK (version >= 0),
-    counts TEXT NOT NULL,
     next_id INTEGER NOT NULL CHECK (next_id >= 0),
     start INTEGER NOT NULL CHECK (start >= 0),
     completed INTEGER NOT NULL CHECK (completed IN (0, 1))
 ) STRICT;
+CREATE TABLE start_value (
+    instance INTEGER NOT NULL REFERENCES instance (id),
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    value ANY NOT NULL,
+    PRIMARY KEY (instance, name),
+    CHECK (CASE type
+        WHEN 'bool' THEN typeof(value) = 'integer' AND value IN (0, 1)
+        WHEN 'int' THEN typeof(value) = 'integer'
+        WHEN 'text' THEN typeof(value) = 'text'
+        WHEN 'bytes' THEN typeof(value) = 'blob'
+        ELSE 0
+    END)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE token (
     instance INTEGER NOT NULL REFERENCES instance (id),
     id INTEGER NOT NULL CHECK (id >= 0),
@@ -180,6 +368,7 @@ pub struct SqliteStore {
     profile: Profile,
     path: PathBuf,
     stopped: bool,
+    processes: Processes,
     /// Held, never read: the lock lasts as long as the file is open.
     _lock: File,
 }
@@ -215,11 +404,13 @@ impl SqliteStore {
         }
         let mut conn = profile::open_connection(path, profile)?;
         init_schema(&mut conn)?;
+        let processes = Processes::of_writer(&conn)?;
         Ok(SqliteStore {
             conn,
             profile,
             path: path.to_path_buf(),
             stopped: false,
+            processes,
             _lock: lock,
         })
     }
@@ -296,35 +487,47 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 impl Store for SqliteStore {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        self.write_with(|conn, processes| deploy_in(conn, processes, bundle))
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        read_processes(self.reads()?)
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.running()?;
+        read_process(&mut self.conn, &self.processes, id)
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        read_sources(self.reads()?, id)
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
-        self.write(|conn| create_in(conn, net, counts, start))
+        self.write_with(|conn, processes| create_in(conn, processes, process, start, data))
     }
 
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         read_instances(self.reads()?)
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        read_load(self.reads()?, net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        self.running()?;
+        read_load(&mut self.conn, &self.processes, id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         read_journal(self.reads()?, id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
-        self.write(|conn| fire_in(conn, net, schema, id, fire))
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+        self.write_with(|conn, processes| fire_in(conn, processes, id, fire))
     }
 
     fn lease(
@@ -336,14 +539,8 @@ impl Store for SqliteStore {
         self.write(|conn| lease_in(conn, entry, attempt, now))
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
-        self.write(|conn| answer_in(conn, net, schema, entry, &answer))
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        self.write_with(|conn, processes| answer_in(conn, processes, entry, &answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
@@ -360,11 +557,93 @@ impl GroupStore for SqliteStore {
         &mut self,
         writes: &[Write],
     ) -> Result<Vec<Result<Reply, StoreError>>, StoreError> {
-        self.group(writes, write_in)
+        let processes = std::mem::take(&mut self.processes);
+        let results = self.group(writes, |conn, w| write_in(conn, &processes, w));
+        self.processes = processes;
+        self.settle();
+        results
+    }
+}
+
+/// The process versions a store or a reader has loaded, each built once: a committed version never changes
+/// (STORE-013).
+///
+/// A write may load a version that its own transaction deployed and that a rollback may still undo; the id would then
+/// be issued again, to another bundle. So only versions up to `committed`, the highest id known to be committed, are
+/// kept. A deployment marks the set as `pending`; after the write or group has ended, the store reads the highest
+/// committed id again. A reader sees only committed versions and keeps every one.
+#[derive(Debug)]
+struct Processes {
+    loaded: RefCell<BTreeMap<ProcessId, Arc<Deployed>>>,
+    committed: Cell<ProcessId>,
+    pending: Cell<bool>,
+}
+
+impl Default for Processes {
+    /// The versions of a reader: every one it loads is committed.
+    fn default() -> Processes {
+        Processes {
+            loaded: RefCell::new(BTreeMap::new()),
+            committed: Cell::new(ProcessId::MAX),
+            pending: Cell::new(false),
+        }
+    }
+}
+
+impl Processes {
+    /// The versions of the writing connection `conn`, with the highest committed id read from it.
+    fn of_writer(conn: &Connection) -> Result<Processes, StoreError> {
+        let processes = Processes {
+            committed: Cell::new(0),
+            ..Processes::default()
+        };
+        processes.refresh(conn)?;
+        Ok(processes)
+    }
+
+    /// Reads the highest committed id after a deployment, outside a transaction.
+    fn refresh(&self, conn: &Connection) -> Result<(), StoreError> {
+        let max: i64 =
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM process", [], |r| r.get(0))?;
+        self.committed.set(unsigned(max, "process id")?);
+        self.pending.set(false);
+        Ok(())
+    }
+
+    /// The process version `id`, loaded once if it is committed.
+    fn get(&self, conn: &Connection, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        if let Some(d) = self.loaded.borrow().get(&id) {
+            return Ok(Arc::clone(d));
+        }
+        let d = Arc::new(load_process(conn, id)?);
+        if id <= self.committed.get() {
+            self.loaded.borrow_mut().insert(id, Arc::clone(&d));
+        }
+        Ok(d)
     }
 }
 
 impl SqliteStore {
+    /// As `write`, with the process versions of the store.
+    fn write_with<T>(
+        &mut self,
+        f: impl FnOnce(&Connection, &Processes) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let processes = std::mem::take(&mut self.processes);
+        let result = self.write(|conn| f(conn, &processes));
+        self.processes = processes;
+        self.settle();
+        result
+    }
+
+    /// After a write or group that deployed, reads the highest committed process id (see `Processes`). If that read
+    /// fails, the set stays pending and keeps no new version until a later write reads it.
+    fn settle(&mut self) {
+        if self.processes.pending.get() && !self.stopped {
+            let _ = self.processes.refresh(&self.conn);
+        }
+    }
+
     /// Runs `f` in a write transaction of its own and commits it; a failure of `f` rolls the transaction back.
     fn write<T>(
         &mut self,
@@ -476,6 +755,7 @@ pub struct Reader {
     conn: Connection,
     path: PathBuf,
     profile: Profile,
+    processes: Processes,
 }
 
 impl SqliteStore {
@@ -491,6 +771,7 @@ impl Reader {
             conn: profile::open_reader(path, profile)?,
             path: path.to_path_buf(),
             profile,
+            processes: Processes::default(),
         })
     }
 
@@ -504,9 +785,24 @@ impl Reader {
         read_instances(&mut self.conn)
     }
 
+    /// As `Store::processes`.
+    pub fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        read_processes(&mut self.conn)
+    }
+
+    /// As `Store::process`.
+    pub fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        read_process(&mut self.conn, &self.processes, id)
+    }
+
+    /// As `Store::sources`.
+    pub fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        read_sources(&mut self.conn, id)
+    }
+
     /// As `Store::load`.
-    pub fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        read_load(&mut self.conn, net, id)
+    pub fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        read_load(&mut self.conn, &self.processes, id)
     }
 
     /// As `Store::journal`.
@@ -542,21 +838,97 @@ fn read_instances(conn: &mut Connection) -> Result<Vec<InstanceId>, StoreError> 
         .collect()
 }
 
-fn read_load(conn: &mut Connection, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+fn read_load(
+    conn: &mut Connection,
+    processes: &Processes,
+    id: InstanceId,
+) -> Result<Instance, StoreError> {
     let tx = read_tx(conn)?;
     let row = read_instance(&tx, id)?;
-    let (marking, answers) = read_marking(&tx, net, &row)?;
+    let deployed = processes.get(&tx, row.process)?;
+    let (marking, answers) = read_marking(&tx, &deployed.net, &row)?;
     let data = read_data(&tx, row.stored_id)?;
+    let start = read_values(&tx, "start_value", row.stored_id)?;
     tx.finish()?;
     Ok(Instance {
         id,
+        process: row.process,
         version: row.version,
-        counts: row.counts,
+        counts: deployed.process.counts.clone(),
+        start,
         marking,
         answers,
         data,
         completed: row.completed,
     })
+}
+
+fn read_processes(conn: &mut Connection) -> Result<Vec<ProcessVersion>, StoreError> {
+    let tx = read_tx(conn)?;
+    let versions = rows(
+        &tx,
+        "SELECT id, name, version, deployment FROM process ORDER BY id",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(id, name, version, deployment)| {
+        Ok(ProcessVersion {
+            id: unsigned(id, "process id")?,
+            name,
+            version: unsigned(version, "process version")?,
+            deployment: unsigned(deployment, "deployment id")?,
+        })
+    })
+    .collect::<Result<Vec<_>, StoreError>>()?;
+    tx.finish()?;
+    Ok(versions)
+}
+
+fn read_process(
+    conn: &mut Connection,
+    processes: &Processes,
+    id: ProcessId,
+) -> Result<Arc<Deployed>, StoreError> {
+    let tx = read_tx(conn)?;
+    let deployed = processes.get(&tx, id)?;
+    tx.finish()?;
+    Ok(deployed)
+}
+
+fn read_sources(conn: &mut Connection, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+    let tx = read_tx(conn)?;
+    let Ok(stored) = to_stored(id) else {
+        return Err(StoreError::NoDeployment(id));
+    };
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deployment WHERE id = ?1)",
+        [stored],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(StoreError::NoDeployment(id));
+    }
+    let sources = rows(
+        &tx,
+        "SELECT path, text FROM source WHERE deployment = ?1 ORDER BY path",
+        [stored],
+        |r| {
+            Ok(Source {
+                path: r.get(0)?,
+                text: r.get(1)?,
+            })
+        },
+    )?;
+    tx.finish()?;
+    Ok(sources)
 }
 
 fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, StoreError> {
@@ -670,52 +1042,76 @@ fn read_open_entries(conn: &mut Connection) -> Result<Vec<OutboxEntry>, StoreErr
 // transaction of a group, under a savepoint (`group`).
 
 /// The write `w`.
-fn write_in(conn: &Connection, w: &Write) -> Result<Reply, StoreError> {
+fn write_in(conn: &Connection, processes: &Processes, w: &Write) -> Result<Reply, StoreError> {
     match w {
-        Write::Create { net, counts, start } => {
-            create_in(conn, net, counts, *start).map(Reply::Created)
-        }
-        Write::Fire {
-            net,
-            schema,
-            id,
-            fire,
-        } => fire_in(conn, net, schema, *id, fire).map(Reply::Fired),
+        Write::Deploy { bundle } => deploy_in(conn, processes, bundle).map(Reply::Deployed),
+        Write::Create {
+            process,
+            start,
+            data,
+        } => create_in(conn, processes, *process, *start, data).map(Reply::Created),
+        Write::Fire { id, fire } => fire_in(conn, processes, *id, fire).map(Reply::Fired),
         Write::Lease {
             entry,
             attempt,
             now,
         } => lease_in(conn, *entry, *attempt, *now).map(Reply::Leased),
-        Write::Answer {
-            net,
-            schema,
-            entry,
-            answer,
-        } => answer_in(conn, net, schema, *entry, answer).map(Reply::Accepted),
+        Write::Answer { entry, answer } => {
+            answer_in(conn, processes, *entry, answer).map(Reply::Accepted)
+        }
     }
 }
 
 fn create_in(
     conn: &Connection,
-    net: &Net,
-    counts: &[usize],
+    processes: &Processes,
+    process: ProcessId,
     start: Timestamp,
+    data: &Data,
 ) -> Result<InstanceId, StoreError> {
-    let marking = Marking::initial(net, counts, start)?;
+    // The id is the caller's, so the row must exist (see `Processes`).
+    let stored_process = to_stored(process).map_err(|_| StoreError::NoProcess(process))?;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM process WHERE id = ?1)",
+        [stored_process],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(StoreError::NoProcess(process));
+    }
+    let deployed = processes.get(conn, process)?;
+    let (net, description) = (&*deployed.net, deployed.description());
+    let marking = Marking::initial(net, &deployed.process.counts, start)?;
     check_stored(marking.next_id())?;
+    check_stored(start)?;
+    // DATA-007: the start data are checked like any write.
+    let writes: Writes = data
+        .iter()
+        .map(|(n, v)| (n.clone(), Some(v.clone())))
+        .collect();
+    check_writes(&description.schema, &Data::new(), &writes, None).map_err(StoreError::Data)?;
     // `AUTOINCREMENT` issues ids in increasing order and never reuses one that was committed (FIRE-009).
     conn.execute(
-        "INSERT INTO instance (version, counts, next_id, start, completed) VALUES (0, ?1, ?2, ?3, 0)",
-        params![
-            encode_counts(counts),
-            to_stored(marking.next_id())?,
-            to_stored(start)?
-        ],
+        "INSERT INTO instance (process, version, next_id, start, completed) VALUES (?1, 0, ?2, ?3, 0)",
+        params![stored_process, to_stored(marking.next_id())?, to_stored(start)?],
     )?;
     let id = conn.last_insert_rowid();
     insert_tokens(conn, id, marking.token_slice())?;
-    // FIRE-008, STORE-011: an instance that starts complete is completed by its creation.
-    if is_complete(net, &marking, false) {
+    {
+        let mut variable = conn.prepare(
+            "INSERT INTO variable (instance, name, type, value) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let mut start_value = conn.prepare(
+            "INSERT INTO start_value (instance, name, type, value) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (name, value) in data {
+            let (ty, value) = encode_value(value);
+            variable.execute(params![id, name, ty, value])?;
+            start_value.execute(params![id, name, ty, value])?;
+        }
+    }
+    // FIRE-008, STORE-011, EXEC-007: an instance that starts complete is completed by its creation.
+    if is_complete(net, description, &marking, data, false) {
         complete_in(conn, id, 1)?;
     }
     Ok(id as InstanceId)
@@ -723,8 +1119,7 @@ fn create_in(
 
 fn fire_in(
     tx: &Connection,
-    net: &Net,
-    schema: &DataSchema,
+    processes: &Processes,
     id: InstanceId,
     fire: &FireArgs,
 ) -> Result<Commit, StoreError> {
@@ -741,6 +1136,9 @@ fn fire_in(
             actual: row.version,
         });
     }
+    let deployed = processes.get(tx, row.process)?;
+    let (net, description) = (&*deployed.net, deployed.description());
+    let schema = &description.schema;
     let (mut marking, _) = read_marking(tx, net, &row)?;
     let consumed = &fire.binding;
     let firing = marking.fire(net, t, consumed.clone())?;
@@ -761,11 +1159,20 @@ fn fire_in(
     )?;
     let stored_version = to_stored(new_version)?;
     check_writes(schema, &data, &fire.writes, None).map_err(StoreError::Data)?;
-    // FIRE-008, STORE-011: whether the firing leaves the instance complete. A firing closes no entry, so the open
-    // entries after it are those before it and those it creates.
-    let completes = entries.is_empty()
-        && marking.token_slice().is_empty()
-        && is_complete(net, &marking, has_open_entry(tx, instance)?);
+    // FIRE-008, STORE-011, EXEC-007: whether the firing leaves the instance complete, with the guards of the
+    // description on the data after the writes. A firing closes no entry, so the open entries after it are those
+    // before it and those it creates.
+    let completes = entries.is_empty() && marking.token_slice().is_empty() && {
+        let mut after = data.clone();
+        apply_writes(&mut after, &fire.writes);
+        is_complete(
+            net,
+            description,
+            &marking,
+            &after,
+            has_open_entry(tx, instance)?,
+        )
+    };
     let completion = if completes {
         Some(to_stored(
             new_version.checked_add(1).ok_or(StoreError::OutOfRange)?,
@@ -873,8 +1280,7 @@ fn lease_in(
 
 fn answer_in(
     tx: &Connection,
-    net: &Net,
-    schema: &DataSchema,
+    processes: &Processes,
     entry: OutboxId,
     answer: &Answer,
 ) -> Result<Accepted, StoreError> {
@@ -884,6 +1290,8 @@ fn answer_in(
     let current = read_entry(tx, entry)?;
     let (place, time, outcome) = answered_by(&current, answer)?;
     let row = read_instance(tx, entry.instance)?;
+    let deployed = processes.get(tx, row.process)?;
+    let (net, schema) = (&*deployed.net, &deployed.description().schema);
     let (mut marking, _) = read_marking(tx, net, &row)?;
     let write = marking.write_inbox(net, place, time)?;
     check_stored(marking.next_id())?;
@@ -958,8 +1366,8 @@ fn answer_in(
 struct Row {
     /// The instance id as stored.
     stored_id: i64,
+    process: ProcessId,
     version: Version,
-    counts: Vec<usize>,
     next: Id,
     start: Timestamp,
     completed: bool,
@@ -971,12 +1379,12 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
     };
     let row = conn
         .query_row(
-            "SELECT version, counts, next_id, start, completed FROM instance WHERE id = ?1",
+            "SELECT version, process, next_id, start, completed FROM instance WHERE id = ?1",
             [stored_id],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, bool>(4)?,
@@ -988,7 +1396,7 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
     Ok(Row {
         stored_id,
         version: unsigned(row.0, "version")?,
-        counts: decode_counts(&row.1)?,
+        process: unsigned(row.1, "process id")?,
         next: unsigned(row.2, "next id")?,
         start: unsigned(row.3, "start time")?,
         completed: row.4,
@@ -998,12 +1406,9 @@ fn read_instance(conn: &Connection, id: InstanceId) -> Result<Row, StoreError> {
 /// The marking of the instance in `row`, checked by `Marking::from_parts`, and the entries its inbox tokens answer.
 fn read_marking(
     conn: &Connection,
-    net: &Net,
+    net: &statur_core::net::Net,
     row: &Row,
 ) -> Result<(Marking, Vec<(Id, OutboxId)>), StoreError> {
-    if row.counts.len() != net.places() {
-        return Err(StoreError::WrongNet);
-    }
     let mut stmt = conn.prepare(
         "SELECT id, place, time, answers_position, answers_index FROM token WHERE instance = ?1 ORDER BY id",
     )?;
@@ -1333,12 +1738,693 @@ fn insert_entry(conn: &Connection, entry: &OutboxEntry) -> Result<(), StoreError
     Ok(())
 }
 
+// ---- Deployments ----
+
+/// Stores the deployment of `bundle` (STORE-013): the deployment with its sources, then every process version with
+/// everything it consists of.
+fn deploy_in(
+    conn: &Connection,
+    processes: &Processes,
+    bundle: &Bundle,
+) -> Result<Deployment, StoreError> {
+    bundle.validate().map_err(StoreError::Bundle)?;
+    conn.execute("INSERT INTO deployment DEFAULT VALUES", [])?;
+    let deployment = conn.last_insert_rowid();
+    {
+        let mut insert =
+            conn.prepare("INSERT INTO source (deployment, path, text) VALUES (?1, ?2, ?3)")?;
+        for source in &bundle.sources {
+            insert.execute(params![deployment, source.path, source.text])?;
+        }
+    }
+    let mut versions = Vec::with_capacity(bundle.processes.len());
+    for (position, process) in bundle.processes.iter().enumerate() {
+        processes.pending.set(true);
+        let next: i64 =
+            conn.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM process", [], |r| {
+                r.get(0)
+            })?;
+        let id = unsigned(next, "process id")?;
+        let version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM process WHERE name = ?1",
+            [&process.name],
+            |r| r.get(0),
+        )?;
+        insert_process(conn, to_stored(id)?, deployment, position, version, process)?;
+        versions.push(ProcessVersion {
+            id,
+            name: process.name.clone(),
+            version: unsigned(version, "process version")?,
+            deployment: unsigned(deployment, "deployment id")?,
+        });
+    }
+    Ok(Deployment {
+        id: unsigned(deployment, "deployment id")?,
+        processes: versions,
+    })
+}
+
+/// Stores `process` as the process version `id`; `Bundle::validate` has checked it.
+fn insert_process(
+    conn: &Connection,
+    id: i64,
+    deployment: i64,
+    position: usize,
+    version: i64,
+    process: &Process,
+) -> Result<(), StoreError> {
+    let stored = |v: usize| to_stored(v as u64);
+    let schema = &process.description.schema;
+    conn.execute(
+        "INSERT INTO process (id, deployment, position, name, version, source, places, transitions, value_limit,
+                              instance_limit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            deployment,
+            stored(position)?,
+            process.name,
+            version,
+            process.source,
+            stored(process.net.places)?,
+            stored(process.net.transitions.len())?,
+            stored(schema.limits.value)?,
+            stored(schema.limits.instance)?
+        ],
+    )?;
+    let mut place = conn.prepare(
+        "INSERT INTO place (process, idx, count, name, node, file, line, inbox, message)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    let mut message_variable =
+        conn.prepare("INSERT INTO message_variable (process, place, name) VALUES (?1, ?2, ?3)")?;
+    for (p, origin) in process.places.iter().enumerate() {
+        let (inbox, message) = match process.inbox.get(&p) {
+            None => (None, None),
+            Some(InboxKind::Result) => (Some("result"), None),
+            Some(InboxKind::Failure) => (Some("failure"), None),
+            Some(InboxKind::Timer) => (Some("timer"), None),
+            Some(InboxKind::Message { name, .. }) => (Some("message"), Some(name.as_str())),
+        };
+        place.execute(params![
+            id,
+            stored(p)?,
+            stored(process.counts[p])?,
+            origin.name,
+            origin.node,
+            origin.file,
+            origin.line,
+            inbox,
+            message
+        ])?;
+        if let Some(InboxKind::Message { writes, .. }) = process.inbox.get(&p) {
+            for v in writes {
+                message_variable.execute(params![id, stored(p)?, v])?;
+            }
+        }
+    }
+    let mut transition = conn.prepare(
+        "INSERT INTO transition (process, idx, name, node, file, line, guard) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut arc = conn.prepare(
+        "INSERT INTO arc (process, transition, place, pre, post) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut withdraw = conn.prepare(
+        "INSERT INTO withdraw (process, transition, idx, place) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut timer = conn.prepare(
+        "INSERT INTO request (process, transition, idx, kind, place, duration) VALUES (?1, ?2, ?3, 'timer', ?4, ?5)",
+    )?;
+    let mut effect = conn.prepare(
+        "INSERT INTO request (process, transition, idx, kind, result_place, failure_place, handler, attempt_limit,
+                              lease_duration)
+         VALUES (?1, ?2, ?3, 'effect', ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    let mut request_variable = conn.prepare(
+        "INSERT INTO request_variable (process, transition, request, role, name) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut assignment = conn.prepare(
+        "INSERT INTO assignment (process, transition, idx, kind, target, source, value)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (t, (tr, spec)) in process
+        .net
+        .transitions
+        .iter()
+        .zip(&process.description.transitions)
+        .enumerate()
+    {
+        let origin = &process.transitions[t];
+        let t = stored(t)?;
+        transition.execute(params![
+            id,
+            t,
+            origin.name,
+            origin.node,
+            origin.file,
+            origin.line,
+            spec.guard.as_ref().map(expr::encode)
+        ])?;
+        for (p, (&pre, &post)) in tr.pre.iter().zip(&tr.post).enumerate() {
+            if pre > 0 || post > 0 {
+                arc.execute(params![id, t, stored(p)?, stored(pre)?, stored(post)?])?;
+            }
+        }
+        for (i, &p) in tr.withdraw.iter().enumerate() {
+            withdraw.execute(params![id, t, stored(i)?, stored(p)?])?;
+        }
+        let mut specs = spec.effects.iter();
+        for (i, request) in tr.requests.iter().enumerate() {
+            let i = stored(i)?;
+            match *request {
+                Request::Timer { place, duration } => {
+                    timer.execute(params![id, t, i, stored(place)?, to_stored(duration)?])?;
+                }
+                Request::Effect { result, failure } => {
+                    let spec = specs.next().ok_or_else(|| {
+                        StoreError::Bundle("an effect without a spec".to_string())
+                    })?;
+                    effect.execute(params![
+                        id,
+                        t,
+                        i,
+                        stored(result)?,
+                        stored(failure)?,
+                        spec.handler,
+                        i64::from(spec.attempt_limit),
+                        to_stored(spec.lease_duration)?
+                    ])?;
+                    for v in &spec.inputs {
+                        request_variable.execute(params![id, t, i, "input", v])?;
+                    }
+                    for v in &spec.results {
+                        request_variable.execute(params![id, t, i, "result", v])?;
+                    }
+                }
+            }
+        }
+        for (i, a) in spec.data.iter().enumerate() {
+            let (kind, source, value) = match a {
+                Assignment::Set { value, .. } => ("set", None, Some(expr::encode(value))),
+                Assignment::Copy { source, .. } => ("copy", Some(source.as_str()), None),
+                Assignment::Unset { .. } => ("unset", None, None),
+            };
+            assignment.execute(params![id, t, stored(i)?, kind, a.target(), source, value])?;
+        }
+    }
+    let mut declaration = conn.prepare(
+        "INSERT INTO declaration (process, name, type, domain, lo, hi, control) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    let mut declaration_value =
+        conn.prepare("INSERT INTO declaration_value (process, name, value) VALUES (?1, ?2, ?3)")?;
+    for (name, v) in &schema.variables {
+        let (domain, lo, hi) = match &v.domain {
+            Domain::Any => ("any", None, None),
+            Domain::Range { lo, hi } => ("range", Some(*lo), Some(*hi)),
+            Domain::Values(_) => ("values", None, None),
+        };
+        declaration.execute(params![
+            id,
+            name,
+            type_name(v.ty),
+            domain,
+            lo,
+            hi,
+            v.control
+        ])?;
+        if let Domain::Values(values) = &v.domain {
+            for value in values {
+                declaration_value.execute(params![id, name, value])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the query `sql` and maps every row with `f`.
+fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    f: impl FnMut(&SqlRow<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let out = stmt.query_map(params, f)?.collect::<Result<Vec<_>, _>>()?;
+    Ok(out)
+}
+
+/// Loads process version `id` from its rows, checks it as a deployment does (`Bundle::validate`) and builds its net;
+/// `NoProcess` if there is none, `Corrupt` if its rows do not form a valid process.
+fn load_process(conn: &Connection, id: ProcessId) -> Result<Deployed, StoreError> {
+    let corrupt = |what: &str| StoreError::Corrupt(format!("process version {id}: {what}"));
+    let Ok(pid) = to_stored(id) else {
+        return Err(StoreError::NoProcess(id));
+    };
+    let head = conn
+        .query_row(
+            "SELECT deployment, name, version, source, places, transitions, value_limit, instance_limit
+             FROM process WHERE id = ?1",
+            [pid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(StoreError::NoProcess(id))?;
+    let (deployment, name, version, source, places, transition_count, value_limit, instance_limit) =
+        head;
+    let places = index_of(places, "place count")?;
+    let transition_count = index_of(transition_count, "transition count")?;
+    // Places: initial counts, origins and inbox kinds.
+    let place_rows = rows(
+        conn,
+        "SELECT idx, count, name, node, file, line, inbox, message FROM place WHERE process = ?1 ORDER BY idx",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                Origin {
+                    name: r.get(2)?,
+                    node: r.get(3)?,
+                    file: r.get(4)?,
+                    line: r.get(5)?,
+                },
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        },
+    )?;
+    let mut message_writes: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (place, v) in rows(
+        conn,
+        "SELECT place, name FROM message_variable WHERE process = ?1",
+        [pid],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )? {
+        message_writes
+            .entry(index_of(place, "place")?)
+            .or_default()
+            .insert(v);
+    }
+    let mut counts = Vec::with_capacity(places);
+    let mut place_origins = Vec::with_capacity(places);
+    let mut inbox = BTreeMap::new();
+    for (i, (idx, count, origin, kind, message)) in place_rows.into_iter().enumerate() {
+        if index_of(idx, "place")? != i {
+            return Err(corrupt("its places are not numbered from 0"));
+        }
+        counts.push(index_of(count, "initial count")?);
+        place_origins.push(origin);
+        let writes = message_writes.remove(&i);
+        let kind = match (kind.as_deref(), message, writes) {
+            (None, None, None) => None,
+            (Some("result"), None, None) => Some(InboxKind::Result),
+            (Some("failure"), None, None) => Some(InboxKind::Failure),
+            (Some("timer"), None, None) => Some(InboxKind::Timer),
+            (Some("message"), Some(name), writes) => Some(InboxKind::Message {
+                name,
+                writes: writes.unwrap_or_default(),
+            }),
+            _ => return Err(corrupt("a place has a malformed kind")),
+        };
+        if let Some(kind) = kind {
+            inbox.insert(i, kind);
+        }
+    }
+    if counts.len() != places || !message_writes.is_empty() {
+        return Err(corrupt("its places do not fit its place count"));
+    }
+    // Transitions: origins, guards and weights.
+    let transition_rows = rows(
+        conn,
+        "SELECT idx, name, node, file, line, guard FROM transition WHERE process = ?1 ORDER BY idx",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                Origin {
+                    name: r.get(1)?,
+                    node: r.get(2)?,
+                    file: r.get(3)?,
+                    line: r.get(4)?,
+                },
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
+    let mut transition_origins = Vec::with_capacity(transition_count);
+    let mut transitions = Vec::with_capacity(transition_count);
+    let mut specs = Vec::with_capacity(transition_count);
+    for (i, (idx, origin, guard)) in transition_rows.into_iter().enumerate() {
+        if index_of(idx, "transition")? != i {
+            return Err(corrupt("its transitions are not numbered from 0"));
+        }
+        transition_origins.push(origin);
+        transitions.push(Transition {
+            pre: vec![0; places],
+            post: vec![0; places],
+            requests: Vec::new(),
+            withdraw: Vec::new(),
+        });
+        specs.push(TransitionSpec {
+            effects: Vec::new(),
+            guard: guard
+                .map(|g| expr::decode(&g))
+                .transpose()
+                .map_err(|e| corrupt(&e))?,
+            data: Vec::new(),
+        });
+    }
+    if transitions.len() != transition_count {
+        return Err(corrupt("its transitions do not fit its transition count"));
+    }
+    let transition_of = |t: i64| -> Result<usize, StoreError> {
+        let t = index_of(t, "transition")?;
+        if t < transition_count {
+            Ok(t)
+        } else {
+            Err(corrupt("a row names a transition it lacks"))
+        }
+    };
+    let place_of = |p: i64| -> Result<usize, StoreError> {
+        let p = index_of(p, "place")?;
+        if p < places {
+            Ok(p)
+        } else {
+            Err(corrupt("a row names a place it lacks"))
+        }
+    };
+    for (t, p, pre, post) in rows(
+        conn,
+        "SELECT transition, place, pre, post FROM arc WHERE process = ?1",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        },
+    )? {
+        let (t, p) = (transition_of(t)?, place_of(p)?);
+        transitions[t].pre[p] = index_of(pre, "weight")?;
+        transitions[t].post[p] = index_of(post, "weight")?;
+    }
+    for (t, idx, p) in rows(
+        conn,
+        "SELECT transition, idx, place FROM withdraw WHERE process = ?1 ORDER BY transition, idx",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        },
+    )? {
+        let t = transition_of(t)?;
+        if index_of(idx, "withdraw index")? != transitions[t].withdraw.len() {
+            return Err(corrupt(
+                "the withdrawn places of a transition are not numbered from 0",
+            ));
+        }
+        transitions[t].withdraw.push(place_of(p)?);
+    }
+    let mut variables: BTreeMap<(usize, usize), (BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+    for (t, request, role, v) in rows(
+        conn,
+        "SELECT transition, request, role, name FROM request_variable WHERE process = ?1",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    )? {
+        let key = (transition_of(t)?, index_of(request, "request")?);
+        let (inputs, results) = variables.entry(key).or_default();
+        match role.as_str() {
+            "input" => inputs.insert(v),
+            "result" => results.insert(v),
+            _ => return Err(corrupt("a request variable has a malformed role")),
+        };
+    }
+    type RequestRow = (
+        i64,
+        i64,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let request_rows: Vec<RequestRow> = rows(
+        conn,
+        "SELECT transition, idx, kind, place, duration, result_place, failure_place, handler, attempt_limit,
+                lease_duration
+         FROM request WHERE process = ?1 ORDER BY transition, idx",
+        [pid],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        },
+    )?;
+    for (t, idx, kind, place, duration, result, failure, handler, limit, lease) in request_rows {
+        let t = transition_of(t)?;
+        let i = index_of(idx, "request")?;
+        if i != transitions[t].requests.len() {
+            return Err(corrupt(
+                "the requests of a transition are not numbered from 0",
+            ));
+        }
+        let request = match (
+            kind.as_str(),
+            place,
+            duration,
+            result,
+            failure,
+            handler,
+            limit,
+            lease,
+        ) {
+            ("timer", Some(place), Some(duration), None, None, None, None, None) => {
+                Request::Timer {
+                    place: place_of(place)?,
+                    duration: unsigned(duration, "timer duration")?,
+                }
+            }
+            (
+                "effect",
+                None,
+                None,
+                Some(result),
+                Some(failure),
+                Some(handler),
+                Some(limit),
+                Some(lease),
+            ) => {
+                let (inputs, results) = variables.remove(&(t, i)).unwrap_or_default();
+                specs[t].effects.push(EffectSpec {
+                    handler,
+                    attempt_limit: attempt_of(limit)?,
+                    lease_duration: unsigned(lease, "lease duration")?,
+                    inputs,
+                    results,
+                });
+                Request::Effect {
+                    result: place_of(result)?,
+                    failure: place_of(failure)?,
+                }
+            }
+            _ => return Err(corrupt("a request is malformed")),
+        };
+        transitions[t].requests.push(request);
+    }
+    if !variables.is_empty() {
+        return Err(corrupt("request variables belong to no effect"));
+    }
+    for (t, idx, kind, target, source, value) in rows(
+        conn,
+        "SELECT transition, idx, kind, target, source, value FROM assignment WHERE process = ?1
+         ORDER BY transition, idx",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )? {
+        let t = transition_of(t)?;
+        if index_of(idx, "assignment")? != specs[t].data.len() {
+            return Err(corrupt(
+                "the assignments of a transition are not numbered from 0",
+            ));
+        }
+        let a = match (kind.as_str(), source, value) {
+            ("set", None, Some(value)) => Assignment::Set {
+                target,
+                value: expr::decode(&value).map_err(|e| corrupt(&e))?,
+            },
+            ("copy", Some(source), None) => Assignment::Copy { target, source },
+            ("unset", None, None) => Assignment::Unset { target },
+            _ => return Err(corrupt("an assignment is malformed")),
+        };
+        specs[t].data.push(a);
+    }
+    // The schema.
+    let mut values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, value) in rows(
+        conn,
+        "SELECT name, value FROM declaration_value WHERE process = ?1",
+        [pid],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )? {
+        values.entry(name).or_default().insert(value);
+    }
+    let mut declared = BTreeMap::new();
+    for (name, ty, domain, lo, hi, control) in rows(
+        conn,
+        "SELECT name, type, domain, lo, hi, control FROM declaration WHERE process = ?1 ORDER BY name",
+        [pid],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        },
+    )? {
+        let listed = values.remove(&name);
+        let domain = match (domain.as_str(), lo, hi, listed) {
+            ("any", None, None, None) => Domain::Any,
+            ("range", Some(lo), Some(hi), None) => Domain::Range { lo, hi },
+            ("values", None, None, Some(values)) => Domain::Values(values),
+            _ => return Err(corrupt("a declaration has a malformed domain")),
+        };
+        let ty = type_of_name(&ty).ok_or_else(|| corrupt("a declaration has an unknown type"))?;
+        declared.insert(
+            name,
+            Variable {
+                ty,
+                domain,
+                control,
+            },
+        );
+    }
+    if !values.is_empty() {
+        return Err(corrupt("listed values belong to no declaration"));
+    }
+    let files: Vec<String> = rows(
+        conn,
+        "SELECT path FROM source WHERE deployment = ?1",
+        [deployment],
+        |r| r.get(0),
+    )?;
+    let process = Process {
+        name: name.clone(),
+        source,
+        net: NetParts {
+            places,
+            inbox: inbox.keys().copied().collect(),
+            transitions,
+        },
+        counts,
+        description: Description {
+            schema: DataSchema {
+                variables: declared,
+                limits: Limits {
+                    value: index_of(value_limit, "value limit")?,
+                    instance: index_of(instance_limit, "instance limit")?,
+                },
+            },
+            transitions: specs,
+        },
+        inbox,
+        places: place_origins,
+        transitions: transition_origins,
+    };
+    process
+        .validate(&files.iter().map(String::as_str).collect())
+        .map_err(|e| corrupt(&e))?;
+    Deployed::new(
+        ProcessVersion {
+            id,
+            name,
+            version: unsigned(version, "process version")?,
+            deployment: unsigned(deployment, "deployment id")?,
+        },
+        process,
+    )
+}
+
+fn type_name(ty: Type) -> &'static str {
+    match ty {
+        Type::Bool => "bool",
+        Type::Int => "int",
+        Type::Text => "text",
+        Type::Bytes => "bytes",
+    }
+}
+
+fn type_of_name(name: &str) -> Option<Type> {
+    match name {
+        "bool" => Some(Type::Bool),
+        "int" => Some(Type::Int),
+        "text" => Some(Type::Text),
+        "bytes" => Some(Type::Bytes),
+        _ => None,
+    }
+}
+
 // ---- Instance data ----
 
 /// The instance data of the instance stored as `instance`.
 fn read_data(conn: &Connection, instance: i64) -> Result<Data, StoreError> {
-    let mut stmt =
-        conn.prepare("SELECT name, type, value FROM variable WHERE instance = ?1 ORDER BY name")?;
+    read_values(conn, "variable", instance)
+}
+
+/// The values of the instance stored as `instance` in `table`: `variable` (its instance data) or `start_value` (its
+/// start data).
+fn read_values(conn: &Connection, table: &str, instance: i64) -> Result<Data, StoreError> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT name, type, value FROM {table} WHERE instance = ?1 ORDER BY name"
+    ))?;
     let rows = stmt
         .query_map([instance], |r| {
             Ok((
@@ -1699,23 +2785,7 @@ fn check_writes(
     Ok(())
 }
 
-// ---- Encoding of counts and bindings ----
-
-/// Counts as decimal numbers separated by `,`; the empty text is the empty list.
-fn encode_counts(counts: &[usize]) -> String {
-    counts
-        .iter()
-        .map(|c| c.to_string())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn decode_counts(text: &str) -> Result<Vec<usize>, StoreError> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split(',').map(|c| number(c, "counts")).collect()
-}
+// ---- Encoding of bindings ----
 
 /// A binding as one bracketed list of ids per place, for example `[0][][3,4]`.
 fn encode_binding(b: &Binding) -> String {
@@ -1764,8 +2834,6 @@ mod tests {
     use super::*;
     use crate::driver;
     use statur_core::example;
-    use std::cell::Cell;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A store in a fresh directory, removed again when the guard is dropped.
@@ -1793,11 +2861,22 @@ mod tests {
         }
     }
 
-    fn create(net: &Arc<Net>) -> Write {
+    /// Deploys the example net into `store`; the id of its process version.
+    fn deploy_example(store: &mut SqliteStore) -> ProcessId {
+        let process = Process::from_net(
+            "example",
+            &example::net(),
+            &example::initial_counts(),
+            Description::default(),
+        );
+        store.deploy(&Bundle::of(vec![process])).unwrap().processes[0].id
+    }
+
+    fn create(process: ProcessId) -> Write {
         Write::Create {
-            net: Arc::clone(net),
-            counts: example::initial_counts(),
+            process,
             start: 0,
+            data: Data::new(),
         }
     }
 
@@ -1807,14 +2886,12 @@ mod tests {
     fn a_write_that_fails_after_writing_is_rolled_back_to_its_savepoint() {
         let temp = Temp::new("savepoint");
         let mut store = temp.open();
-        let net = Arc::new(example::net());
-        let schema = Arc::new(DataSchema::default());
-        store.create(&net, &example::initial_counts(), 0).unwrap();
-        let instance = store.load(&net, 1).unwrap();
+        let net = example::net();
+        let p = deploy_example(&mut store);
+        store.create(p, 0, &Data::new()).unwrap();
+        let instance = store.load(1).unwrap();
         let (transition, binding) = driver::choose(&net, &instance.marking).unwrap();
         let fire = Write::Fire {
-            net: Arc::clone(&net),
-            schema,
             id: 1,
             fire: FireArgs {
                 version: 0,
@@ -1826,15 +2903,16 @@ mod tests {
         };
         let calls = Cell::new(0);
         // The second and the fourth write of the group, a firing and a creation, write everything and then fail.
+        let processes = Processes::default();
         let run = |conn: &Connection, w: &Write| {
             calls.set(calls.get() + 1);
-            let reply = write_in(conn, w)?;
+            let reply = write_in(conn, &processes, w)?;
             if calls.get() == 2 || calls.get() == 4 {
                 return Err(StoreError::Corrupt("refused after writing".to_string()));
             }
             Ok(reply)
         };
-        let writes = [create(&net), fire.clone(), fire, create(&net), create(&net)];
+        let writes = [create(p), fire.clone(), fire, create(p), create(p)];
         let results = store.group(&writes, run).unwrap();
         assert_eq!(calls.get(), 5, "the group ran once, without falling back");
         assert!(matches!(results[0], Ok(Reply::Created(2))));
@@ -1848,7 +2926,7 @@ mod tests {
         let mut store = temp.open();
         assert_eq!(store.instances().unwrap(), vec![1, 2, 3]);
         assert_eq!(store.journal(1).unwrap().len(), 1);
-        driver::check(&mut store, &net, &driver::Description::default(), 1).unwrap();
+        driver::check(&mut store, 1).unwrap();
     }
 
     // STORE-001, FIRE-001: when SQLite rolls the transaction of a group back, the writes run again, each in a transaction of its own, with
@@ -1857,7 +2935,8 @@ mod tests {
     fn a_group_whose_transaction_is_rolled_back_runs_its_writes_alone() {
         let temp = Temp::new("fallback");
         let mut store = temp.open();
-        let net = Arc::new(example::net());
+        let p = deploy_example(&mut store);
+        let processes = Processes::default();
         let calls = Cell::new(0);
         // The second write rolls the whole transaction back, as SQLite may after an I/O error, and fails.
         let run = |conn: &Connection, w: &Write| {
@@ -1866,10 +2945,10 @@ mod tests {
                 conn.execute_batch("ROLLBACK")?;
                 return Err(StoreError::Corrupt("transaction rolled back".to_string()));
             }
-            write_in(conn, w)
+            write_in(conn, &processes, w)
         };
         let results = store
-            .group(&[create(&net), create(&net), create(&net)], run)
+            .group(&[create(p), create(p), create(p)], run)
             .unwrap();
         assert_eq!(calls.get(), 5, "two calls in the group, then three alone");
         let ids: Vec<_> = results
@@ -1885,14 +2964,70 @@ mod tests {
         assert_eq!(temp.open().instances().unwrap(), vec![1, 2, 3]);
     }
 
+    // STORE-013: a version that a write loads inside its own transaction is not kept when that write is rolled back:
+    // its id goes to the next deployment, and every load sees that one. Ids are issued as by the model store.
+    #[test]
+    fn a_rolled_back_deployment_leaves_no_version_behind() {
+        let temp = Temp::new("rolled_back_deployment");
+        let mut store = temp.open();
+        let example = deploy_example(&mut store);
+        let bundle = |name: &str| {
+            Arc::new(Bundle::of(vec![Process::from_net(
+                name,
+                &example::net(),
+                &example::initial_counts(),
+                Description::default(),
+            )]))
+        };
+        let (first, second) = (bundle("first"), bundle("second"));
+        let processes = Processes::of_writer(&store.conn).unwrap();
+        let calls = Cell::new(0);
+        // The first write deploys, loads its version and then fails, so its savepoint is rolled back.
+        let run = |conn: &Connection, w: &Write| {
+            calls.set(calls.get() + 1);
+            let reply = write_in(conn, &processes, w)?;
+            if calls.get() == 1 {
+                assert_eq!(processes.get(conn, 2).unwrap().version.name, "first");
+                return Err(StoreError::Corrupt("refused after writing".to_string()));
+            }
+            Ok(reply)
+        };
+        let writes = [
+            Write::Deploy { bundle: first },
+            Write::Create {
+                process: 2,
+                start: 0,
+                data: Data::new(),
+            },
+            Write::Deploy { bundle: second },
+            Write::Create {
+                process: 2,
+                start: 0,
+                data: Data::new(),
+            },
+        ];
+        let results = store.group(&writes, run).unwrap();
+        assert!(matches!(results[1], Err(StoreError::NoProcess(2))));
+        assert!(matches!(&results[2], Ok(Reply::Deployed(d)) if d.processes[0].id == 2));
+        assert!(matches!(results[3], Ok(Reply::Created(1))));
+        processes.refresh(&store.conn).unwrap();
+        assert_eq!(
+            processes.get(&store.conn, 2).unwrap().version.name,
+            "second"
+        );
+        assert_eq!(store.process(2).unwrap().version.name, "second");
+        assert_eq!(store.load(1).unwrap().process, 2);
+        assert_eq!(store.process(example).unwrap().version.version, 1);
+    }
+
     // A reader cannot write, and it sees only committed writes.
     #[test]
     fn a_reader_cannot_write() {
         let temp = Temp::new("reader");
         let mut store = temp.open();
-        let net = example::net();
+        let p = deploy_example(&mut store);
         let mut reader = store.reader().unwrap();
-        store.create(&net, &example::initial_counts(), 0).unwrap();
+        store.create(p, 0, &Data::new()).unwrap();
         assert_eq!(reader.instances().unwrap(), vec![1]);
         match reader.conn.execute_batch("DELETE FROM token") {
             Err(rusqlite::Error::SqliteFailure(e, _)) => {
@@ -1902,7 +3037,7 @@ mod tests {
         }
         // A write transaction of the store is invisible until it commits.
         let tx = begin(&mut store.conn).unwrap();
-        create_in(&tx, &net, &example::initial_counts(), 0).unwrap();
+        create_in(&tx, &Processes::default(), p, 0, &Data::new()).unwrap();
         assert_eq!(reader.instances().unwrap(), vec![1]);
         tx.commit().unwrap();
         assert_eq!(reader.instances().unwrap(), vec![1, 2]);
@@ -1910,7 +3045,7 @@ mod tests {
     }
 
     #[test]
-    fn bindings_and_counts_round_trip() {
+    fn bindings_round_trip() {
         for consumed in [
             vec![],
             vec![vec![]],
@@ -1926,13 +3061,10 @@ mod tests {
             }),
             "[0][][3,4]"
         );
-        for counts in [vec![], vec![0], vec![1, 0, 7]] {
-            assert_eq!(decode_counts(&encode_counts(&counts)).unwrap(), counts);
-        }
     }
 
     #[test]
-    fn malformed_bindings_and_counts_are_corrupt() {
+    fn malformed_bindings_are_corrupt() {
         for text in [
             "[",
             "]",
@@ -1946,12 +3078,6 @@ mod tests {
         ] {
             assert!(
                 matches!(decode_binding(text), Err(StoreError::Corrupt(_))),
-                "{text}"
-            );
-        }
-        for text in [",", "1,", "+1", "1, 2"] {
-            assert!(
-                matches!(decode_counts(text), Err(StoreError::Corrupt(_))),
                 "{text}"
             );
         }

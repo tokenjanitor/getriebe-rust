@@ -102,8 +102,14 @@ _Avoid_: Release, upload
 
 **Process version**:
 The number of one deployed process among the deployments of its process, counted from 1. A version never changes, and
-an instance stays on the version it was started from.
+an instance stays on the version it was started from. The store also gives every version an id of its own, unique
+across processes, by which an instance names it.
 _Avoid_: Revision
+
+**Origin**:
+Where a place or a transition of a deployed process comes from: its name in the net and the node, source file and line
+of the model it was translated from. A deployed process keeps the origin of every place and transition.
+_Avoid_: Source map, debug info
 
 **Guard**:
 A condition of a transition over the instance data, evaluated outside the net core. A transition of a deployed process

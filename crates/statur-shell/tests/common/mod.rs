@@ -9,8 +9,11 @@ use statur_shell::effects::{self, Call, Report};
 use statur_shell::machine::{self, Command, Event, Machine, Notice, Scan};
 use statur_shell::{outbox, read, timers};
 use statur_store::driver::Description;
-use statur_store::{Answer, EntryKind, ModelStore, OutboxId, Store, StoreError};
-use std::collections::VecDeque;
+use statur_store::{
+    Answer, Bundle, Data, EntryKind, InstanceId, ModelStore, OutboxId, Process, ProcessId, Store,
+    StoreError,
+};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,6 +48,31 @@ impl Drop for Scratch {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+}
+
+/// Deploys `net` with the initial counts `counts` and `description` as a new version of the process `test`; the id of
+/// that version. Tests that create instances with other counts deploy a version per counts.
+pub fn deploy<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    counts: &[usize],
+    description: &Description,
+) -> ProcessId {
+    let process = Process::from_net("test", net, counts, description.clone());
+    store.deploy(&Bundle::of(vec![process])).unwrap().processes[0].id
+}
+
+/// Deploys `net` with `counts` and `description` (see [`deploy`]) and creates an instance of it at `start` without
+/// start data.
+pub fn create<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    counts: &[usize],
+    description: &Description,
+    start: Timestamp,
+) -> InstanceId {
+    let process = deploy(store, net, counts, description);
+    store.create(process, start, &Data::new()).unwrap()
 }
 
 /// A transition of a net with `places` places, from `(place, weight)` pairs.
@@ -191,7 +219,7 @@ pub fn waiting_entry(id: u64) -> statur_store::OutboxId {
 
 /// Writes the result of the current attempt of `entry`, after leasing the first one if it has none, without waking
 /// the instance.
-pub fn answer_in<S: Store>(store: &mut S, net: &Net, entry: statur_store::OutboxId) {
+pub fn answer_in<S: Store>(store: &mut S, entry: statur_store::OutboxId) {
     let mut attempt = attempt_of(store, entry);
     if attempt == 0 {
         store.lease(entry, 0, 0).unwrap();
@@ -199,8 +227,6 @@ pub fn answer_in<S: Store>(store: &mut S, net: &Net, entry: statur_store::Outbox
     }
     store
         .answer(
-            net,
-            &Default::default(),
             entry,
             statur_store::Answer::Result {
                 attempt,
@@ -320,6 +346,8 @@ pub struct Harness {
     pub wake_at: Option<Timestamp>,
     pub now: Timestamp,
     pub hold: bool,
+    /// The process version of the net and the description per initial counts, deployed on the first creation.
+    pub versions: BTreeMap<Vec<usize>, ProcessId>,
 }
 
 impl Harness {
@@ -356,9 +384,20 @@ impl Harness {
             wake_at: None,
             now: 0,
             hold: false,
+            versions: BTreeMap::new(),
         };
         h.take(commands);
         h
+    }
+
+    /// The process version of the harness's net and description with the initial counts `counts`.
+    pub fn version(&mut self, counts: &[usize]) -> ProcessId {
+        if let Some(&p) = self.versions.get(counts) {
+            return p;
+        }
+        let p = deploy(&mut self.store, &self.net, counts, &self.description);
+        self.versions.insert(counts.to_vec(), p);
+        p
     }
 
     /// A crash and a restart: the machine and everything not carried out yet are lost, the store keeps what it has
@@ -417,7 +456,7 @@ impl Harness {
             return false;
         };
         let answer = |entry: OutboxId, answer: Answer, h: &mut Harness| {
-            let result = h.store.answer(&h.net, &h.description.schema, entry, answer);
+            let result = h.store.answer(entry, answer);
             let closed = result.is_ok();
             h.event(Event::Effects(effects::Event::Answered { entry, result }));
             if closed {
@@ -502,9 +541,15 @@ impl Harness {
 
     /// Creates an instance that starts at `start` and wakes it.
     pub fn create_at(&mut self, counts: &[usize], start: Timestamp) -> u64 {
-        let id = self.store.create(&self.net, counts, start).unwrap();
+        let id = self.create_in_store(counts, start);
         self.event(Event::Created(id));
         id
+    }
+
+    /// Creates an instance that starts at `start` in the store, without waking it: the machine has not learnt of it.
+    pub fn create_in_store(&mut self, counts: &[usize], start: Timestamp) -> u64 {
+        let process = self.version(counts);
+        self.store.create(process, start, &Data::new()).unwrap()
     }
 
     /// Tells the timer service the time `now` if it waits for a deadline that `now` has reached, as the engine does.
@@ -547,9 +592,7 @@ impl Harness {
             },
             Command::Fire { id, fire } => Event::Fired {
                 id: *id,
-                result: self
-                    .store
-                    .fire(&self.net, &self.description.schema, *id, fire),
+                result: self.store.fire(*id, fire),
             },
             Command::Scan => Event::Scanned(read::scan(
                 &mut self.store,
@@ -559,10 +602,7 @@ impl Harness {
             )),
             // As the engine does: an accepted token closes the entry in the machine, a refused one drops it.
             Command::Outbox(outbox::Command::Timers(timers::Command::Answer(entry))) => {
-                match self
-                    .store
-                    .answer(&self.net, &self.description.schema, *entry, Answer::Timer)
-                {
+                match self.store.answer(*entry, Answer::Timer) {
                     Ok(_) => Event::Closed(*entry),
                     Err(error) => Event::AnswerRefused {
                         entry: *entry,
@@ -624,4 +664,100 @@ impl Harness {
 /// Whether `e` reports a stale version.
 pub fn is_stale(e: &Result<statur_store::Commit, StoreError>) -> bool {
     matches!(e, Err(StoreError::Stale { .. }))
+}
+
+// ---- An engine of the tests ----
+
+/// An engine with the net and the description it serves, for tests that create instances with any initial counts:
+/// the engine serves one process version, so every creation takes a version with the same net and description and
+/// the counts it names, deployed through the store thread on first use. Everything else goes to the engine.
+pub struct Running<S> {
+    pub engine: statur_shell::engine::Engine<S>,
+    net: Arc<Net>,
+    description: Description,
+    versions: std::sync::Mutex<BTreeMap<Vec<usize>, ProcessId>>,
+}
+
+impl<S> std::ops::Deref for Running<S> {
+    type Target = statur_shell::engine::Engine<S>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl<S: statur_store::GroupStore + Send + 'static> Running<S> {
+    /// Starts an engine on `store` for `net` and `description`. The versions of them already in the store serve the
+    /// creations of their counts; if there is none, a version without tokens is deployed before the start.
+    pub fn start(
+        mut store: S,
+        mut reader: statur_store::Reader,
+        net: Net,
+        description: Description,
+        clock: Arc<dyn statur_shell::Clock>,
+        config: statur_shell::engine::Config,
+        embedding: statur_shell::engine::Embedding,
+    ) -> Result<Running<S>, StoreError> {
+        let template = Process::from_net("test", &net, &[], description);
+        let mut versions = BTreeMap::new();
+        for v in reader.processes()? {
+            let d = reader.process(v.id)?;
+            if d.process.net == template.net && d.process.description == template.description {
+                versions.entry(d.process.counts.clone()).or_insert(v.id);
+            }
+        }
+        let process = match versions.values().next() {
+            Some(&p) => p,
+            None => {
+                let p = deploy(
+                    &mut store,
+                    &net,
+                    &vec![0; net.places()],
+                    &template.description,
+                );
+                versions.insert(vec![0; net.places()], p);
+                p
+            }
+        };
+        let net = Arc::clone(&reader.process(process)?.net);
+        let engine =
+            statur_shell::engine::Engine::start(store, reader, process, clock, config, embedding)?;
+        Ok(Running {
+            engine,
+            net,
+            description: template.description,
+            versions: std::sync::Mutex::new(versions),
+        })
+    }
+}
+
+impl<S> Running<S> {
+    /// Creates an instance with the initial counts `counts` and no start data, and wakes it.
+    pub fn create(&self, counts: &[usize]) -> Result<InstanceId, StoreError> {
+        let known = self.versions.lock().unwrap().get(counts).copied();
+        let process = match known {
+            Some(p) => p,
+            None => {
+                let process =
+                    Process::from_net("test", &self.net, counts, self.description.clone());
+                let bundle = Arc::new(Bundle::of(vec![process]));
+                let p = match self
+                    .engine
+                    .store()
+                    .call(statur_store::Write::Deploy { bundle })?
+                {
+                    statur_store::Reply::Deployed(d) => d.processes[0].id,
+                    other => unreachable!("a deployment replied {other:?}"),
+                };
+                self.versions.lock().unwrap().insert(counts.to_vec(), p);
+                p
+            }
+        };
+        self.engine.create(process, Data::new())
+    }
+
+    /// As `Engine::stop`.
+    pub fn stop(self) -> statur_store::Ended<S> {
+        self.engine.stop()
+    }
 }

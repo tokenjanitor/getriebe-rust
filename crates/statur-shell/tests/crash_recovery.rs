@@ -17,7 +17,8 @@
 //! taken; never while a commit or a hand-over is between its two crash points.
 //!
 //! **The crash points.** A crash point is a place in the run where the durable state can stand when the process
-//! dies: before and after every commit of the store (a creation, a firing, a lease, an answering token), and, at
+//! dies: before and after every commit of the store (the deployment of the order process, a creation, a firing, a
+//! lease, an answering token), and, at
 //! every hand-over to the outside, before the receiver has recorded the call and after it has recorded it, before the
 //! reply leaves. A child process (this test binary, started again with the ignored child test as filter) counts the
 //! crash points it passes and logs each one to a synced file. Told to halt at point `n`, it stops there, and the parent
@@ -31,8 +32,9 @@
 //! same instance as the reference (marking, instance data, version, completion), the same journal and the same outbox
 //! entries, except for the times and attempts that a crash shifts; every effect has reached the receiver, under its
 //! effect id, and the receiver has carried out each effect exactly once. The enumeration is complete because every
-//! commit of the engine passes through the store of the child ([`Gate`]) and every hand-over through the receiver
-//! (only the schema is created before, when the first child opens the store, before any order exists); it is stable
+//! commit passes through the store of the child ([`Gate`]), the deployment too, and every hand-over through the
+//! receiver (only the schema is created before, when the first child opens the store, before any process exists); it
+//! is stable
 //! because every killed run passes the same crash points as the run it repeats up to the kill.
 //!
 //! The attempt limit of the effects is 3: a crash after the lease of an attempt costs that attempt, and a run crashes
@@ -56,6 +58,9 @@ use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
     FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Profile, Record, Reply,
     SqliteStore, Store, StoreError, Type, Value, Write,
+};
+use statur_store::{
+    Bundle, Deployed, Deployment, DeploymentId, Process, ProcessId, ProcessVersion, Source,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -396,6 +401,7 @@ impl Gate {
 /// What a write does, for the label of its crash points.
 fn label(write: &Write) -> String {
     match write {
+        Write::Deploy { .. } => "deploy".to_string(),
         Write::Create { .. } => "create".to_string(),
         Write::Fire { fire, .. } => format!("fire {}", NAMES[fire.transition]),
         Write::Lease { entry, attempt, .. } => format!("lease {entry} attempt {}", attempt + 1),
@@ -412,36 +418,46 @@ fn answer_label(entry: OutboxId, answer: &Answer) -> String {
 }
 
 impl Store for Gate {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        self.pass("deploy".to_string(), |s| s.deploy(bundle))
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        self.inner.processes()
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.inner.process(id)
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        self.inner.sources(id)
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
-        self.pass("create".to_string(), |s| s.create(net, counts, start))
+        self.pass("create".to_string(), |s| s.create(process, start, data))
     }
 
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         self.inner.instances()
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        self.inner.load(net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        self.inner.load(id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         self.inner.journal(id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
         let label = format!("fire {}", NAMES[fire.transition]);
-        self.pass(label, |s| s.fire(net, schema, id, fire))
+        self.pass(label, |s| s.fire(id, fire))
     }
 
     fn lease(
@@ -454,15 +470,9 @@ impl Store for Gate {
         self.pass(label, |s| s.lease(entry, attempt, now))
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         let label = answer_label(entry, &answer);
-        self.pass(label, |s| s.answer(net, schema, entry, answer))
+        self.pass(label, |s| s.answer(entry, answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
@@ -567,27 +577,36 @@ fn crash_recovery_child() {
         scan_interval: None,
         ..Config::default()
     };
+    let mut gate = Gate {
+        inner: store,
+        world: Arc::clone(&world),
+    };
+    // The first child deploys the order process; a kill during that commit leaves none, and the next child deploys
+    // it again (STORE-013).
+    let process = match reader.processes().unwrap().first() {
+        Some(v) => v.id,
+        None => {
+            let order = Process::from_net("order", &net, &counts(), order_description());
+            gate.deploy(&Bundle::of(vec![order])).unwrap().processes[0].id
+        }
+    };
     let engine = Engine::start(
-        Gate {
-            inner: store,
-            world: Arc::clone(&world),
-        },
+        gate,
         reader.another().unwrap(),
-        Arc::clone(&net),
-        Arc::new(order_description()),
+        process,
         Arc::new(clock.clone()),
         config,
         Embedding { handlers, observer },
     )
     .unwrap();
     if reader.instances().unwrap().is_empty() {
-        assert_eq!(engine.create(&counts()).unwrap(), ORDER);
+        assert_eq!(engine.create(process, Data::new()).unwrap(), ORDER);
     }
     let give_up = Instant::now() + PATIENCE;
     loop {
         let trouble = trouble.lock().unwrap().clone();
         assert!(trouble.is_empty(), "the engine reported {trouble:?}");
-        let order = reader.load(&net, ORDER).unwrap();
+        let order = reader.load(ORDER).unwrap();
         if order.completed {
             break;
         }
@@ -742,11 +761,10 @@ fn seen(dir: &Path) -> Seen {
 /// replays to its marking and data (FIRE-004, DATA-004), every outbox entry is closed, and every effect reached the
 /// receiver, under its effect id, within its attempt limit, and was carried out exactly once (FIRE-006, FIRE-007).
 fn end(dir: &Path, profile: Profile) -> End {
-    let net = order_net();
     let mut store = SqliteStore::open(&dir.join("statur.db"), profile).unwrap();
     assert_eq!(store.instances().unwrap(), vec![ORDER]);
-    driver::check(&mut store, &net, &order_description(), ORDER).unwrap();
-    let order = store.load(&net, ORDER).unwrap();
+    driver::check(&mut store, ORDER).unwrap();
+    let order = store.load(ORDER).unwrap();
     assert!(order.completed, "{order:?}");
     let effect_places = [PAID_IN, DECLINED_IN, SHIPPED_IN, LOST_IN];
     let journal = store

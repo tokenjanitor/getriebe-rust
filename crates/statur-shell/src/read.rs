@@ -13,7 +13,7 @@ use statur_store::{
 /// Reads of committed state, each in a read transaction of its own.
 pub trait View {
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError>;
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError>;
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError>;
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError>;
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError>;
 }
@@ -22,8 +22,8 @@ impl View for Reader {
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         Reader::instances(self)
     }
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        Reader::load(self, net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        Reader::load(self, id)
     }
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         Reader::journal(self, id)
@@ -37,8 +37,8 @@ impl View for ModelStore {
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         Store::instances(self)
     }
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        Store::load(self, net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        Store::load(self, id)
     }
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         Store::journal(self, id)
@@ -61,7 +61,7 @@ pub fn prepare<V: View + ?Sized>(
     last: Last,
     refused: Option<&Refused>,
 ) -> Result<Prepared, StoreError> {
-    let instance = view.load(net, id)?;
+    let instance = view.load(id)?;
     if instance.completed {
         return Ok(Prepared {
             version: instance.version,
@@ -98,7 +98,7 @@ pub fn scan<V: View + ?Sized>(
 ) -> Result<Scan, StoreError> {
     let mut ready = Vec::new();
     for id in view.instances()? {
-        let instance = view.load(net, id)?;
+        let instance = view.load(id)?;
         if !instance.completed && choice::may_fire(net, description, &instance) {
             ready.push(id);
         }

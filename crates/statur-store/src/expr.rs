@@ -331,6 +331,186 @@ pub fn writes(assignments: &[Assignment], data: &Data) -> Result<Writes, EvalErr
     Ok(out)
 }
 
+/// The stored form of an expression, as the store keeps guards and assigned values: prefix notation in parentheses.
+/// A literal is `true`, `false`, a decimal integer (`-` for a negative one), a text in double quotes with `\` before
+/// every `"` and `\` inside, or bytes as `#` and two lower-case hexadecimal digits per byte. A variable is
+/// `(var "name")`, a negation `(not e)`, a binary operation `(op l r)` with the symbol of the operator. Tokens are
+/// separated by one space. Every expression has exactly one stored form, and [`decode`] reads it back.
+pub fn encode(e: &Expr) -> String {
+    let mut out = String::new();
+    encode_into(e, &mut out);
+    out
+}
+
+fn encode_into(e: &Expr, out: &mut String) {
+    match e {
+        Expr::Lit(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+        Expr::Lit(Value::Int(i)) => out.push_str(&i.to_string()),
+        Expr::Lit(Value::Text(t)) => quote(t, out),
+        Expr::Lit(Value::Bytes(b)) => {
+            out.push('#');
+            for byte in b {
+                out.push_str(&format!("{byte:02x}"));
+            }
+        }
+        Expr::Var(name) => {
+            out.push_str("(var ");
+            quote(name, out);
+            out.push(')');
+        }
+        Expr::Not(e) => {
+            out.push_str("(not ");
+            encode_into(e, out);
+            out.push(')');
+        }
+        Expr::Binary(op, l, r) => {
+            out.push('(');
+            out.push_str(op.symbol());
+            out.push(' ');
+            encode_into(l, out);
+            out.push(' ');
+            encode_into(r, out);
+            out.push(')');
+        }
+    }
+}
+
+fn quote(text: &str, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+}
+
+/// The expression of a stored form (see [`encode`]). Only the one stored form of an expression is accepted.
+pub fn decode(text: &str) -> Result<Expr, String> {
+    let mut reader = Decoder { text, at: 0 };
+    let e = reader.expr()?;
+    if reader.at != text.len() || encode(&e) != text {
+        return Err(format!("{text:?} is not the stored form of an expression"));
+    }
+    Ok(e)
+}
+
+struct Decoder<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Decoder<'_> {
+    fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+
+    fn fail<T>(&self) -> Result<T, String> {
+        Err(format!(
+            "{:?} is not the stored form of an expression (at byte {})",
+            self.text, self.at
+        ))
+    }
+
+    fn eat(&mut self, s: &str) -> Result<(), String> {
+        if self.rest().starts_with(s) {
+            self.at += s.len();
+            Ok(())
+        } else {
+            self.fail()
+        }
+    }
+
+    /// The token up to the next space or closing parenthesis.
+    fn token(&mut self) -> &str {
+        let len = self.rest().find([' ', ')']).unwrap_or(self.rest().len());
+        let token = &self.text[self.at..self.at + len];
+        self.at += len;
+        token
+    }
+
+    fn expr(&mut self) -> Result<Expr, String> {
+        if self.rest().starts_with('"') {
+            return Ok(Expr::Lit(Value::Text(self.quoted()?)));
+        }
+        if self.rest().starts_with('(') {
+            self.at += 1;
+            let head = self.token().to_string();
+            self.eat(" ")?;
+            let e = match head.as_str() {
+                "var" => Expr::Var(self.quoted()?),
+                "not" => Expr::Not(Box::new(self.expr()?)),
+                symbol => {
+                    let Some(op) = OPS.iter().copied().find(|op| op.symbol() == symbol) else {
+                        return self.fail();
+                    };
+                    let l = self.expr()?;
+                    self.eat(" ")?;
+                    Expr::Binary(op, Box::new(l), Box::new(self.expr()?))
+                }
+            };
+            self.eat(")")?;
+            return Ok(e);
+        }
+        let token = self.token();
+        let value = match token {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            t if t.starts_with('#') => {
+                let hex = &t[1..];
+                if hex.len() % 2 != 0 {
+                    return self.fail();
+                }
+                let bytes: Option<Vec<u8>> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                    .collect();
+                match bytes {
+                    Some(b) => Value::Bytes(b),
+                    None => return self.fail(),
+                }
+            }
+            t => match t.parse::<i64>() {
+                Ok(i) => Value::Int(i),
+                Err(_) => return self.fail(),
+            },
+        };
+        Ok(Expr::Lit(value))
+    }
+
+    fn quoted(&mut self) -> Result<String, String> {
+        self.eat("\"")?;
+        let mut out = String::new();
+        let mut chars = self.rest().char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => {
+                    self.at += i + 1;
+                    return Ok(out);
+                }
+                '\\' => match chars.next() {
+                    Some((_, c @ ('"' | '\\'))) => out.push(c),
+                    _ => return self.fail(),
+                },
+                c => out.push(c),
+            }
+        }
+        self.fail()
+    }
+}
+
+const OPS: [Op; 8] = [
+    Op::Eq,
+    Op::Ne,
+    Op::Lt,
+    Op::Le,
+    Op::Gt,
+    Op::Ge,
+    Op::And,
+    Op::Or,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +688,59 @@ mod tests {
             Assignment::unset("x"),
         ] {
             assert!(a.check(&schema()).is_err(), "{a:?}");
+        }
+    }
+
+    // The stored form of an expression reads back as the same expression, and only the one stored form is accepted.
+    #[test]
+    fn stored_forms_round_trip() {
+        let cases = [
+            (boolean(true), "true"),
+            (int(-9_223_372_036_854_775_808), "-9223372036854775808"),
+            (text("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\""),
+            (Expr::Lit(Value::Bytes(vec![0, 171, 255])), "#00abff"),
+            (Expr::Lit(Value::Bytes(vec![])), "#"),
+            (var("x y"), "(var \"x y\")"),
+            (
+                and(
+                    not(eq(var("a"), text(""))),
+                    or(lt(int(1), var("n")), ge(int(2), int(3))),
+                ),
+                "(and (not (= (var \"a\") \"\")) (or (< 1 (var \"n\")) (>= 2 3)))",
+            ),
+            (
+                ne(le(int(0), int(0)), gt(int(0), int(0))),
+                "(!= (<= 0 0) (> 0 0))",
+            ),
+        ];
+        for (e, stored) in cases {
+            assert_eq!(encode(&e), stored);
+            assert_eq!(decode(stored), Ok(e));
+        }
+        for text in [
+            "",
+            " ",
+            "true ",
+            "+1",
+            "-0",
+            "01",
+            "#0",
+            "#AB",
+            "#zz",
+            "\"a",
+            "\"\\x\"",
+            "(var x)",
+            "(var  \"x\")",
+            "(not true",
+            "(not true))",
+            "(= 1)",
+            "(= 1 2 3)",
+            "(xor true false)",
+            "(and true  false)",
+            "TRUE",
+            "9223372036854775808",
+        ] {
+            assert!(decode(text).is_err(), "{text:?}");
         }
     }
 }

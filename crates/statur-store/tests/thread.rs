@@ -6,14 +6,14 @@
 
 mod common;
 
-use common::{Client, Gate, Phase, Scratch, effects_net, hold_first, step};
+use common::{Client, Gate, Phase, Scratch, effects_description, effects_net, hold_first, step};
 use rusqlite::ffi;
 use statur_core::example;
-use statur_core::net::Net;
+use statur_store::driver::Description;
 use statur_store::fault::{self, Durability};
 use statur_store::{
-    Closed, Config, Fault, Faulty, InstanceId, ModelStore, Profile, Reply, SqliteStore, Store,
-    StoreError, StoreThread, Write,
+    Closed, Config, Data, Fault, Faulty, InstanceId, ModelStore, ProcessId, Profile, Reply,
+    SqliteStore, Store, StoreError, StoreThread, Write,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -23,12 +23,28 @@ use std::time::Duration;
 /// How long a test waits for a reply before it fails.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// The process version of the example net in a store made by `opened`.
+const EXAMPLE: ProcessId = 1;
+
+/// The SQLite store in `scratch`, with the example net deployed as process version `EXAMPLE`.
+fn opened(scratch: &Scratch) -> SqliteStore {
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let p = common::deploy(
+        &mut store,
+        &example::net(),
+        &example::initial_counts(),
+        &Description::default(),
+    );
+    assert_eq!(p, EXAMPLE);
+    store
+}
+
 /// The creation of an instance of the example net.
-fn create(net: &Arc<Net>) -> Write {
+fn create() -> Write {
     Write::Create {
-        net: Arc::clone(net),
-        counts: example::initial_counts(),
+        process: EXAMPLE,
         start: 0,
+        data: Data::new(),
     }
 }
 
@@ -55,7 +71,7 @@ enum Event {
 fn replies_leave_only_after_the_commit() {
     for group_commit in [true, false] {
         let scratch = Scratch::new("replies_leave_only_after_the_commit");
-        let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+        let store = opened(&scratch);
         let mut reader = store.reader().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let (mut hold, held, release) = hold_first();
@@ -82,12 +98,11 @@ fn replies_leave_only_after_the_commit() {
         };
         let thread = StoreThread::spawn(Gate::new(store, hook), config(group_commit)).unwrap();
         let handle = thread.handle();
-        let net = Arc::new(example::net());
         let (replies, arrived) = mpsc::channel();
         for k in 0..21 {
             let (log, replies) = (Arc::clone(&events), replies.clone());
             handle
-                .send(create(&net), move |r| {
+                .send(create(), move |r| {
                     log.lock().unwrap().push(Event::Replied(k));
                     replies.send((k, r)).unwrap();
                 })
@@ -140,20 +155,18 @@ fn a_failed_commit_replies_to_nothing_more() {
             for durability in [Durability::Durable, Durability::Lost] {
                 let context = format!("group commit {group_commit}, {kind:?}, {durability:?}");
                 let scratch = Scratch::new("a_failed_commit_replies_to_nothing_more");
-                let mut store =
-                    Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
+                let mut store = Faulty::new(opened(&scratch));
                 // The held first commit passes; the next one fails.
                 store.fail_after(1, Fault { kind, durability });
                 let (hold, held, release) = hold_first();
                 let thread =
                     StoreThread::spawn(Gate::new(store, hold), config(group_commit)).unwrap();
                 let handle = thread.handle();
-                let net = Arc::new(example::net());
                 let (replies, arrived) = mpsc::channel();
                 for k in 0..12 {
                     let replies = replies.clone();
                     handle
-                        .send(create(&net), move |r| replies.send((k, r)).unwrap())
+                        .send(create(), move |r| replies.send((k, r)).unwrap())
                         .unwrap();
                     if k == 0 {
                         held.recv().unwrap();
@@ -175,11 +188,8 @@ fn a_failed_commit_replies_to_nothing_more() {
                 }
                 assert_eq!(ended.stats.commits, 1, "{context}");
                 assert!(handle.failed(), "{context}");
-                assert_eq!(handle.send(create(&net), |_| {}), Err(Closed));
-                assert!(matches!(
-                    handle.call(create(&net)),
-                    Err(StoreError::Stopped)
-                ));
+                assert_eq!(handle.send(create(), |_| {}), Err(Closed));
+                assert!(matches!(handle.call(create()), Err(StoreError::Stopped)));
                 // The restart sees the failed commit exactly if it was durable: a group of 8, or one write.
                 drop(ended.store);
                 let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
@@ -200,10 +210,7 @@ fn a_failed_commit_replies_to_nothing_more() {
 fn a_full_queue_makes_the_sender_wait() {
     let scratch = Scratch::new("a_full_queue_makes_the_sender_wait");
     let (hold, held, release) = hold_first();
-    let store = Gate::new(
-        SqliteStore::open(&scratch.db(), Profile::Dev).unwrap(),
-        hold,
-    );
+    let store = Gate::new(opened(&scratch), hold);
     let thread = StoreThread::spawn(
         store,
         Config {
@@ -213,12 +220,11 @@ fn a_full_queue_makes_the_sender_wait() {
     )
     .unwrap();
     let handle = thread.handle();
-    let net = Arc::new(example::net());
     let (replies, arrived) = mpsc::channel();
     for k in 0..4 {
         let replies = replies.clone();
         handle
-            .send(create(&net), move |r| replies.send((k, r)).unwrap())
+            .send(create(), move |r| replies.send((k, r)).unwrap())
             .unwrap();
         if k == 0 {
             held.recv().unwrap();
@@ -226,15 +232,10 @@ fn a_full_queue_makes_the_sender_wait() {
     }
     let sent = Arc::new(AtomicBool::new(false));
     let waiting = {
-        let (handle, net, sent, replies) = (
-            handle.clone(),
-            Arc::clone(&net),
-            Arc::clone(&sent),
-            replies.clone(),
-        );
+        let (handle, sent, replies) = (handle.clone(), Arc::clone(&sent), replies.clone());
         std::thread::spawn(move || {
             handle
-                .send(create(&net), move |r| replies.send((4, r)).unwrap())
+                .send(create(), move |r| replies.send((4, r)).unwrap())
                 .unwrap();
             sent.store(true, Ordering::SeqCst);
         })
@@ -262,18 +263,14 @@ fn a_full_queue_makes_the_sender_wait() {
 fn the_shutdown_answers_the_queued_writes() {
     let scratch = Scratch::new("the_shutdown_answers_the_queued_writes");
     let (hold, held, release) = hold_first();
-    let store = Gate::new(
-        SqliteStore::open(&scratch.db(), Profile::Dev).unwrap(),
-        hold,
-    );
+    let store = Gate::new(opened(&scratch), hold);
     let thread = StoreThread::spawn(store, config(true)).unwrap();
     let handle = thread.handle();
-    let net = Arc::new(example::net());
     let (replies, arrived) = mpsc::channel();
     for k in 0..6 {
         let replies = replies.clone();
         handle
-            .send(create(&net), move |r| replies.send((k, r)).unwrap())
+            .send(create(), move |r| replies.send((k, r)).unwrap())
             .unwrap();
         if k == 0 {
             held.recv().unwrap();
@@ -285,16 +282,11 @@ fn the_shutdown_answers_the_queued_writes() {
     assert!(ended.error.is_none());
     assert_eq!(arrived.iter().count(), 6);
     assert!(!handle.failed());
-    assert_eq!(handle.send(create(&net), |_| {}), Err(Closed));
-    assert!(matches!(
-        handle.call(create(&net)),
-        Err(StoreError::Stopped)
-    ));
+    assert_eq!(handle.send(create(), |_| {}), Err(Closed));
+    assert!(matches!(handle.call(create()), Err(StoreError::Stopped)));
     let mut store = ended.store.inner;
     assert_eq!(store.instances().unwrap(), (1..=6).collect::<Vec<_>>());
-    store
-        .create(&example::net(), &example::initial_counts(), 0)
-        .unwrap();
+    store.create(EXAMPLE, 0, &Data::new()).unwrap();
 }
 
 /// The initial counts of an instance of the effects net: one token in `START`.
@@ -303,16 +295,16 @@ const COUNTS: [usize; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
 /// What the model store holds of instance `id` of the effects net after the policy has carried it to its end; every
 /// instance starts at 0.
 fn model_end(id: InstanceId) -> String {
-    let net = effects_net();
     let mut model = ModelStore::new();
+    let p = common::deploy(&mut model, &effects_net(), &COUNTS, &effects_description());
     for _ in 0..id {
-        model.create(&net, &COUNTS, 0).unwrap();
+        model.create(p, 0, &Data::new()).unwrap();
     }
-    while step(&mut model, &net, id).unwrap() {}
+    while step(&mut model, id).unwrap() {}
     format!(
         "{:?}",
         (
-            model.load(&net, id).unwrap(),
+            model.load(id).unwrap(),
             model.journal(id).unwrap(),
             model.outbox(id).unwrap()
         )
@@ -327,7 +319,8 @@ fn several_threads_run_instances_through_one_store_thread() {
     const WORKERS: usize = 4;
     const EACH: usize = 3;
     let scratch = Scratch::new("several_threads_run_instances_through_one_store_thread");
-    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let p = common::deploy(&mut store, &effects_net(), &COUNTS, &effects_description());
     let reader = store.reader().unwrap();
     let thread = StoreThread::spawn(
         store,
@@ -339,13 +332,11 @@ fn several_threads_run_instances_through_one_store_thread() {
     .unwrap();
     std::thread::scope(|s| {
         for _ in 0..WORKERS {
-            let net = Arc::new(effects_net());
-            let mut client =
-                Client::new(thread.handle(), reader.another().unwrap(), Arc::clone(&net));
+            let mut client = Client::new(thread.handle(), reader.another().unwrap());
             s.spawn(move || {
                 for _ in 0..EACH {
-                    let id = client.create(&net, &COUNTS, 0).unwrap();
-                    while step(&mut client, &net, id).unwrap() {}
+                    let id = client.create(p, 0, &Data::new()).unwrap();
+                    while step(&mut client, id).unwrap() {}
                 }
             });
         }
@@ -353,7 +344,6 @@ fn several_threads_run_instances_through_one_store_thread() {
     let ended = thread.join();
     assert!(ended.error.is_none());
     eprintln!("{:?}", ended.stats);
-    let net = effects_net();
     let mut store = ended.store;
     let ids = store.instances().unwrap();
     assert_eq!(
@@ -364,7 +354,7 @@ fn several_threads_run_instances_through_one_store_thread() {
         let stored = format!(
             "{:?}",
             (
-                store.load(&net, id).unwrap(),
+                store.load(id).unwrap(),
                 store.journal(id).unwrap(),
                 store.outbox(id).unwrap()
             )
@@ -378,7 +368,7 @@ fn several_threads_run_instances_through_one_store_thread() {
 #[test]
 fn a_client_stops_with_its_store_thread() {
     let scratch = Scratch::new("a_client_stops_with_its_store_thread");
-    let mut store = Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
+    let mut store = Faulty::new(opened(&scratch));
     let reader = store.inner().reader().unwrap();
     store.fail_after(
         1,
@@ -388,19 +378,15 @@ fn a_client_stops_with_its_store_thread() {
         },
     );
     let thread = StoreThread::spawn(store, config(true)).unwrap();
-    let net = Arc::new(example::net());
-    let mut client = Client::new(thread.handle(), reader, Arc::clone(&net));
-    assert_eq!(
-        client.create(&net, &example::initial_counts(), 0).unwrap(),
-        1
-    );
+    let mut client = Client::new(thread.handle(), reader);
+    assert_eq!(client.create(EXAMPLE, 0, &Data::new()).unwrap(), 1);
     assert_eq!(client.instances().unwrap(), vec![1]);
     assert!(matches!(
-        client.create(&net, &example::initial_counts(), 0),
+        client.create(EXAMPLE, 0, &Data::new()),
         Err(StoreError::Stopped)
     ));
     assert!(matches!(client.instances(), Err(StoreError::Stopped)));
-    assert!(matches!(client.load(&net, 1), Err(StoreError::Stopped)));
+    assert!(matches!(client.load(1), Err(StoreError::Stopped)));
     assert!(thread.join().error.is_some());
 }
 
@@ -409,14 +395,12 @@ fn a_client_stops_with_its_store_thread() {
 #[test]
 fn a_firing_in_a_group_sees_the_firing_before_it() {
     let scratch = Scratch::new("a_firing_in_a_group_sees_the_firing_before_it");
-    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let net = Arc::new(example::net());
-    store.create(&net, &example::initial_counts(), 0).unwrap();
-    let marking = store.load(&net, 1).unwrap().marking;
+    let mut store = opened(&scratch);
+    let net = example::net();
+    store.create(EXAMPLE, 0, &Data::new()).unwrap();
+    let marking = store.load(1).unwrap().marking;
     let (transition, binding) = statur_store::driver::choose(&net, &marking).unwrap();
     let fire = Write::Fire {
-        net: Arc::clone(&net),
-        schema: Arc::new(statur_store::DataSchema::default()),
         id: 1,
         fire: statur_store::FireArgs {
             version: 0,
@@ -432,7 +416,7 @@ fn a_firing_in_a_group_sees_the_firing_before_it() {
     let (replies, arrived) = mpsc::channel();
     for k in 0..3 {
         let replies = replies.clone();
-        let write = if k == 0 { create(&net) } else { fire.clone() };
+        let write = if k == 0 { create() } else { fire.clone() };
         handle
             .send(write, move |r| replies.send((k, r)).unwrap())
             .unwrap();
@@ -460,7 +444,7 @@ fn a_firing_in_a_group_sees_the_firing_before_it() {
 #[test]
 fn a_panic_of_the_store_thread_stops_it() {
     let scratch = Scratch::new("a_panic_of_the_store_thread_stops_it");
-    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let store = opened(&scratch);
     let hook = |phase, _| {
         if phase == Phase::Before {
             panic!("injected panic");
@@ -468,11 +452,7 @@ fn a_panic_of_the_store_thread_stops_it() {
     };
     let thread = StoreThread::spawn(Gate::new(store, hook), config(true)).unwrap();
     let handle = thread.handle();
-    let net = Arc::new(example::net());
-    assert!(matches!(
-        handle.call(create(&net)),
-        Err(StoreError::Stopped)
-    ));
+    assert!(matches!(handle.call(create()), Err(StoreError::Stopped)));
     assert!(handle.failed());
     let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread.join()));
     assert!(joined.is_err());

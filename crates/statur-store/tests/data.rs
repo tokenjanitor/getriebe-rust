@@ -56,11 +56,10 @@ fn writes(pairs: &[(&str, Option<Value>)]) -> Writes {
 fn fire_with<S: Store + ?Sized>(
     store: &mut S,
     net: &Net,
-    schema: &DataSchema,
     id: u64,
     w: Writes,
 ) -> Result<statur_store::Commit, StoreError> {
-    let instance = store.load(net, id).unwrap();
+    let instance = store.load(id).unwrap();
     let fire = FireArgs {
         version: instance.version,
         transition: 0,
@@ -68,7 +67,7 @@ fn fire_with<S: Store + ?Sized>(
         effects: vec![],
         writes: w,
     };
-    store.fire(net, schema, id, &fire)
+    store.fire(id, &fire)
 }
 
 // DATA-001, DATA-002: a value of a variable with a domain passes the check only inside it: both bounds of a range are
@@ -112,20 +111,24 @@ fn values_outside_the_domain_are_refused() {
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
+    let description = Description {
+        schema: schema.clone(),
+        transitions: vec![],
+    };
     for store in stores {
-        let id = store.create(&net, &[1], 0).unwrap();
+        let id = common::create(store, &net, &[1], &description, 0).unwrap();
         for (w, error) in &cases {
-            let before = store.load(&net, id).unwrap();
-            match (fire_with(store, &net, &schema, id, w.clone()), error) {
+            let before = store.load(id).unwrap();
+            match (fire_with(store, &net, id, w.clone()), error) {
                 (Err(StoreError::Data(e)), Some(error)) => {
                     assert_eq!(&e, error);
-                    assert_eq!(store.load(&net, id).unwrap(), before);
+                    assert_eq!(store.load(id).unwrap(), before);
                 }
                 (Ok(_), None) => {}
                 (other, _) => panic!("{w:?}: expected {error:?}, got {other:?}"),
             }
         }
-        let d = store.load(&net, id).unwrap().data;
+        let d = store.load(id).unwrap().data;
         assert_eq!(
             d,
             data(&[
@@ -134,11 +137,7 @@ fn values_outside_the_domain_are_refused() {
                 ("state", Value::Text("done".to_string())),
             ])
         );
-        let description = Description {
-            schema: schema.clone(),
-            transitions: vec![],
-        };
-        driver::check_stored(store, &net, &description, id).unwrap();
+        driver::check_stored(store, id).unwrap();
     }
     for bad in [
         DataSchema::new([("x".to_string(), Variable::range(2, 1))]),
@@ -188,9 +187,16 @@ fn a_result_outside_the_domain_is_refused() {
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
+    let description = Description {
+        schema,
+        transitions: vec![TransitionSpec {
+            effects: vec![spec.clone()],
+            ..TransitionSpec::default()
+        }],
+    };
     for store in stores {
-        let id = store.create(&net, &[1, 0, 0], 0).unwrap();
-        let instance = store.load(&net, id).unwrap();
+        let id = common::create(store, &net, &[1, 0, 0], &description, 0).unwrap();
+        let instance = store.load(id).unwrap();
         let fire = FireArgs {
             version: 0,
             transition: 0,
@@ -198,34 +204,27 @@ fn a_result_outside_the_domain_is_refused() {
             effects: vec![spec.clone()],
             writes: Writes::new(),
         };
-        let entry = store.fire(&net, &schema, id, &fire).unwrap().entries[0].id;
+        let entry = store.fire(id, &fire).unwrap().entries[0].id;
         store.lease(entry, 0, 0).unwrap();
         let result = |values| Answer::Result {
             attempt: 1,
             time: 1,
             values,
         };
-        let before = store.load(&net, id).unwrap();
+        let before = store.load(id).unwrap();
         match store.answer(
-            &net,
-            &schema,
             entry,
             result(data(&[("state", Value::Text("closed".to_string()))])),
         ) {
             Err(StoreError::Data(e)) => assert_eq!(e, DataError::OutOfDomain("state".to_string())),
             other => panic!("expected a value outside the domain, got {other:?}"),
         }
-        assert_eq!(store.load(&net, id).unwrap(), before);
+        assert_eq!(store.load(id).unwrap(), before);
         store
-            .answer(
-                &net,
-                &schema,
-                entry,
-                result(data(&[("level", Value::Int(0))])),
-            )
+            .answer(entry, result(data(&[("level", Value::Int(0))])))
             .unwrap();
         assert_eq!(
-            store.load(&net, id).unwrap().data,
+            store.load(id).unwrap().data,
             data(&[("level", Value::Int(0))])
         );
     }
@@ -295,15 +294,13 @@ fn an_unset_write_unsets_and_is_journaled() {
         let mut journals = Vec::new();
         let mut id = 0;
         for store in stores {
-            id = store.create(&net, &[1, 0, 0], 0).unwrap();
+            id = common::create(store, &net, &[1, 0, 0], &description, 0).unwrap();
             // Transition 1 is guarded by `note`, which is unset: the step fires transition 0.
-            let c = driver::fire_next(store, &net, &description, id)
-                .unwrap()
-                .unwrap();
+            let c = driver::fire_next(store, id).unwrap().unwrap();
             assert_eq!(transition_of(&c), 0);
             // Now the guard of transition 1 holds, but the step takes the lowest transition, 0 again: the data function
             // of 1 is evaluated only when it fires.
-            let instance = store.load(&net, id).unwrap();
+            let instance = store.load(id).unwrap();
             assert_eq!(description.guard(1, &instance.data), Ok(true));
             let w = description.writes(1, &instance.data).unwrap();
             assert_eq!(
@@ -318,8 +315,8 @@ fn an_unset_write_unsets_and_is_journaled() {
                 effects: description.effects(1).to_vec(),
                 writes: w.clone(),
             };
-            let commit = store.fire(&net, &schema, id, &fire).unwrap();
-            assert!(store.load(&net, id).unwrap().data.is_empty());
+            let commit = store.fire(id, &fire).unwrap();
+            assert!(store.load(id).unwrap().data.is_empty());
             match &commit.entries[0].kind {
                 EntryKind::Effect(e) => assert_eq!(
                     e.inputs,
@@ -329,7 +326,7 @@ fn an_unset_write_unsets_and_is_journaled() {
             }
             let journal = store.journal(id).unwrap();
             assert!(matches!(&journal[1], Record::Fire { writes, .. } if *writes == w));
-            driver::check(store, &net, &description, id).unwrap();
+            driver::check(store, id).unwrap();
             journals.push(journal);
         }
         assert_eq!(journals[0], journals[1]);
@@ -337,14 +334,14 @@ fn an_unset_write_unsets_and_is_journaled() {
     };
     // The unset write and its record survive a restart.
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-    assert!(sqlite.load(&net, id).unwrap().data.is_empty());
-    driver::check(&mut sqlite, &net, &description, id).unwrap();
+    assert!(sqlite.load(id).unwrap().data.is_empty());
+    driver::check(&mut sqlite, id).unwrap();
     // An unset write of an undeclared variable fails the check; one of an unset variable passes.
     assert!(matches!(
-        fire_with(&mut sqlite, &net, &schema, id, writes(&[("other", None)])),
+        fire_with(&mut sqlite, &net, id, writes(&[("other", None)])),
         Err(StoreError::Data(DataError::Undeclared(n))) if n == "other"
     ));
-    fire_with(&mut sqlite, &net, &schema, id, writes(&[("blob", None)])).unwrap();
+    fire_with(&mut sqlite, &net, id, writes(&[("blob", None)])).unwrap();
 }
 
 // DATA-005, EXEC-003: the firing step of the driver fires the lowest transition that is enabled in the net and whose
@@ -385,8 +382,8 @@ fn the_firing_step_respects_guards() {
     };
     assert_eq!(description.validate(), Ok(()));
     let mut store = ModelStore::new();
-    let id = store.create(&net, &[1], 0).unwrap();
-    let data = store.load(&net, id).unwrap().data;
+    let id = common::create(&mut store, &net, &[1], &description, 0).unwrap();
+    let data = store.load(id).unwrap().data;
     assert_eq!(
         description.guard(0, &data),
         Err(EvalError::Unset("level".to_string()))
@@ -396,44 +393,32 @@ fn the_firing_step_respects_guards() {
         Err(EvalError::Unset("note".to_string()))
     );
     // `flag` is unset, so the guard of 1 cannot be evaluated either.
-    assert_eq!(
-        driver::fire_next(&mut store, &net, &description, id).unwrap(),
-        None
-    );
+    assert_eq!(driver::fire_next(&mut store, id).unwrap(), None);
     // With `flag` set to false, transition 1 holds and fires, setting it to true.
     fire_with(
         &mut store,
         &net,
-        &schema,
         id,
         sets(&data_of(&[("flag", Value::Bool(false))])),
     )
     .unwrap();
-    let c = driver::fire_next(&mut store, &net, &description, id)
-        .unwrap()
-        .unwrap();
+    let c = driver::fire_next(&mut store, id).unwrap().unwrap();
     assert_eq!(transition_of(&c), 1);
     assert_eq!(
-        store.load(&net, id).unwrap().data.get("flag"),
+        store.load(id).unwrap().data.get("flag"),
         Some(&Value::Bool(true))
     );
-    assert_eq!(
-        driver::fire_next(&mut store, &net, &description, id).unwrap(),
-        None
-    );
+    assert_eq!(driver::fire_next(&mut store, id).unwrap(), None);
     // `level` set: transition 0 holds again and again.
     fire_with(
         &mut store,
         &net,
-        &schema,
         id,
         sets(&data_of(&[("level", Value::Int(0))])),
     )
     .unwrap();
     for _ in 0..3 {
-        let c = driver::fire_next(&mut store, &net, &description, id)
-            .unwrap()
-            .unwrap();
+        let c = driver::fire_next(&mut store, id).unwrap().unwrap();
         assert_eq!(transition_of(&c), 0);
     }
 }
@@ -477,22 +462,19 @@ fn the_check_finds_firings_that_the_description_does_not_allow() {
     ];
     for (description, w) in cases {
         let mut store = ModelStore::new();
-        let id = store.create(&net, &[1], 0).unwrap();
-        fire_with(&mut store, &net, &schema, id, w.clone()).unwrap();
+        let id = common::create(&mut store, &net, &[1], description, 0).unwrap();
+        fire_with(&mut store, &net, id, w.clone()).unwrap();
         assert!(
-            matches!(
-                driver::check(&mut store, &net, description, id),
-                Err(StoreError::Corrupt(_))
-            ),
+            matches!(driver::check(&mut store, id), Err(StoreError::Corrupt(_))),
             "{w:?}"
         );
-        driver::check_stored(&mut store, &net, description, id).unwrap();
+        driver::check_stored(&mut store, id).unwrap();
     }
     // The firing that the description computes passes.
     let mut store = ModelStore::new();
-    let id = store.create(&net, &[1], 0).unwrap();
-    driver::fire_next(&mut store, &net, &writing, id).unwrap();
-    driver::check(&mut store, &net, &writing, id).unwrap();
+    let id = common::create(&mut store, &net, &[1], &writing, 0).unwrap();
+    driver::fire_next(&mut store, id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // DATA-006: a description passes its own check only if its guards are `bool` expressions and its assignments fit the

@@ -8,7 +8,7 @@ use statur_shell::choice;
 use statur_shell::machine::{Command, Config, Event, Notice, Plan};
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
-use statur_store::{DataError, ModelStore, Store, StoreError};
+use statur_store::{DataError, DataSchema, ModelStore, Store, StoreError, Variable};
 use std::collections::BTreeMap;
 
 fn config(workers: usize, turn: usize) -> Config {
@@ -87,8 +87,8 @@ fn a_transition_that_stays_enabled_fires() {
 fn the_choice_is_cyclic_after_the_last_firing() {
     let net = fork();
     let mut store = ModelStore::new();
-    let id = store.create(&net, &[3, 0, 0], 0).unwrap();
-    let m = store.load(&net, id).unwrap().marking;
+    let id = create(&mut store, &net, &[3, 0, 0], &plain(), 0);
+    let m = store.load(id).unwrap().marking;
     let none = |_| false;
     assert_eq!(choice::choose(&net, &m, None, none).unwrap().0, 0);
     assert_eq!(choice::choose(&net, &m, Some(0), none).unwrap().0, 1);
@@ -101,8 +101,8 @@ fn the_choice_is_cyclic_after_the_last_firing() {
     assert_eq!(choice::choose(&net, &m, None, |_| true), None);
     // A transition that is not enabled is passed over too.
     let mut empty = ModelStore::new();
-    let e = empty.create(&net, &[0, 0, 0], 0).unwrap();
-    let m = empty.load(&net, e).unwrap().marking;
+    let e = create(&mut empty, &net, &[0, 0, 0], &plain(), 0);
+    let m = empty.load(e).unwrap().marking;
     assert_eq!(choice::choose(&net, &m, Some(0), none), None);
 }
 
@@ -149,7 +149,7 @@ fn an_instance_has_one_worker_at_a_time() {
     for (i, &id) in ids.iter().enumerate() {
         let n = i as u64 + 1;
         assert_eq!(versions[&id], (1..=n).collect::<Vec<_>>(), "instance {id}");
-        assert_eq!(h.store.load(&h.net, id).unwrap().version, n);
+        assert_eq!(h.store.load(id).unwrap().version, n);
     }
 }
 
@@ -171,8 +171,7 @@ fn a_stale_firing_is_retried() {
     assert!(
         matches!(&fire, Command::Fire { fire, .. } if fire.version == 1 && fire.transition == 1)
     );
-    let net = h.net.clone();
-    answer_in(&mut h.store, &net, waiting_entry(id));
+    answer_in(&mut h.store, waiting_entry(id));
     let event = h.outcome(&fire);
     assert!(matches!(&event, Event::Fired { result, .. } if is_stale(result)));
     h.event(event);
@@ -214,8 +213,7 @@ fn a_hint_set_during_a_read_is_not_lost() {
     let found = h.outcome(&read);
     assert!(matches!(&found, Event::Prepared { result: Ok(p), .. } if p.plan == Plan::Idle));
     // The result commits after the read, and its hint arrives before the worker reports.
-    let net = h.net.clone();
-    answer_in(&mut h.store, &net, waiting_entry(id));
+    answer_in(&mut h.store, waiting_entry(id));
     h.event(Event::Closed(waiting_entry(id)));
     assert!(h.pending.is_empty(), "the instance has its worker");
     h.event(found);
@@ -237,14 +235,7 @@ fn an_answer_wakes_and_completes_its_instance() {
     );
     let id = h.create(&waiting_counts());
     h.run(100);
-    assert!(
-        h.store
-            .load(&h.net, id)
-            .unwrap()
-            .marking
-            .token_slice()
-            .is_empty()
-    );
+    assert!(h.store.load(id).unwrap().marking.token_slice().is_empty());
     assert_eq!(h.completed(), Vec::<u64>::new(), "the effect entry is open");
     assert_eq!(
         h.machine
@@ -255,8 +246,7 @@ fn an_answer_wakes_and_completes_its_instance() {
             .collect::<Vec<_>>(),
         vec![waiting_entry(id)]
     );
-    let net = h.net.clone();
-    answer_in(&mut h.store, &net, waiting_entry(id));
+    answer_in(&mut h.store, waiting_entry(id));
     h.event(Event::Closed(waiting_entry(id)));
     assert_eq!(
         h.machine.outbox().effects.open().count(),
@@ -280,10 +270,9 @@ fn a_completion_is_durable_and_told_once() {
         waiting_description(),
         config(1, 8),
     );
-    let net = h.net.clone();
     let id = h.create(&waiting_counts());
     h.run(100);
-    answer_in(&mut h.store, &net, waiting_entry(id));
+    answer_in(&mut h.store, waiting_entry(id));
     // A spurious hint gets there before the answer's.
     h.event(Event::Changed(id));
     h.run(100);
@@ -298,7 +287,7 @@ fn a_completion_is_durable_and_told_once() {
     // The crash between the commit of the completing firing and its reply.
     let other = h.create(&waiting_counts());
     h.run(100);
-    answer_in(&mut h.store, &net, waiting_entry(other));
+    answer_in(&mut h.store, waiting_entry(other));
     h.event(Event::Closed(waiting_entry(other)));
     h.step(); // read: fire transition 2
     let fire = h.pending.pop_front().unwrap();
@@ -309,7 +298,7 @@ fn a_completion_is_durable_and_told_once() {
     assert!(!h.machine.has_hint(other));
     assert_eq!(h.run(100), 0, "nothing to do after the restart");
     assert_eq!(h.completed(), vec![id]);
-    let instance = h.store.load(&net, other).unwrap();
+    let instance = h.store.load(other).unwrap();
     assert!(instance.completed && instance.marking.token_slice().is_empty());
 }
 
@@ -345,9 +334,8 @@ fn a_late_creation_event_tells_no_second_completion() {
         waiting_description(),
         config(1, 8),
     );
-    let net = h.net.clone();
     // Created in the store, its event not yet there; transition 1 consumes the only token and completes it.
-    let id = h.store.create(&net, &[0, 1, 0, 0], 0).unwrap();
+    let id = h.create_in_store(&[0, 1, 0, 0], 0);
     h.event(Event::Tick);
     h.run(100);
     assert_eq!(h.fired(), vec![(id, 1, 1)]);
@@ -365,18 +353,16 @@ fn a_late_creation_event_tells_no_second_completion() {
 fn the_scan_at_start_finds_every_instance() {
     let fork_net = fork();
     let mut store = ModelStore::new();
-    let a = store.create(&fork_net, &[3, 0, 0], 0).unwrap();
-    let b = store.create(&fork_net, &[2, 0, 0], 0).unwrap();
-    let c = store.create(&fork_net, &[0, 0, 0], 0).unwrap();
+    let a = create(&mut store, &fork_net, &[3, 0, 0], &plain(), 0);
+    let b = create(&mut store, &fork_net, &[2, 0, 0], &plain(), 0);
+    let c = create(&mut store, &fork_net, &[0, 0, 0], &plain(), 0);
     // Instance `a` fired transition 0 before the restart.
-    let instance = store.load(&fork_net, a).unwrap();
+    let instance = store.load(a).unwrap();
     let fire = choice::prepare(&fork_net, &plain(), &instance, None, None)
         .fire
         .unwrap();
     assert_eq!(fire.transition, 0);
-    store
-        .fire(&fork_net, &Default::default(), a, &fire)
-        .unwrap();
+    store.fire(a, &fire).unwrap();
 
     let scan = statur_shell::read::scan(&mut store, &fork_net, &plain(), true).unwrap();
     assert_eq!(scan.ready, vec![a, b]);
@@ -386,18 +372,24 @@ fn the_scan_at_start_finds_every_instance() {
     let fired = h.fired();
     assert_eq!(fired, vec![(a, 1, 2), (a, 0, 3), (b, 0, 1), (b, 1, 2)]);
     // Instance `c` has no token: its creation completed it (FIRE-008), and the scan passed it by.
-    let c = h.store.load(&h.net, c).unwrap();
+    let c = h.store.load(c).unwrap();
     assert!(c.completed && c.version == 1);
 
     // Open outbox entries go to the effect worker at start.
     let net = waiting();
     let mut store = ModelStore::new();
-    let w = store.create(&net, &waiting_counts(), 0).unwrap();
-    let instance = store.load(&net, w).unwrap();
+    let w = create(
+        &mut store,
+        &net,
+        &waiting_counts(),
+        &waiting_description(),
+        0,
+    );
+    let instance = store.load(w).unwrap();
     let fire = choice::prepare(&net, &waiting_description(), &instance, None, None)
         .fire
         .unwrap();
-    store.fire(&net, &Default::default(), w, &fire).unwrap();
+    store.fire(w, &fire).unwrap();
     let h = Harness::start(store, waiting(), waiting_description(), config(1, 8));
     assert_eq!(
         h.machine
@@ -414,8 +406,7 @@ fn the_scan_at_start_finds_every_instance() {
 #[test]
 fn the_periodic_scan_finds_a_lost_hint() {
     let mut h = Harness::start(ModelStore::new(), countdown(), plain(), config(1, 8));
-    let net = h.net.clone();
-    let id = h.store.create(&net, &[2, 0], 0).unwrap();
+    let id = h.create_in_store(&[2, 0], 0);
     assert_eq!(h.run(100), 0, "no hint, nothing to do");
     h.event(Event::Tick);
     assert!(matches!(h.pending.front(), Some(Command::Scan)));
@@ -479,10 +470,11 @@ fn a_refused_firing_is_not_tried_again() {
         ],
     )
     .unwrap();
+    // The data function of transition 0 writes a value outside the domain of `n`.
     let description = Description {
-        schema: Default::default(),
+        schema: DataSchema::new([("n".to_string(), Variable::range(0, 1))]),
         transitions: vec![TransitionSpec {
-            data: vec![Assignment::set("undeclared", expr::int(1))],
+            data: vec![Assignment::set("n", expr::int(5))],
             ..TransitionSpec::default()
         }],
     };
@@ -509,7 +501,7 @@ fn a_refused_firing_is_not_tried_again() {
             } => {
                 assert!(matches!(
                     error,
-                    StoreError::Data(DataError::Undeclared { .. })
+                    StoreError::Data(DataError::OutOfDomain { .. })
                 ));
                 format!("refused {transition} at {version}")
             }
@@ -520,7 +512,7 @@ fn a_refused_firing_is_not_tried_again() {
         seen,
         vec!["refused 0 at 0", "fired 1 -> 1", "refused 0 at 1"]
     );
-    assert_eq!(h.store.load(&h.net, id).unwrap().version, 1);
+    assert_eq!(h.store.load(id).unwrap().version, 1);
 }
 
 // Shutdown: the firings under way finish, nothing new starts.
@@ -535,5 +527,5 @@ fn a_shutdown_finishes_what_is_under_way() {
     h.run(100);
     assert!(h.machine.is_finished());
     assert_eq!(h.fired(), vec![(id, 0, 1)]);
-    assert_eq!(h.store.load(&h.net, other).unwrap().version, 0);
+    assert_eq!(h.store.load(other).unwrap().version, 0);
 }

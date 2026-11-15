@@ -19,15 +19,15 @@
 use rusqlite::Connection;
 use statur_core::example;
 use statur_core::net::Net;
-use statur_store::driver;
+use statur_store::driver::{self, Description};
 use statur_store::{
-    Config, DataSchema, FireArgs, InstanceId, Profile, Reader, Reply, SqliteStore, Stats,
-    StoreError, StoreHandle, StoreThread, Write,
+    Bundle, Config, FireArgs, InstanceId, Process, Profile, Reader, Reply, SqliteStore, Stats,
+    Store, StoreError, StoreHandle, StoreThread, Write,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -257,8 +257,7 @@ fn engine_run(
     o: &Options,
 ) -> Result<Run, Box<dyn std::error::Error>> {
     let db = fresh(dir)?;
-    let net = Arc::new(example::net());
-    let schema = Arc::new(DataSchema::default());
+    let net = example::net();
     let ids = create_pool(&db, &net, o.instances)?;
     let store = SqliteStore::open(&db, profile)?;
     let reader = store.reader()?;
@@ -281,7 +280,6 @@ fn engine_run(
     let work = Work {
         handle: &handle,
         net: &net,
-        schema: &schema,
         ids: &ids,
         next: &next,
         exhausted: &exhausted,
@@ -336,23 +334,32 @@ fn engine_run(
     })
 }
 
-/// Creates `n` instances of `net` in the database at `db` and returns their ids. The pool is not measured, so it is
-/// created with the `dev` profile and group commit, which is quicker; the store is closed again afterwards.
+/// Deploys `net` and creates `n` instances of it in the database at `db`, and returns their ids. The pool is not
+/// measured, so it is created with the `dev` profile and group commit, which is quicker; the store is closed again
+/// afterwards.
 fn create_pool(
     db: &Path,
-    net: &Arc<Net>,
+    net: &Net,
     n: usize,
 ) -> Result<Vec<InstanceId>, Box<dyn std::error::Error>> {
-    let thread = StoreThread::spawn(SqliteStore::open(db, Profile::Dev)?, Config::default())?;
+    let mut store = SqliteStore::open(db, Profile::Dev)?;
+    let process = Process::from_net(
+        "reference",
+        net,
+        &example::initial_counts(),
+        Description::default(),
+    );
+    let process = store.deploy(&Bundle::of(vec![process]))?.processes[0].id;
+    let thread = StoreThread::spawn(store, Config::default())?;
     let handle = thread.handle();
     let (replies, received) = mpsc::channel();
     let mut closed = None;
     for _ in 0..n {
         let replies = replies.clone();
         let write = Write::Create {
-            net: Arc::clone(net),
-            counts: example::initial_counts(),
+            process,
             start: 0,
+            data: Default::default(),
         };
         // The queue closes only when the store thread has stopped; its error comes with `join` below.
         if let Err(e) = handle.send(write, move |r| {
@@ -385,8 +392,7 @@ fn create_pool(
 /// What the workers of a run share.
 struct Work<'a> {
     handle: &'a StoreHandle,
-    net: &'a Arc<Net>,
-    schema: &'a Arc<DataSchema>,
+    net: &'a Net,
     ids: &'a [InstanceId],
     next: &'a AtomicUsize,
     /// When a worker first found the pool empty.
@@ -433,7 +439,7 @@ impl Work<'_> {
                 {
                     break 'pool;
                 }
-                let instance = reader.load(self.net, id)?;
+                let instance = reader.load(id)?;
                 let Some((transition, binding)) = driver::choose(self.net, &instance.marking)
                 else {
                     break;
@@ -445,12 +451,7 @@ impl Work<'_> {
                     effects: Vec::new(),
                     writes: Default::default(),
                 };
-                match self.handle.call(Write::Fire {
-                    net: Arc::clone(self.net),
-                    schema: Arc::clone(self.schema),
-                    id,
-                    fire,
-                })? {
+                match self.handle.call(Write::Fire { id, fire })? {
                     Reply::Fired(_) => {}
                     other => unreachable!("the store thread replied with {other:?} to a firing"),
                 }

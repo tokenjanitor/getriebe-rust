@@ -6,14 +6,18 @@
 //! The wrapper produces both cases on purpose, so that tests of the layers above can check that they stop replying,
 //! and that recovery after a restart is correct either way.
 
-use crate::data::DataSchema;
+use crate::data::Data;
+use crate::deploy::{
+    Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion, Source,
+};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, OutboxEntry, OutboxId,
     Record, Store, StoreError,
 };
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::ffi;
-use statur_core::net::{Net, Timestamp};
+use statur_core::net::Timestamp;
+use std::sync::Arc;
 
 /// What the failed write reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +45,8 @@ pub struct Fault {
     pub durability: Durability,
 }
 
-/// A store that passes every call to `inner` until an armed fault comes due. A commit is a write (`create`, `fire`,
-/// `lease` or `answer`) or a group of writes (`write_group`). The commit the fault is armed for fails with
+/// A store that passes every call to `inner` until an armed fault comes due. A commit is a write (`deploy`, `create`,
+/// `fire`, `lease` or `answer`) or a group of writes (`write_group`). The commit the fault is armed for fails with
 /// `StoreError::CommitFailed`, after it was passed on (`Durable`) or without it (`Lost`); from then on every call
 /// fails with `StoreError::Stopped`. Reads never fail by injection.
 ///
@@ -133,13 +137,32 @@ fn injected(kind: Kind) -> rusqlite::Error {
 }
 
 impl<S: Store> Store for Faulty<S> {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        self.write(|s| s.deploy(bundle))
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        self.running()?;
+        self.inner.processes()
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.running()?;
+        self.inner.process(id)
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        self.running()?;
+        self.inner.sources(id)
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
-        self.write(|s| s.create(net, counts, start))
+        self.write(|s| s.create(process, start, data))
     }
 
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
@@ -147,9 +170,9 @@ impl<S: Store> Store for Faulty<S> {
         self.inner.instances()
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
         self.running()?;
-        self.inner.load(net, id)
+        self.inner.load(id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
@@ -157,14 +180,8 @@ impl<S: Store> Store for Faulty<S> {
         self.inner.journal(id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
-        self.write(|s| s.fire(net, schema, id, fire))
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+        self.write(|s| s.fire(id, fire))
     }
 
     fn lease(
@@ -176,14 +193,8 @@ impl<S: Store> Store for Faulty<S> {
         self.write(|s| s.lease(entry, attempt, now))
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
-        self.write(|s| s.answer(net, schema, entry, answer))
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        self.write(|s| s.answer(entry, answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
@@ -210,24 +221,38 @@ impl<S: GroupStore> GroupStore for Faulty<S> {
 mod tests {
     use super::*;
     use crate::ModelStore;
+    use crate::deploy::Process;
+    use crate::driver::Description;
     use statur_core::example;
+
+    /// A model store wrapped for faults, with the example net deployed; the id of its process version.
+    fn deployed() -> (Faulty<ModelStore>, ProcessId) {
+        let mut store = Faulty::new(ModelStore::new());
+        let process = Process::from_net(
+            "example",
+            &example::net(),
+            &example::initial_counts(),
+            Description::default(),
+        );
+        let d = store.deploy(&Bundle::of(vec![process])).unwrap();
+        (store, d.processes[0].id)
+    }
 
     // STORE-005: the armed write fails with a commit error of the chosen kind, takes effect only when durable, and
     // every later call fails with `Stopped`.
     #[test]
     fn the_armed_write_fails_and_the_store_stops() {
-        let net = example::net();
         for (kind, code) in [
             (Kind::Commit, ffi::SQLITE_IOERR),
             (Kind::Sync, ffi::SQLITE_IOERR_FSYNC),
         ] {
             for durability in [Durability::Durable, Durability::Lost] {
-                let mut store = Faulty::new(ModelStore::new());
-                store.create(&net, &example::initial_counts(), 0).unwrap();
+                let (mut store, p) = deployed();
+                store.create(p, 0, &Data::new()).unwrap();
                 store.fail_next(Fault { kind, durability });
                 assert_eq!(store.instances().unwrap(), vec![1]);
                 assert!(!store.stopped());
-                match store.create(&net, &example::initial_counts(), 0) {
+                match store.create(p, 0, &Data::new()) {
                     Err(StoreError::CommitFailed(rusqlite::Error::SqliteFailure(e, _))) => {
                         assert_eq!(e.extended_code, code)
                     }
@@ -235,10 +260,11 @@ mod tests {
                 }
                 assert!(store.stopped());
                 assert!(matches!(store.instances(), Err(StoreError::Stopped)));
-                assert!(matches!(store.load(&net, 1), Err(StoreError::Stopped)));
+                assert!(matches!(store.load(1), Err(StoreError::Stopped)));
+                assert!(matches!(store.process(p), Err(StoreError::Stopped)));
                 assert!(matches!(store.open_entries(), Err(StoreError::Stopped)));
                 assert!(matches!(
-                    store.create(&net, &example::initial_counts(), 0),
+                    store.create(p, 0, &Data::new()),
                     Err(StoreError::Stopped)
                 ));
                 let expected = match durability {
@@ -254,14 +280,13 @@ mod tests {
     // takes effect only when durable.
     #[test]
     fn a_fault_after_some_commits_fails_the_group_that_comes_due() {
-        let net = std::sync::Arc::new(example::net());
-        let create = Write::Create {
-            net: std::sync::Arc::clone(&net),
-            counts: example::initial_counts(),
-            start: 0,
-        };
         for durability in [Durability::Durable, Durability::Lost] {
-            let mut store = Faulty::new(ModelStore::new());
+            let (mut store, p) = deployed();
+            let create = Write::Create {
+                process: p,
+                start: 0,
+                data: Data::new(),
+            };
             store.fail_after(
                 2,
                 Fault {
@@ -269,7 +294,7 @@ mod tests {
                     durability,
                 },
             );
-            store.create(&net, &example::initial_counts(), 0).unwrap();
+            store.create(p, 0, &Data::new()).unwrap();
             assert_eq!(
                 store
                     .write_group(std::slice::from_ref(&create))
@@ -297,10 +322,9 @@ mod tests {
     // Without an armed fault the wrapper only passes calls on.
     #[test]
     fn without_a_fault_every_call_passes() {
-        let net = example::net();
-        let mut store = Faulty::new(ModelStore::new());
+        let (mut store, p) = deployed();
         for _ in 0..3 {
-            store.create(&net, &example::initial_counts(), 0).unwrap();
+            store.create(p, 0, &Data::new()).unwrap();
         }
         assert!(!store.stopped());
         assert_eq!(store.instances().unwrap(), vec![1, 2, 3]);

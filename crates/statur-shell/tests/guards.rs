@@ -104,9 +104,9 @@ fn the_choice_is_fair_among_the_transitions_whose_guard_holds() {
     assert_eq!(transitions(&run()), fired);
 
     let mut store = ModelStore::new();
-    let id = store.create(&loops(4), &[1], 0).unwrap();
+    let id = create(&mut store, &loops(4), &[1], &description, 0);
     for _ in 0..5 {
-        driver::fire_next(&mut store, &loops(4), &description, id).unwrap();
+        driver::fire_next(&mut store, id).unwrap();
     }
     let lowest: Vec<usize> = store
         .journal(id)
@@ -211,7 +211,7 @@ fn a_guard_that_a_result_makes_true_lets_its_transition_fire() {
     assert_eq!(transitions(&h), vec![0, 1, 2]);
     assert_eq!(failures(&h), vec![(1, 1, unset)]);
     assert_eq!(h.completed(), vec![id]);
-    let instance = driver::check(&mut h.store, &h.net, &h.description, id).unwrap();
+    let instance = driver::check(&mut h.store, id).unwrap();
     assert!(instance.completed);
 }
 
@@ -241,7 +241,7 @@ fn a_guard_that_a_result_makes_false_keeps_its_transition_from_firing() {
         1,
         "only the unset guard before the result"
     );
-    let instance = driver::check(&mut h.store, &h.net, &h.description, id).unwrap();
+    let instance = driver::check(&mut h.store, id).unwrap();
     assert!(!instance.completed);
     assert_eq!(instance.marking.token_slice().len(), 1);
     // The scan passes the instance by: its only transition enabled in the net has a guard that does not hold.
@@ -301,7 +301,7 @@ fn what_cannot_be_evaluated_is_reported_and_tried_again_after_a_change_or_a_rest
     h.restart();
     while h.step() {}
     assert_eq!(failures(&h).len(), 4, "reported again after the restart");
-    assert_eq!(h.store.load(&h.net, id).unwrap().version, 0);
+    assert_eq!(h.store.load(id).unwrap().version, 0);
 
     // With it, 2 fires meanwhile; then 0 and 1 are evaluated again on the new version and fire.
     let mut h = Harness::start(ModelStore::new(), net(), description, config(8));
@@ -310,7 +310,7 @@ fn what_cannot_be_evaluated_is_reported_and_tried_again_after_a_change_or_a_rest
     assert!(h.machine.is_idle());
     assert_eq!(failures(&h), vec![(0, 0, unset.clone()), (1, 0, unset)]);
     assert_eq!(transitions(&h), vec![2, 0, 1]);
-    let instance = driver::check(&mut h.store, &h.net, &h.description, id).unwrap();
+    let instance = driver::check(&mut h.store, id).unwrap();
     assert_eq!(instance.data.get("copy"), Some(&Value::Int(2)));
     assert_eq!(h.completed(), vec![id]);
 }

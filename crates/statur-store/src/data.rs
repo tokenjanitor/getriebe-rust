@@ -2,9 +2,10 @@
 //! version declares for them, with their domains, the writes of a firing (unset writes included), and the errors of
 //! the check that every write passes.
 //!
-//! The net core does not see instance data. The store keeps them, writes them in the transaction of a firing or of an
-//! accepted effect result, and records the written values in the journal. Like the net, the schema is not kept by the
-//! store: the caller passes it to every write that needs it.
+//! The net core does not see instance data. The store keeps them, writes them in the transaction of a creation (the
+//! start data), a firing or an accepted effect result, and records the written values with the instance or in the
+//! journal. The schema is part of the description of the instance's process version, which the store keeps with the
+//! net (STORE-013).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -478,6 +478,16 @@ impl Net {
     {
         contains_place(self.inbox.as_slice(), p)
     }
+
+    /// The inbox places, in the order given to `Net::new`. The store keeps a net in these parts.
+    pub fn inbox_places(&self) -> &[usize] {
+        self.inbox.as_slice()
+    }
+
+    /// The transitions, in the order given to `Net::new`. The store keeps a net in these parts.
+    pub fn transitions(&self) -> &[Transition] {
+        self.transitions.as_slice()
+    }
 }
 
 /// Checks transition `tr`, number `index`, of the net `n` with `places` places and the inbox places `inbox`.
