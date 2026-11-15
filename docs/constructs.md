@@ -12,7 +12,7 @@ scheme that the compiler implements.
 | Sequence, parallel split and merge, exclusive choice and merge, cycles, standard loop | exclusive choice: conditions as guards, in order, default flow; without a match the token stays | TRANS-008, TRANS-003, TRANS-011, TRANS-012 |
 | Deferred choice (event-based gateway) with timer and message catches | the first event wins; timers of the other branches are withdrawn | TRANS-014 |
 | Multi-choice and synchronizing merge (inclusive split and join) in acyclic blocks | dead-path elimination: skipped branches deliver empty tokens; at most 5 branches of tasks and nested blocks; compile error in a cycle | TRANS-004, TRANS-025, TRANS-026, TRANS-027 |
-| Task kinds: service, script, business rule, send, receive, user, manual | external work as start and completion firings; a script runs in a handler, not in the engine; a failure without a catcher leaves the instance stuck | TRANS-009, TRANS-010, TRANS-013 (receive) |
+| Task kinds: service, script, business rule, send, receive, user, manual | external work as start and completion firings; a script runs in a handler, not in the engine; a failure without a catcher leaves the instance stuck unless a cancel takes the task | TRANS-009, TRANS-010, TRANS-013 (receive) |
 | Embedded sub-process and call activity | embedded: in place; call: inlined from the same deployment, with its own namespace for data; no recursion | TRANS-015, TRANS-016 |
 | Boundary events at tasks (timer, message, error), interrupting and non-interrupting | the boundary event takes the busy token and withdraws the requests of the task; no reset of ordinary places | TRANS-017, TRANS-019 |
 | Scope cancel (interrupting boundary events at a sub-process or call activity, terminate end event) | resets the places of one properly nested scope in one firing | TRANS-005, TRANS-018, TRANS-019, TRANS-020 |
@@ -60,9 +60,10 @@ its capacity. A construct that needs a new step becomes part of the check with t
   the message it consumes (EXEC-006). BPMN drops a message that no catch awaits.
 - **Failed tasks.** A task whose effect fails and for which no catch-all exists (an error boundary event without code at
   the task or an enclosing scope, or an error event sub-process without code) leaves the instance stuck and visible
-  (TRANS-010) instead of raising an error that could end it. A handler reports only a result or a failure, so an error
-  with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
-  a task never fires: it is rejected, as at a call activity, since an error does not leave its process.
+  (TRANS-010), unless an interrupting boundary event at the task or the cancel of an enclosing scope takes it, instead
+  of raising an error that could end it. A handler reports only a result or a failure, so an error with a code is thrown
+  only by an error end event of the model (TRANS-006), and an error boundary event with a code at a task never fires: it
+  is rejected, as at a call activity, since an error does not leave its process.
 - **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
   their entries are closed, a late answer is rejected, and no new attempt begins (FIRE-012); an attempt leased before
   may still reach its handler once, and the handler may have carried the effect out or still does. There is no

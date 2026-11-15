@@ -39,7 +39,8 @@ pub enum Assumption {
     MessagesMayArrive,
     /// An effect of a task whose failure some transition consumes (a task with a catcher) may also fail.
     CaughtTasksMayFail,
-    /// The failure of any other task is not a move; it leaves the instance stuck (TRANS-010).
+    /// The failure of any other task is not a move; it leaves the task waiting for ever, and the instance stuck unless
+    /// a boundary event at the task or the cancel of an enclosing scope takes the task (TRANS-010).
     UncaughtFailuresAreNotMoves,
     /// Control variables are exact in the abstract state, including that they are unset; at the creation of an
     /// instance each is unset or holds any value of its domain.
@@ -74,7 +75,8 @@ impl Assumption {
             }
             Assumption::CaughtTasksMayFail => "an effect of a task with a catcher may also fail",
             Assumption::UncaughtFailuresAreNotMoves => {
-                "the failure of a task without a catcher is not a move (it leaves the instance stuck)"
+                "the failure of a task without a catcher is not a move (it leaves the task waiting until a cancel \
+                 takes it)"
             }
             Assumption::ControlDataAreExact => {
                 "control variables are exact; at the start each is unset or has any value; a guard that reads an \
@@ -239,8 +241,9 @@ pub struct PropertyReport {
 /// A hint that is no finding about the control flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hint {
-    /// `I-SOUND-FAILURE`: the failure of this effect leaves the instance stuck, since no transition takes the token of
-    /// its failure place (TRANS-010).
+    /// `I-SOUND-FAILURE`: no transition takes the token of the failure place of this effect, so its failure leaves the
+    /// task waiting, and the instance stuck unless a boundary event at the task or the cancel of an enclosing scope
+    /// takes the task (TRANS-010).
     Failure { transition: usize, request: usize },
 }
 
@@ -361,7 +364,8 @@ impl Report {
                     request,
                 } => writeln!(
                     f,
-                    "{}: the failure of request {request} of {} leaves the instance stuck",
+                    "{}: request {request} of {} has no catcher; its failure leaves the task waiting until a \
+                     cancel takes it",
                     h.code(),
                     names.transition(*transition)
                 )?,

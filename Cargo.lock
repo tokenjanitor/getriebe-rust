@@ -128,6 +128,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 name = "statur-check"
 version = "0.1.0"
 dependencies = [
+ "statur-compiler",
  "statur-core",
  "statur-store",
 ]

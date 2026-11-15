@@ -334,7 +334,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than its capacity, with a shortest run | SOUND-006 |
 | `W-SOUND-DEAD` | model check: a transition that no run fires | SOUND-007 |
 | `I-SOUND-UNKNOWN` | model check: the budget was reached before a property was decided | SOUND-008 |
-| `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
+| `I-SOUND-FAILURE` | model check: a task without a catcher, whose failure leaves the instance stuck unless a cancel takes the task | SOUND-003 |
 
 `E-OR-…` and `E-JOIN-…` belong to inclusive gateways and partial joins, `E-MULTI-…` to multi-instance nodes;
 `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE`, `E-HOST-PARALLEL` and `E-NONINT-BRANCH`
