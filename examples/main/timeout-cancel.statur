@@ -1,0 +1,32 @@
+// Draft. Main example 2: timeout and cancel. The payment of an order, with reminders, runs in a sub-process. A deadline
+// of 14 days at the sub-process interrupts it: the whole payment part is cancelled (the request, the reminder timer
+// and the wait for the payment), no token is left behind, and the order ends as cancelled. A payment that arrives
+// after that is rejected, since the order is complete. The deadline is a timer boundary event on the sub-process, so
+// the example needs boundary events and the reset of a scope, which come later; until then the compiler rejects it
+// with E-NOT-YET.
+process order_payment_deadline
+
+data total: int                         // start data
+
+effects attempts=3 lease=PT1M
+
+start      placed    "Order placed"
+subprocess pay       "Payment with reminders"
+    start     ps      "Payment due"
+    service   charge  "Request payment"     [handler=payment in=total]
+    xor       again   "Wait again"
+    eventgw   wait    "Paid or reminder"
+    catch     paid    message "payment"
+    catch     nudge   timer "P3D"
+    service   remind  "Send reminder"       [handler=reminder]
+    end       pe      "Paid"
+    ps -> charge -> again -> wait
+    wait -> paid -> pe
+    wait -> nudge -> remind -> again
+boundary   expired   timer "P14D" on pay
+service    abandon   "Cancel order"         [handler=cancellation]
+end        shipped   "Order paid"
+end        dropped   "Order cancelled"
+
+placed -> pay -> shipped
+expired -> abandon -> dropped

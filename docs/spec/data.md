@@ -39,6 +39,6 @@ workflow layer become guards on transitions, which are evaluated on the instance
   checked at compile time (LANG-002), so evaluation fails only when it reads an unset variable; `and` and `or`
   evaluate both sides, so the outcome does not depend on the order of the operands.
 - **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its
-  message name declares (the `out=` list of the catch nodes of that name, which must agree), the start only declared
-  variables; both are checked like any write (DATA-002). A message or a start whose values fail the check is rejected
-  with the reason, and nothing changes.
+  message name declares (the `out=` list of the catch nodes, message boundary events and message starts of that name,
+  which must agree), the start only declared variables; both are checked like any write (DATA-002). A message or a start
+  whose values fail the check is rejected with the reason, and nothing changes.

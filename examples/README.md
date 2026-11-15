@@ -6,10 +6,12 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The introductory examples in `intro/` and the main examples in `main/` pass the checks of the compiler (`staturc check
 examples/intro/*.statur`, and a test in every gate); they cannot run yet, since the translation into nets is still
-missing. Until it is there, a test runs a main example as a net written by hand in Rust.
+missing. Until it is there, a test runs a main example as a net written by hand in Rust. The second main example needs
+boundary events and the cancel of a scope: the compiler reads it, and rejects it with `E-NOT-YET` until they are
+translated.
 
 Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
-same order-handling setting as the introductory ones. The first is here; the fourth is drafted.
+same order-handling setting as the introductory ones. The first is here; the second and the fourth are drafted.
 
 ## Main examples
 
@@ -18,6 +20,7 @@ Each main example makes a claim that a test checks.
 | Example | Claim | Evidence | Status |
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
+| [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives later is rejected. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. | - | draft |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
 **Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
@@ -42,6 +45,18 @@ and every pair (24 single and 312 double crashes) runs on the durable profile wi
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
 lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
+
+**Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
+sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.
+If it expires first, one firing resets every place of the sub-process (TRANS-018): the token that waits at the
+event-based gateway, the open payment request and the open reminder timer, with their entries closed as `withdrawn`; the
+order continues with the cancellation and ends as cancelled. The payment message is not part of the sub-process: it
+waits in its place, and a payment that arrives after the cancel is accepted if the place is free but does not keep the
+order from completing, and is rejected once the order is complete (TRANS-023). If the payment arrives first, the
+sub-process ends through its end node, which withdraws the timer of the boundary event. The payment handler may have
+charged a payment that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come
+with the compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the
+model check must find the model sound.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one

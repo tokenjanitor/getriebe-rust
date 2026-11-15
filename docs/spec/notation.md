@@ -35,13 +35,16 @@ decide ==> reject                          // default edge
   at most one default. A split with conditional edges needs a default edge unless the conditions are exhaustive over
   control data.
 - **Sub-processes.** `subprocess id "label"` followed by an indented block with its own `start` and `end`. Edges must
-  not cross the block boundary. The block is the scope for scope cancel, event sub-processes and error catching. An
-  event sub-process is written `subprocess id event` inside the scope it handles.
-- **Events.** `catch id timer "PT7D"`, `catch id message "payment" [out=amount]`,
-  `receive id "label" message "payment" [out=amount]`, `throw id message "invoice"`;
-  `start s message "order"`; `end e terminate`, `end e error "code"`, `end e message "name"`;
-  `boundary id timer "PT30M" on task_id [nonint]` (interrupting unless `nonint`), whose outgoing edge is a normal
-  edge. The outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
+  not cross the block boundary. The block is the scope for scope cancel, event sub-processes and error catching
+  (TRANS-005). An event sub-process is written `subprocess id event` inside the block of the sub-process it handles; its
+  `start` node names its trigger (`start s timer "PT1H"`, `start s message "stop"`, `start s error "code"`) and `nonint`
+  on it makes it non-interrupting.
+- **Events.** `catch id timer "PT7D"`, `catch id message "payment" [out=amount]`, `receive id "label" message "payment"
+  [out=amount]`, `throw id message "invoice"`; `start s message "order"`; `end e terminate`, `end e error "code"`, `end
+  e message "name"`; `boundary id timer "PT30M" on host_id [nonint]` (interrupting unless `nonint`), whose outgoing edge
+  is a normal edge; the other triggers are `boundary id message "stop" on host_id [out=a]` and `boundary id error "code"
+  on host_id`, and an `error` without a text catches every error and every failure of a task (TRANS-006, TRANS-021). The
+  outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
 - **Durations.** A subset of ISO 8601: `PnW`, or `PnDTnHnMnS` with any of the parts left out, in whole numbers (for
   example `P7D`, `PT30M`, `P1DT12H`). Years and months are not allowed, since their length depends on the calendar.
 - **Loops and multi-instance.** `[loop while=(expr)]` (compiled to a cycle, TRANS-012; explicit cycles through an
@@ -111,7 +114,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `process` | a process id (required) | `call` |
 | `multi`, `over`, `count` | `parallel` or `sequential`, a variable, a whole number | tasks, `call`, `subprocess` |
 | `wait` | a whole number | `and` |
-| `nonint` | no value | `boundary`, `start` of an event sub-process |
+| `nonint` | no value | `boundary` and `start` of an event sub-process, with a `timer` or `message` |
 
 ## Requirements
 
@@ -138,13 +141,28 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Independently of the model check, which a caller may skip, the compiler approximates on the graph that
-  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015). A node with several outgoing
-  edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any other node)
-  produces a token on each of them and opens parallel branches. Every path from such a node to an end node of a
-  sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway, or a sub-process or call activity that contains one, without passing an `and` join first. Further: a process
-  and every block have exactly one start node, every node except an end node has an outgoing edge, and a node with
-  `loop` has exactly one outgoing edge.
+  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017, TRANS-018). A node with
+  several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any
+  other node) produces a token on each of them and opens parallel branches; so does a node with a non-interrupting
+  boundary event, whose edge leaves next to the edges of the node itself. Every path from such a node to an end node of
+  a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
+  gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
+  sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
+  every node except an end node and an event sub-process has an outgoing edge, and a node with `loop` has exactly one
+  outgoing edge.
+- **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than `receive`, a
+  sub-process that is not an event sub-process, or a call activity (`E-BOUNDARY-HOST` otherwise). It names one trigger,
+  `timer`, `message` or `error`. `nonint` makes it non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An
+  `error` trigger with a code is rejected at a task (`E-ATTR`), since a task raises no error with a code (TRANS-021). A
+  host may have several boundary events.
+- **LANG-014** An event sub-process (`subprocess id event`) stands in the block of a sub-process or of another event
+  sub-process and has no incoming and no outgoing edge (`E-EVENTSUB-EDGE`). Its start node names `timer`, `message` or
+  `error` as its trigger; `nonint` is allowed for `timer` and `message`, not for `error` (`E-ATTR`). At the top level of
+  a process, also of one that other processes call, an event sub-process is not translated yet and is rejected with
+  `E-NOT-YET`.
+- **LANG-015** An `end` node with `error "code"` needs a catcher that the walk of TRANS-006 finds (`E-ERROR-NOCATCH`).
+  If two catchers of one level of that walk have the same code, or two have none, the catcher is ambiguous
+  (`E-ERROR-AMBIGUOUS`). A code is a text, compared exactly.
 
 ## Diagnostic codes
 
@@ -158,7 +176,8 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-OR-CYCLE` | inclusive join inside a cycle | TRANS-004 |
 | `E-FLOW-CROSS-SCOPE` | edge crosses a sub-process boundary | LANG-006 |
 | `E-EVENTGW-TARGET` | event-based gateway leads to a node other than `catch` or `receive` | LANG-001 |
-| `E-ERROR-NOCATCH` | error without a catcher in an enclosing scope | TRANS-006 |
+| `E-ERROR-NOCATCH` | error end without a catcher in an enclosing level | TRANS-006, LANG-015 |
+| `E-ERROR-AMBIGUOUS` | two catchers of one level with the same code, or two catch-alls | LANG-015 |
 | `E-CALL-CYCLE` | cycle of call activities | LANG-008 |
 | `E-CALL-MISSING` | called process not in the deployment | TRANS-016 |
 | `E-CALL-DATA` | `in` or `out` variable not declared on both sides with the same type | TRANS-016 |
@@ -167,14 +186,16 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
 | `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
-| `E-MSG-OUT` | catch nodes of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
+| `E-MSG-OUT` | catch nodes, message boundary events and message starts of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
 | `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
 | `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
-| `E-BOUNDARY-HOST` | boundary event attached to something other than a task or sub-process | LANG-001 |
+| `E-BOUNDARY-HOST` | boundary event attached to something other than a task (not `receive`), sub-process or call activity | LANG-013 |
+| `E-EVENTSUB-EDGE` | edge into or out of an event sub-process | LANG-014 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
 | `E-NOT-YET` | construct not translated yet | LANG-011 |
 | `E-BLOCK-SPLIT` | parallel branches inside a block or called process reach an end node without a join | LANG-012 |
 | `E-EVENTGW-PARALLEL` | parallel branches reach an event-based gateway without a join | LANG-012 |
+| `E-HOST-PARALLEL` | parallel branches reach a node with boundary events, or a scope with an event sub-process, without a join | LANG-012 |
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
@@ -184,9 +205,10 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `I-SOUND-UNKNOWN` | model check: the budget was reached before a property was decided | SOUND-008 |
 | `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
 
-`E-OR-CYCLE`, `E-ERROR-NOCATCH`, `E-JOIN-WAIT` and `E-BOUNDARY-HOST` belong to constructs of later milestones and are
-reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A model may produce
-several diagnostics in one run.
+`E-OR-CYCLE` and `E-JOIN-WAIT` belong to constructs of later milestones; `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`,
+`E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary events, event sub-processes and error
+ends. They are reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A
+model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or
