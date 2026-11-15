@@ -64,11 +64,14 @@ The engine offers these calls to an embedding (a sketch; names and types follow 
   the compiler. It returns the process versions it created. The whole bundle is rejected if a lease is not longer than
   the margin of the shell (LANG-009) or the store fails (STORE-013).
 - **start** a process by name (latest version) or by version, with start data. It returns the id of the new instance,
-  or why it was rejected: unknown process or version, or data that fail the check (DATA-007). A start cannot be made
-  idempotent yet.
+  or why it was rejected: unknown process or version, data that fail the check (DATA-007), or, for a process with a
+  correlation variable, a key that is missing or used already (STORE-014). A start cannot be made idempotent yet.
 - **message** an instance: instance id, message name, message id and values. It returns accepted, already accepted
   (same id, so a retrying sender knows it got through), or rejected with the reason: unknown or complete instance, no
   message place of that name, a message of that name still waiting, or values that fail the check (STORE-012).
+  Messages from one instance to another do not pass through this call: the shell's delivery worker brings them over
+  (STORE-016) and closes the entry of the sender afterwards (STORE-015). A message whose id the instance accepted
+  before is answered as accepted before, also when the instance is complete.
 - **stuck** instances: those with a token in a failure place (TRANS-010), with the task and the effect id. Errors of
   guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
 - **answer**, **wait idle** and **stop**, as before.

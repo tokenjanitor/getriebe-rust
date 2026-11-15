@@ -36,10 +36,10 @@ impl Form {
             "handler" => Form::Handler,
             "in" | "out" => Form::Ids,
             "attempts" | "count" | "wait" => Form::Count,
-            "lease" => Form::Duration,
+            "lease" | "retry" => Form::Duration,
             "loop" | "nonint" => Form::Flag,
             "while" => Form::Condition,
-            "process" | "over" => Form::Id,
+            "process" | "over" | "to" | "key" => Form::Id,
             "multi" => Form::OneOf(&["parallel", "sequential"]),
             _ => return None,
         })
@@ -61,7 +61,14 @@ impl Form {
 
 const LOOP_ATTRS: [&str; 5] = ["loop", "while", "multi", "over", "count"];
 
-fn allowed(kind: Kind) -> Vec<&'static str> {
+/// The attributes of a node. A node that sends a message to another instance (LANG-017) takes other ones than the
+/// same kind without a message.
+fn allowed(kind: Kind, event: &Option<Event>) -> Vec<&'static str> {
+    if matches!(kind, Kind::Throw | Kind::End | Kind::Send)
+        && matches!(event, Some(Event::Message(_)))
+    {
+        return vec!["in", "to", "key", "attempts", "retry"];
+    }
     let with_loop = |attrs: &[&'static str]| [attrs, &LOOP_ATTRS].concat();
     match kind {
         k if k.is_handler_task() => with_loop(&["handler", "in", "out", "attempts", "lease"]),
@@ -256,6 +263,9 @@ impl<'a> Checker<'a> {
             }
             Type::List(_) => self.not_yet(p, d.line, "The list type"),
             _ => {}
+        }
+        if d.correlation {
+            self.not_yet(p, d.line, "The correlation variable");
         }
         if d.control && !matches!(d.ty, Type::Bool | Type::Int(Some(_)) | Type::Enum(_)) {
             let message = format!(
@@ -472,6 +482,9 @@ impl<'a> Checker<'a> {
             (Kind::End, Some(Event::Message(_))) => {
                 self.not_yet(p, n.line, "The message end event")
             }
+            (Kind::Send, Some(Event::Message(_))) => {
+                self.not_yet(p, n.line, "The send task with a message")
+            }
             (_, Some(e)) => {
                 let message = format!("A `{kind}` node cannot have the event `{e}`.");
                 let hint = "Events belong to catch, receive, throw, start, end and boundary nodes.";
@@ -568,14 +581,14 @@ impl<'a> Checker<'a> {
         let allowed = if timer_catch {
             Vec::new()
         } else {
-            allowed(n.kind)
+            allowed(n.kind, &n.event)
         };
         let what = format!(
             "a `{kind}` node{}",
             if timer_catch { " with a timer" } else { "" }
         );
         self.attrs(p, &n.attrs, &allowed, &what);
-        for key in ["in", "out"] {
+        for key in ["in", "out", "key"] {
             for v in n.words(key) {
                 if is_id(v) && declared(p, v).is_none() {
                     let message = format!(
@@ -607,6 +620,23 @@ impl<'a> Checker<'a> {
         };
         if let Some(message) = pointless {
             self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
+        }
+        if matches!(n.kind, Kind::Throw | Kind::End | Kind::Send) && message_event {
+            for (key, hint) in [
+                (
+                    "to",
+                    "Write `to=<process id>`: the process that receives the message.",
+                ),
+                (
+                    "key",
+                    "Write `key=<variable>`: the variable that holds the key of the receiver.",
+                ),
+            ] {
+                if n.attr(key).is_none() {
+                    let message = format!("A message to another instance needs `{key}`.");
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
         }
         if n.kind == Kind::Call && n.attr("process").is_none() {
             let hint = "Write `[process=<id>]`.";

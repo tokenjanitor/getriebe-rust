@@ -856,14 +856,24 @@ fn the_examples_compile_and_deploy() {
     }
     files.sort();
     // the intro examples form one bundle; the main examples are separate models, compiled one by one
+    // (the collaboration example is a draft that waits for messages between instances, and is checked on its own)
+    let draft = |n: &str| ["intro/ordering.statur", "intro/payment.statur"].contains(&n);
     let intro: Vec<(&str, &str)> = files
         .iter()
-        .filter(|(n, _)| n.starts_with("intro/"))
+        .filter(|(n, _)| n.starts_with("intro/") && !draft(n))
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
     let b = bundle(&intro);
     assert_eq!(b.processes.len(), intro.len());
     ModelStore::new().deploy(&b).unwrap();
+    let drafts: Vec<Source> = files
+        .iter()
+        .filter(|(n, _)| draft(n))
+        .map(|(file, text)| Source { file, text })
+        .collect();
+    assert_eq!(drafts.len(), 2);
+    let found = compile(&drafts).expect_err("the drafts wait for constructs");
+    assert!(found.iter().all(|d| d.code == Code::NotYet), "{found:?}");
     for (n, t) in files.iter().filter(|(n, _)| n.starts_with("main/")) {
         let source = Source { file: n, text: t };
         match compile(&[source]) {

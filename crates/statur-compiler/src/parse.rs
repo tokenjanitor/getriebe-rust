@@ -586,16 +586,18 @@ impl Reader<'_> {
                 }
                 let ty = data_type(&mut c)?;
                 let control = c.keyword("control");
+                let correlation = !control && c.keyword("correlation");
                 if !c.done() {
                     return fail(
                         format!("Unexpected `{}` after the type.", c.rest()),
-                        "Write `data name: type control`.",
+                        "Write `data name: type control` or `data name: type correlation`.",
                     );
                 }
                 self.data.push(DataDecl {
                     name,
                     ty,
                     control,
+                    correlation,
                     line,
                 });
                 Ok(())

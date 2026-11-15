@@ -22,8 +22,8 @@ scheme that the compiler implements.
 | Inclusive split; inclusive join in acyclic blocks | dead-path elimination; compile error in a cycle | open |
 | Partial join (n out of m) | counter place; later arrivals are ignored | open |
 | Intermediate timer and message catch | time and messages as tokens in inbox places | TRANS-013 |
-| Message start, throw, message end | message events between instances | open |
-| Message flow between processes, correlation | outbox and inbox; correlation by key fields | open |
+| Message start, throw, message end, send task | message events between instances; the sender does not wait; the receiver is picked by process and key | TRANS-007, TRANS-024 |
+| Message flow between processes, correlation | outbox and inbox; one correlation variable per process; order per sender, receiver and name; a message that cannot be delivered stays visible as undeliverable | TRANS-007, TRANS-024, CONC-006, CONC-007, CONC-012 |
 
 ## Model check
 
@@ -61,6 +61,16 @@ check with their steps in the reference stepper.
   their entries are closed, a late answer is rejected, and no further attempt is handed out (FIRE-012), but the
   handler may have carried the effect out or still does. There is no compensation. Handlers must work idempotently on
   the effect id.
+- **Messages between instances.** A message to another instance is sent without waiting for an answer, as a send task
+  or a throw event does in BPMN, and also without an answer about its delivery (TRANS-007). A BPMN correlation key may
+  combine several properties; here a process declares one correlation variable, a sender names the receiving process
+  and the key variable, and the key value belongs to one instance for ever, also after it has completed, so a late or
+  repeated message can never start a second instance (STORE-014). A message waits while the place of its name is taken
+  or an earlier message of the same name is still on its way, and the sender is not complete before (CONC-012); a
+  message that can never be accepted, for example to a completed instance, stays as a closed entry with the outcome
+  undeliverable and does not vanish (STORE-015). A message with a key that no instance has yet is tried again for a
+  while, since the instance may be started by another message, and then closed as undeliverable (STORE-016). Messages
+  of different names are not ordered with respect to each other.
 - **A message after a cancel.** A cancel leaves the message places alone (TRANS-023): a message that waits there stays
   for a later catch, and one that arrives after the cancel is accepted and waits (it never keeps the instance from
   completing). A message boundary event or a message start of an event sub-process consumes a message that arrived

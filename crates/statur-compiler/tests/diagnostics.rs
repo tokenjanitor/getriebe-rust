@@ -503,7 +503,7 @@ fn start_many() {
     );
 }
 
-// LANG-011
+// LANG-011, LANG-016, LANG-017, LANG-018
 #[test]
 fn not_yet() {
     let cases = [
@@ -514,8 +514,10 @@ fn not_yet() {
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
         "process p\nstart s\nend e terminate\ns -> e\n",
         "process p\nstart s\nend e error \"failed\"\ns -> e\n",
-        "process p\nstart s\nend e message \"done\"\ns -> e\n",
-        "process p\nstart s\nthrow t message \"invoice\"\nend e\ns -> t -> e\n",
+        "process p\ndata k: text\nstart s\nend e message \"done\" [to=q key=k]\ns -> e\n",
+        "process p\ndata k: text\nstart s\nthrow t message \"invoice\" [to=q key=k in=k]\nend e\ns -> t -> e\n",
+        "process p\ndata k: text\nstart s\nsend t message \"invoice\" [to=q key=k attempts=2 retry=PT5S]\nend e\ns -> t -> e\n",
+        "process p\ndata k: text correlation\nstart s\nend e\ns -> e\n",
         "process p\nstart s message \"order\"\nend e\ns -> e\n",
         "process p\ndata items: list(int)\nstart s\nend e\ns -> e\n",
     ];
@@ -528,6 +530,23 @@ fn not_yet() {
         found[0].message.contains("inclusive gateway"),
         "{}",
         found[0]
+    );
+}
+
+// LANG-017: a message to another instance needs `to` and `key`, and `key` names a declared variable.
+#[test]
+fn message_attributes() {
+    let text = |attrs: &str| {
+        format!(
+            "process p\ndata k: text\nstart s\nthrow t message \"m\" {attrs}\nend e\ns -> t -> e\n"
+        )
+    };
+    assert_eq!(codes(&text("[to=q key=k]")), [Code::NotYet]);
+    assert_eq!(codes(&text("")), [Code::NotYet, Code::Attr, Code::Attr]);
+    assert_eq!(codes(&text("[to=q]")), [Code::NotYet, Code::Attr]);
+    assert_eq!(
+        codes(&text("[to=q key=nope]")),
+        [Code::NotYet, Code::DataUnknown]
     );
 }
 
