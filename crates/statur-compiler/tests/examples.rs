@@ -14,7 +14,6 @@ const DRAFTS: &[&str] = &[
     "intro/ordering.statur",
     "intro/payment.statur",
     "main/timeout-cancel.statur",
-    "main/multi-approval.statur",
 ];
 
 fn examples() -> Vec<(String, String)> {
@@ -162,7 +161,7 @@ data items: list(list(text))
 effects attempts=4 lease=PT90S
 
 start s "Begin" message "order" [out=amount]
-user u "Ask" [handler=ui.ask in=amount,name out=flag attempts=2 lease=P1DT2H loop while=(not flag and count < 3)]
+user u "Ask" [handler=ui.ask in=amount,name,c.2.name out=flag attempts=2 lease=P1DT2H loop while=(not flag and count < 3 and c.1.name != "")]
 service sv
 script sc
 send sd

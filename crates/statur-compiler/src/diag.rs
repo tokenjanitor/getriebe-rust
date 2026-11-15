@@ -10,6 +10,9 @@ pub enum Code {
     EdgeCond,
     GwMixed,
     XorNoDefault,
+    OrCycle,
+    OrWide,
+    OrBlock,
     FlowCrossScope,
     EventGwTarget,
     CallCycle,
@@ -41,6 +44,13 @@ pub enum Code {
     BoundaryHost,
     ErrorAmbiguous,
     HostParallel,
+    NonintBranch,
+    JoinWait,
+    JoinBlock,
+    JoinCycle,
+    MultiOut,
+    MultiSize,
+    MultiUnbounded,
 }
 
 impl Code {
@@ -51,6 +61,9 @@ impl Code {
             Code::EdgeCond => "E-EDGE-COND",
             Code::GwMixed => "E-GW-MIXED",
             Code::XorNoDefault => "E-XOR-NODEFAULT",
+            Code::OrCycle => "E-OR-CYCLE",
+            Code::OrWide => "E-OR-WIDE",
+            Code::OrBlock => "E-OR-BLOCK",
             Code::FlowCrossScope => "E-FLOW-CROSS-SCOPE",
             Code::EventGwTarget => "E-EVENTGW-TARGET",
             Code::CallCycle => "E-CALL-CYCLE",
@@ -82,6 +95,13 @@ impl Code {
             Code::BoundaryHost => "E-BOUNDARY-HOST",
             Code::ErrorAmbiguous => "E-ERROR-AMBIGUOUS",
             Code::HostParallel => "E-HOST-PARALLEL",
+            Code::NonintBranch => "E-NONINT-BRANCH",
+            Code::JoinWait => "E-JOIN-WAIT",
+            Code::JoinBlock => "E-JOIN-BLOCK",
+            Code::JoinCycle => "E-JOIN-CYCLE",
+            Code::MultiOut => "E-MULTI-OUT",
+            Code::MultiSize => "E-MULTI-SIZE",
+            Code::MultiUnbounded => "E-MULTI-UNBOUNDED",
         }
     }
 }
