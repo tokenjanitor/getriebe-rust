@@ -3,19 +3,22 @@
 //!
 //! The second checker shares no code with the explorer or the reference stepper; it reads the net of
 //! `cross_check/net.rs`, from which the tests build the deployed process for the explorer. With the whole graph
-//! explored, the two must agree on the number of states and edges, the verdict of every property, the dead
+//! explored, or with states over a capacity left out but the budget not reached, the two must agree on the number of
+//! states and edges, the verdict of every property, the dead
 //! transitions, the number of stuck states and the length of every counterexample; every counterexample of the
 //! explorer must replay as a run of the second checker and end in a state that shows its finding, with the same end
 //! state. When the budget runs out, the part explored depends on the order of the moves, so only what does not depend
 //! on it is compared.
 //!
 //! The nets have no data: no variables, guards or data functions, so the three-valued guards and the choices of
-//! control variables (SOUND-004) are not part of the cross-check; the tests in `model_check.rs` cover them. They have
+//! control variables are not part of the cross-check; the tests in `model_check.rs` cover them. They have
 //! effects (with and without a catcher), timers, message places and resets of inbox and ordinary places (a withdraw,
-//! NET-010), and capacities of 1 and 2.
+//! NET-010), transitions with an effect and a timer, and capacities of 1 and 2. Message requests between instances and
+//! their close step are not covered: the net core has none yet.
 //!
-//! The nets come from a generator with a fixed seed; `STATUR_SEED=<seed>` runs another set, `STATUR_NETS=<n>` another
-//! number of nets, `STATUR_NET_SEED=<seed>` one net. A failure names the seed of the net. The tests are slow in a
+//! The nets come from a generator with a fixed seed; `STATUR_CROSS_SEED=<seed>` runs another set,
+//! `STATUR_CROSS_NETS=<n>` another number of nets, `STATUR_NET_SEED=<seed>` one net. Every failure names the seed of
+//! the net. The tests are slow in a
 //! debug build and new, so they are ignored and run in S2 (`slow-tests`).
 
 mod common;
@@ -27,38 +30,66 @@ mod net;
 mod reach;
 
 use generate::Rng;
-use net::Net;
+use net::{Net, PlaceKind};
 use reach::{Expected, Graph, Mutant};
 use statur_check::{
     Configuration, Counterexample, Finding, Hint, Property, Report, Verdict, check,
 };
 
-/// The seed of the nets unless `STATUR_SEED` names another.
+/// The seed of the nets unless `STATUR_CROSS_SEED` names another.
 const SEED: u64 = 0x9d2c_5680_1b3a_7e41;
 
-/// The number of nets of each family unless `STATUR_NETS` names another.
+/// The number of nets of each family unless `STATUR_CROSS_NETS` names another.
 const NETS: usize = 5000;
 
 /// The budget of both checkers: larger than the state space of most nets, smaller than that of some.
 const BUDGET: usize = 400;
 
 /// What a run over a family must have exercised, by name.
-const MUST_COVER: [&str; 14] = [
+const MUST_COVER: [&str; 22] = [
     "P-COMPLETE holds",
     "P-COMPLETE violated",
     "P-COMPLETE unknown",
     "P-SAFE holds",
     "P-SAFE violated",
+    "P-SAFE unknown",
     "P-LIVE holds",
     "P-LIVE violated",
+    "P-LIVE unknown",
+    "hang with no quiet stuck state",
     "budget reached",
     "answer",
     "failure",
     "expiry",
     "message",
     "withdraw",
+    "effect withdrawn",
+    "reset of an ordinary place",
+    "answer to a later request",
+    "two tokens in a place of capacity 2",
+    "arc of weight 2",
     "uncaught failure",
 ];
+
+/// Prints the seed of a net when a test panics while it is alive, also for a panic that does not go through the
+/// messages of the comparison (as one in building the process would).
+struct Seed(String);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.0);
+        }
+    }
+}
+
+/// The line that names net `n` of a run and how to repeat it.
+fn repeat(test: &str, n: usize, seed: u64, base: u64) -> String {
+    format!(
+        "{test} failed on net {n} with STATUR_NET_SEED={seed} (of STATUR_CROSS_SEED={base}); repeat it with \
+         STATUR_NET_SEED={seed} cargo test --release -p statur-check --test cross_check -- --ignored --exact {test}"
+    )
+}
 
 fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().map(|s| {
@@ -67,13 +98,14 @@ fn env(name: &str) -> Option<u64> {
     })
 }
 
-/// The seeds of the nets of a run: `STATUR_NET_SEED` alone, or `STATUR_NETS` seeds from `STATUR_SEED`.
+/// The seeds of the nets of a run: `STATUR_NET_SEED` alone, or `STATUR_CROSS_NETS` seeds from `STATUR_CROSS_SEED`.
 fn seeds() -> (u64, Vec<u64>) {
-    let base = env("STATUR_SEED").unwrap_or(SEED);
+    let base = env("STATUR_CROSS_SEED").unwrap_or(SEED);
     if let Some(one) = env("STATUR_NET_SEED") {
         return (base, vec![one]);
     }
-    let n = env("STATUR_NETS").map_or(NETS, |n| n as usize);
+    let n = env("STATUR_CROSS_NETS").map_or(NETS, |n| n as usize);
+    assert!(n > 0, "STATUR_CROSS_NETS must be at least 1");
     let mut rng = Rng::new(base);
     (base, (0..n).map(|_| rng.next_u64()).collect())
 }
@@ -247,7 +279,7 @@ fn compare(net: &Net, report: &Report, g: &Graph, want: &Expected) -> Result<(),
             let reached = g.reaches_completion();
             g.index.get(&end).is_some_and(|&i| !reached[i])
         } else {
-            moves.is_empty() && !complete
+            moves.is_empty() && !complete && !reach::over_capacity(net, &end)
         };
         if !stuck {
             return Err(format!(
@@ -276,7 +308,7 @@ fn compare(net: &Net, report: &Report, g: &Graph, want: &Expected) -> Result<(),
 }
 
 /// The outcomes one net exercised, by the names of `MUST_COVER`.
-fn covered(report: &Report, g: &Graph, want: &Expected) -> Vec<&'static str> {
+fn covered(net: &Net, report: &Report, g: &Graph, want: &Expected) -> Vec<&'static str> {
     let mut out = Vec::new();
     for (property, name) in [
         (Property::Complete, "P-COMPLETE"),
@@ -289,20 +321,36 @@ fn covered(report: &Report, g: &Graph, want: &Expected) -> Vec<&'static str> {
             ("P-COMPLETE", Verdict::Unknown) => "P-COMPLETE unknown",
             ("P-SAFE", Verdict::Holds) => "P-SAFE holds",
             ("P-SAFE", Verdict::Violated) => "P-SAFE violated",
+            ("P-SAFE", Verdict::Unknown) => "P-SAFE unknown",
             ("P-LIVE", Verdict::Holds) => "P-LIVE holds",
             ("P-LIVE", Verdict::Violated) => "P-LIVE violated",
+            ("P-LIVE", Verdict::Unknown) => "P-LIVE unknown",
             _ => continue,
         };
         out.push(label);
     }
     let m = g.moves_seen;
+    let fired_weight_2 = net
+        .transitions
+        .iter()
+        .enumerate()
+        .any(|(t, tr)| g.fired[t] && tr.pre.iter().any(|&p| net.weight(t, p) == 2));
     for (seen, name) in [
+        (
+            want.stuck_states > 0 && !want.stuck_quiet,
+            "hang with no quiet stuck state",
+        ),
         (want.budget_reached, "budget reached"),
         (m.answer, "answer"),
         (m.fail, "failure"),
         (m.expire, "expiry"),
         (m.message, "message"),
         (m.withdraw, "withdraw"),
+        (m.effect_withdrawn, "effect withdrawn"),
+        (m.plain_reset, "reset of an ordinary place"),
+        (m.later_request, "answer to a later request"),
+        (m.full_capacity, "two tokens in a place of capacity 2"),
+        (fired_weight_2, "arc of weight 2"),
         (!want.uncaught.is_empty(), "uncaught failure"),
     ] {
         if seen {
@@ -312,20 +360,16 @@ fn covered(report: &Report, g: &Graph, want: &Expected) -> Vec<&'static str> {
     out
 }
 
-/// Runs the cross-check over the nets of a family and checks that the run exercised every outcome of `MUST_COVER`.
-fn cross_check(test: &str, family: fn(&mut Rng) -> Net) {
+/// Runs the cross-check over the nets of a family and checks that the run exercised every outcome of `MUST_COVER`
+/// except those in `rare`.
+fn cross_check(test: &str, family: fn(&mut Rng) -> Net, rare: &[&str]) {
     let (base, seeds) = seeds();
     let configuration = Configuration::default().with_budget(BUDGET);
     let mut counts = [0usize; MUST_COVER.len()];
     for (n, &seed) in seeds.iter().enumerate() {
+        let _seed = Seed(repeat(test, n, seed, base));
         let net = family(&mut Rng::new(seed));
-        let fail = |why: String| -> ! {
-            panic!(
-                "{test}: net {n} with STATUR_NET_SEED={seed} (of STATUR_SEED={base}): {why}\n{net:#?}\nrepeat it with \
-                 STATUR_NET_SEED={seed} cargo test --release -p statur-check --test cross_check -- --ignored --exact \
-                 {test}"
-            )
-        };
+        let fail = |why: String| -> ! { panic!("{test}: net {n}: {why}\n{net:#?}") };
         let report = check(&net.process(), &configuration)
             .unwrap_or_else(|e| fail(format!("the explorer failed: {e}")));
         let g = reach::explore(&net, BUDGET, Mutant::None);
@@ -333,11 +377,11 @@ fn cross_check(test: &str, family: fn(&mut Rng) -> Net) {
         if let Err(why) = compare(&net, &report, &g, &want) {
             fail(why);
         }
-        for name in covered(&report, &g, &want) {
+        for name in covered(&net, &report, &g, &want) {
             counts[MUST_COVER.iter().position(|c| *c == name).unwrap()] += 1;
         }
     }
-    eprintln!("{test}: {} nets of STATUR_SEED={base}", seeds.len());
+    eprintln!("{test}: {} nets of STATUR_CROSS_SEED={base}", seeds.len());
     for (name, count) in MUST_COVER.iter().zip(counts) {
         eprintln!("  {name}: {count}");
     }
@@ -345,12 +389,12 @@ fn cross_check(test: &str, family: fn(&mut Rng) -> Net) {
         let missing: Vec<&str> = MUST_COVER
             .iter()
             .zip(counts)
-            .filter(|(_, c)| *c == 0)
+            .filter(|(name, c)| *c == 0 && !rare.contains(name))
             .map(|(name, _)| *name)
             .collect();
         assert!(
             missing.is_empty(),
-            "{test}: not exercised within {} nets of STATUR_SEED={base}: {missing:?}",
+            "{test}: not exercised within {} nets of STATUR_CROSS_SEED={base}: {missing:?}",
             seeds.len()
         );
     }
@@ -364,6 +408,8 @@ fn the_explorer_agrees_with_a_second_checker_on_random_nets() {
     cross_check(
         "the_explorer_agrees_with_a_second_checker_on_random_nets",
         generate::random,
+        // A random net that runs out of budget almost always meets a state over a capacity first.
+        &["P-SAFE unknown"],
     );
 }
 
@@ -375,39 +421,80 @@ fn the_explorer_agrees_with_a_second_checker_on_structured_nets() {
     cross_check(
         "the_explorer_agrees_with_a_second_checker_on_structured_nets",
         generate::structured,
+        &[],
     );
 }
 
-// SOUND-014: the comparison finds a defect. Each mutant of the second checker leaves out a move or an effect of one;
-// within the nets of a run, the explorer must disagree with every mutant.
+/// A change of the net handed to the explorer, for a mutant of the process.
+type Change = fn(&mut Net);
+
+// SOUND-014: the comparison finds a defect, in either checker. Each mutant of the second checker leaves out or adds
+// a move or an effect of one; each mutant of the process hands the explorer a net that differs from the one the second
+// checker reads. Within the first nets of a run, the comparison must fail on several nets for every mutant.
 #[test]
 #[ignore = "slow in a debug build; the cross-check runs in S2"]
 fn the_cross_check_finds_a_wrong_checker() {
+    const TEST: &str = "the_cross_check_finds_a_wrong_checker";
+    /// The nets of each family the test looks at, and the failures it needs for every mutant.
+    const NETS: usize = 500;
+    const FOUND: usize = 5;
     let (base, seeds) = seeds();
     if seeds.len() == 1 {
         return;
     }
+    let seeds = &seeds[..seeds.len().min(NETS)];
     let configuration = Configuration::default().with_budget(BUDGET);
-    for mutant in [
-        Mutant::NoFailures,
-        Mutant::ResetKeepsRequests,
-        Mutant::NoMessages,
-    ] {
-        let found = seeds.iter().any(|&seed| {
-            [generate::random, generate::structured]
-                .iter()
-                .any(|family| {
-                    let net = family(&mut Rng::new(seed));
-                    let report = check(&net.process(), &configuration).expect("the explorer");
-                    let g = reach::explore(&net, BUDGET, mutant);
-                    let want = reach::expect(&net, &g);
-                    compare(&net, &report, &g, &want).is_err()
-                })
-        });
+    let mutants: [(&str, Mutant, Change); 7] = [
+        ("no failures", Mutant::NoFailures, |_| {}),
+        ("resets keep requests", Mutant::ResetKeepsRequests, |_| {}),
+        ("no messages", Mutant::NoMessages, |_| {}),
+        (
+            "messages when complete",
+            Mutant::MessagesWhenComplete,
+            |_| {},
+        ),
+        ("explorer without resets", Mutant::None, |net| {
+            for t in &mut net.transitions {
+                t.reset.clear();
+            }
+        }),
+        ("explorer with larger capacities", Mutant::None, |net| {
+            for p in &mut net.places {
+                if let PlaceKind::Plain { capacity } = &mut p.kind {
+                    *capacity += 1;
+                }
+            }
+        }),
+        ("explorer without the second request", Mutant::None, |net| {
+            for t in &mut net.transitions {
+                t.requests.truncate(1);
+            }
+        }),
+    ];
+    for (name, mutant, change) in mutants {
+        let mut found = 0;
+        for (n, &seed) in seeds.iter().enumerate() {
+            let _seed = Seed(repeat(TEST, n, seed, base));
+            for family in [generate::random, generate::structured] {
+                let net = family(&mut Rng::new(seed));
+                let mut changed = net.clone();
+                change(&mut changed);
+                let Ok(report) = check(&changed.process(), &configuration) else {
+                    found += 1;
+                    continue;
+                };
+                let g = reach::explore(&net, BUDGET, mutant);
+                let want = reach::expect(&net, &g);
+                if compare(&net, &report, &g, &want).is_err() {
+                    found += 1;
+                }
+            }
+        }
         assert!(
-            found,
-            "the mutant {mutant:?} agrees with the explorer on {} nets of STATUR_SEED={base}",
-            seeds.len()
+            found >= FOUND,
+            "{TEST}: the mutant {name:?} fails the comparison on {found} of {} nets of STATUR_CROSS_SEED={base}, \
+             fewer than {FOUND}",
+            2 * seeds.len()
         );
     }
 }

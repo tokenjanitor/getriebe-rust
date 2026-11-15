@@ -50,7 +50,8 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   the stores differ. `crates/statur-shell/tests/machine.rs` still prints its seed only at the start.
 - **The cross-check of the model check runs on a fixed seed.** `crates/statur-check/tests/cross_check.rs` is ignored
   and runs in S2; run it with `cargo test --release -p statur-check --test cross_check -- --ignored`. A failure names
-  the net as `STATUR_NET_SEED=<seed>`, which runs that net alone; `STATUR_SEED` and `STATUR_NETS` run another set.
+  the net as `STATUR_NET_SEED=<seed>`, which runs that net alone; `STATUR_CROSS_SEED` and `STATUR_CROSS_NETS` run
+  another set (not `STATUR_SEED` of the store tests).
   In a debug build it is many times slower.
 - **`driver::check` checks firings against the description.** It requires that the guard of every fired transition
   held and that its writes are exactly those of its data function, on the replayed data before the firing. A test that

@@ -87,6 +87,11 @@ impl Net {
         self.transitions.iter().any(|t| t.pre.contains(&p))
     }
 
+    /// Whether place `p` is an inbox place (NET-006).
+    pub fn is_inbox(&self, p: usize) -> bool {
+        !matches!(self.places[p].kind, PlaceKind::Plain { .. })
+    }
+
     pub fn is_message(&self, p: usize) -> bool {
         matches!(self.places[p].kind, PlaceKind::Message(_))
     }
