@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::diag::{Code, Diagnostic};
 use crate::expr::{self, Expr, Val};
 use crate::graph::{
-    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_seconds,
+    Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_millis,
 };
 use crate::parse::is_id;
 
@@ -314,7 +314,7 @@ impl<'a> Checker<'a> {
                     true
                 }
                 (Form::Duration, Value::Words(w)) if w.len() == 1 => {
-                    if duration_seconds(&w[0]).is_none() {
+                    if duration_millis(&w[0]).is_none() {
                         let message = format!("`{}` is not a duration of the allowed form.", w[0]);
                         self.report(p, a.line, Code::Duration, message, DURATION_HINT);
                     }
@@ -361,9 +361,14 @@ impl<'a> Checker<'a> {
         let mut ins = vec![0usize; b.nodes.len()];
         // Whether a node has an outgoing edge at all, also one that is reported as unknown or crossing.
         let mut leaves = vec![false; b.nodes.len()];
+        // Likewise, whether a node has an incoming edge at all.
+        let mut enters = vec![false; b.nodes.len()];
         for e in &b.edges {
             if let Some(&f) = local.get(e.from.as_str()) {
                 leaves[f] = true;
+            }
+            if let Some(&t) = local.get(e.to.as_str()) {
+                enters[t] = true;
             }
             match (local.get(e.from.as_str()), local.get(e.to.as_str())) {
                 (Some(&f), Some(&t)) => {
@@ -429,6 +434,7 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
+        self.ends(p, b, &outs, &ins, &enters, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
     }
@@ -501,7 +507,7 @@ impl<'a> Checker<'a> {
             _ => {}
         }
         if let Some(Event::Timer(d)) = &n.event
-            && duration_seconds(d).is_none()
+            && duration_millis(d).is_none()
         {
             self.report(
                 p,
@@ -752,6 +758,61 @@ impl<'a> Checker<'a> {
             let hint =
                 "A node with `loop` has exactly one outgoing edge; split after it with a gateway.";
             self.report(p, n.line, Code::LoopOut, message, hint);
+        }
+    }
+
+    /// LANG-012: a start node has no incoming edge, an end node no outgoing edge, and every other node an incoming
+    /// edge, except the nodes that are not reached by edges (boundary events and event sub-processes). The targets of
+    /// an event-based gateway have no other incoming edge (TRANS-014).
+    fn ends(
+        &mut self,
+        p: &Process,
+        b: &Block,
+        outs: &[Vec<&Edge>],
+        ins: &[usize],
+        enters: &[bool],
+        local: &HashMap<&str, usize>,
+    ) {
+        // Without a start node (`E-START-MISSING`) nothing is reached, and a duplicated node (`E-ID-DUP`) gets no
+        // edges; neither is reported again.
+        let started = b.nodes.iter().any(|n| n.kind == Kind::Start);
+        for (i, n) in b.nodes.iter().enumerate() {
+            match n.kind {
+                Kind::Start if ins[i] > 0 => {
+                    let message = format!("Start node `{}` has an incoming edge.", n.id);
+                    let hint =
+                        "A start node begins its process or block; lead the edge to another node.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::End if !outs[i].is_empty() => {
+                    let message = format!("End node `{}` has an outgoing edge.", n.id);
+                    let hint = "An end node ends its path; let the edge leave the node before it.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
+                Kind::Start | Kind::Boundary | Kind::EventSubprocess => {}
+                _ if !enters[i] && started && local[n.id.as_str()] == i => {
+                    let message =
+                        format!("`{}` has no incoming edge, so no path reaches it.", n.id);
+                    let hint = "Connect it from the node before it, or remove it.";
+                    self.report(p, n.line, Code::FlowOrphan, message, hint);
+                }
+                _ => {}
+            }
+            if n.kind != Kind::EventGw {
+                continue;
+            }
+            for e in &outs[i] {
+                let t = local[e.to.as_str()];
+                if matches!(b.nodes[t].kind, Kind::Catch | Kind::Receive) && ins[t] > 1 {
+                    let message = format!(
+                        "`{}` follows event-based gateway `{}` and has another incoming edge.",
+                        e.to, n.id
+                    );
+                    let hint = "The events after an event-based gateway are reached only from it; put a merge \
+                                before the gateway instead.";
+                    self.report(p, e.line, Code::EventGwTarget, message, hint);
+                }
+            }
         }
     }
 
