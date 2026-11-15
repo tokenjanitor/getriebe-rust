@@ -328,25 +328,24 @@ table when the model changes.
 |---|---|---|
 | scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios`, `cancelScenarios` | 22, 18, 1 and 15 pass, all of them |
 | simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers`, `cancel`, `cancelmsg`, `scope`, `names` | no violation of `Safety` |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 47 min |
-| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 39,119,069 distinct states, depth 44, 41 min |
-| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 66,118,124 distinct states, depth 47, 48 min |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,029,120 distinct states, depth 34, 7 min |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 996,442 distinct states, depth 27, 3 min |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 26, 32 s |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `cancel`: one instance, one effect with two attempts and one timer, a cancel of both, one shell worker, one crash | no error; 301,246 distinct states, depth 31 |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `cancelmsg`: one instance, one timer and one catch that waits for a message from outside (sent at most once), a cancel of both, one shell worker, one crash | no error; 12,139 distinct states, depth 22 |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `scope`: one instance, one effect with two attempts and one timer; the cancel takes the effect, a withdraw the timer; one shell worker, one crash, one store error | no error; 2,429,719 distinct states, depth 34 |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `names`: one instance with two catches, two message names, three messages from outside of which two share an id under different names, each sent up to twice, one shell worker, one crash, one store error | no error; 343,222 distinct states, depth 27, 56 s |
-| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 172 s for the three. `full` took about 20 min for 4 steps before its second message name and is not checked by default; 6 steps of `effects` take more than 10 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 31 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 39,119,069 distinct states, depth 44, 29 min |
+| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 66,118,124 distinct states, depth 48, 35 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,429,719 distinct states, depth 34, 4.5 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 996,442 distinct states, depth 27, 2 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 26, 27 s |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `cancel`: one instance, one effect with two attempts and one timer, a cancel of both, one shell worker, one crash | no error; 301,246 distinct states, depth 31, 39 s |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `cancelmsg`: one instance, one timer and one catch that waits for a message from outside (sent at most once), a cancel of both, one shell worker, one crash | no error; 12,139 distinct states, depth 22, 14 s |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `scope`: one instance, one effect with two attempts and one timer; the cancel takes the effect, a withdraw the timer; one shell worker, one crash, one store error | no error; 2,429,719 distinct states, depth 34, 4.5 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `names`: one instance with two catches, two message names, three messages from outside of which two share an id under different names, each sent up to twice, one shell worker, one crash, one store error | no error; 343,222 distinct states, depth 27, 51 s |
+| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 6 min for the three. `full` took about 20 min for 4 steps before its second message name and is not checked by default; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 39 of 39 invariant mutants detected; the six terminal-state mutants need TLC |
-| mutants, TLC | as named in `mutations.txt` | 38 of 38 detected before the cancel; counterexamples of 2 to 22 states; 7 min |
+| mutants, TLC | as named in `mutations.txt` | 45 of 45 detected; counterexamples of 2 to 22 states; 9 min |
 | model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
 
-The TLC rows other than `cancel`, `cancelmsg` and `scope` were measured before the cancel of a scope was added to the
-model; the rows of the cancel come from the model before the message fixes of this run.
-The times were measured while other work kept all cores busy (load average 20 to 120 on 12 cores),
-and are 1.5 to 2.5 times those of an idle machine.
+The times were measured while other work kept all cores busy (load average 50 to 120 on 12 cores), and are about 1.5
+to 2.5 times those of an idle machine; TLC took 1 h 48 min for all ten configurations. `withdraw` and `scope` have the
+same state graph size, likely because in both one reset closes the effect and empties `results`, and another the timer.
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.
