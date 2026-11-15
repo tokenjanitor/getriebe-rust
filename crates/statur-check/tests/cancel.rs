@@ -286,8 +286,9 @@ fn a_failure_caught_further_out_cancels_the_scope() {
 }
 
 // SOUND-003, TRANS-017, TRANS-021, CONC-011: a failure races with a deadline at the same task. Either may come first:
-// a failure after the deadline is not explored (the deadline closes the entry), and a deadline after the failure is
-// withdrawn by the catcher, so neither leaves a token behind.
+// a failure after the deadline is not explored (the deadline closes the entry), a deadline after the failure is
+// withdrawn by the catcher, and where the timer expires after the failure and the deadline fires first, it resets the
+// failure token; none leaves a token behind.
 #[test]
 fn a_failure_and_a_deadline_at_one_task_race_soundly() {
     let process = compiled(

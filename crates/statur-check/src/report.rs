@@ -40,7 +40,7 @@ pub enum Assumption {
     /// An effect of a task whose failure some transition consumes (a task with a catcher) may also fail.
     CaughtTasksMayFail,
     /// The failure of any other task is not a move; it leaves the task waiting for ever, and the instance stuck unless
-    /// the cancel of an enclosing scope takes the task (TRANS-010).
+    /// a boundary event at the task or the cancel of an enclosing scope takes the task (TRANS-010).
     UncaughtFailuresAreNotMoves,
     /// Control variables are exact in the abstract state, including that they are unset; at the creation of an
     /// instance each is unset or holds any value of its domain.
@@ -242,7 +242,8 @@ pub struct PropertyReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hint {
     /// `I-SOUND-FAILURE`: no transition takes the token of the failure place of this effect, so its failure leaves the
-    /// task waiting, and the instance stuck unless the cancel of an enclosing scope takes the task (TRANS-010).
+    /// task waiting, and the instance stuck unless a boundary event at the task or the cancel of an enclosing scope
+    /// takes the task (TRANS-010).
     Failure { transition: usize, request: usize },
 }
 
