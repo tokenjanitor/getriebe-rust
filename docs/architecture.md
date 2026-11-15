@@ -53,27 +53,30 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 ## Deployment and execution
 
 A deployment is a bundle of process models, compiled and stored as a whole; every process gets a new, immutable
-version, and the store keeps the compiled result, not only the source. The engine serves every stored version and
-starts an instance from a process name or a version, with start data. A message from outside reaches an instance by its
+version, and the store keeps the compiled result, not only the source. The engine serves every stored version at once:
+each instance runs on the net and the description of its own version, the scans cover all of them, and a version
+deployed while the engine runs is served from its first instance on. A message from outside reaches an instance by its
 id and the message name. How an instance of a deployed process runs is one transition system, described in
 [execution.md](spec/execution.md); the store and the shell implement it durably and concurrently.
 
-The engine offers these calls to an embedding (a sketch; names and types follow with the implementation):
+The engine (`statur_shell::Engine`) offers these calls to an embedding:
 
-- **deploy** a compiled bundle: the compiler's output, a type of `statur-store`, so that the shell does not depend on
-  the compiler. It returns the process versions it created. The whole bundle is rejected if a lease is not longer than
-  the margin of the shell (LANG-009) or the store fails (STORE-013).
-- **start** a process by name (latest version) or by version, with start data. It returns the id of the new instance,
-  or why it was rejected: unknown process or version, data that fail the check (DATA-007), or, for a process with a
-  correlation variable, a key that is missing or used already (STORE-014). A start cannot be made idempotent yet.
+- **deploy** (`Engine::deploy`) a compiled bundle: the compiler's output, a type of `statur-store`, so that the shell
+  does not depend on the compiler. It returns the process versions it created. The whole bundle is rejected if a lease
+  is not longer than its margin (LANG-009; the margin of CONC-010 is a share of the lease, so that is a lease of at
+  most one millisecond at the default share of one half) or the store rejects it (STORE-013).
+- **start** (`Engine::create`) a process by name (the latest version at the time of the start) or by version, with
+  start data. It returns the id of the new instance, or why it was rejected: unknown process or version, data that
+  fail the check (DATA-007), or, for a process with a correlation variable, a key that is missing or used already
+  (STORE-014, not implemented yet). A start cannot be made idempotent yet.
 - **message** an instance: instance id, message name, message id and values. It returns accepted, already accepted
   (same id, so a retrying sender knows it got through), or rejected with the reason: unknown or complete instance, no
   message place of that name, a message of that name still waiting, or values that fail the check (STORE-012).
   Messages from one instance to another do not pass through this call: the shell's delivery worker brings them over
   (STORE-016) and closes the entry of the sender afterwards (STORE-015). A message whose id the instance accepted
   before is answered as accepted before, also when the instance is complete.
-- **stuck** instances: those with a token in a failure place (TRANS-010), with the task and the effect id. Errors of
-  guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
+- **stuck** (`Engine::stuck`) instances: those with a token in a failure place (TRANS-010), with the task and the
+  effect id. Errors of guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
 - **answer**, **wait idle** and **stop**, as before.
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See

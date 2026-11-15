@@ -52,11 +52,13 @@ use statur_shell::{outbox, timers};
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::fault::{Durability, Kind};
 use statur_store::{
-    Answer, Attempt, Commit, Data, EffectSpec, EntryKind, EntryState, Fault, Faulty, FireArgs,
-    Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
+    Answer, Attempt, Commit, Data, Deployed, EffectSpec, EntryKind, EntryState, Fault, Faulty,
+    FireArgs, Instance, InstanceId, OutboxEntry, OutboxId, Outcome, ProcessId, Record, Store,
+    StoreError, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// The length of a tick of the model's clock, in milliseconds.
 pub const TICK: Timestamp = 1000;
@@ -449,6 +451,9 @@ impl<S: Store> View for Reads<'_, S> {
     }
     fn open_entries(&mut self) -> Result<Vec<OutboxEntry>, StoreError> {
         self.0.open_entries()
+    }
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.0.process(id)
     }
 }
 
@@ -952,14 +957,7 @@ impl<S: Store> Driver<S> {
                     Some(Command::Read { last, refused, .. }) => {
                         let result = {
                             let store = self.store.as_mut().unwrap();
-                            read::prepare(
-                                &mut Reads(store),
-                                &self.net,
-                                &self.description,
-                                id,
-                                last,
-                                refused.as_ref(),
-                            )
+                            read::prepare(&mut Reads(store), id, last, refused.as_ref())
                         };
                         if let Ok(Prepared {
                             plan: Plan::Fire(f),
@@ -1197,8 +1195,7 @@ impl<S: Store> Driver<S> {
     fn crash(&mut self) {
         let store = self.store.take().expect("the store").into_inner();
         let mut store = Faulty::new((self.reopen)(store));
-        let scan = read::scan(&mut Reads(&mut store), &self.net, &self.description, true)
-            .expect("the scan at start");
+        let scan = read::scan(&mut Reads(&mut store), true).expect("the scan at start");
         self.store = Some(store);
         let (machine, commands) = Machine::start(self.config, scan);
         self.machine = machine;
