@@ -31,6 +31,12 @@ needs tables for compiled processes, and data functions become data (assignments
   version load differently or not at all, which breaks the replay of its instances.
 - **A call activity as a child instance:** closer to BPMN's process boundary, but it needs messages between instances
   and correlation of the reply.
+- **Scope cancel without a reset in the core (drain transitions):** every transition inside a scope reads a token
+  "scope active", the cancel consumes it, and one drain transition per place empties the scope, the inbox places through
+  the withdraw that exists. It needs no new proof, but the cancel is no longer one atomic firing: the scope drains in
+  steps that interleave with the rest of the instance and with late answers, the nets grow by a drain per place and a
+  read per transition, and the model check has to explore those interleavings. The reset is one firing and one
+  proof in the net core instead. Not built.
 - **A parser library:** a grammar in a library, at the cost of a dependency for a syntax that may change; the process
   graph makes the parser a replaceable part either way.
 
@@ -40,9 +46,11 @@ needs tables for compiled processes, and data functions become data (assignments
 - The model check of a process explores the transition system of [execution.md](../spec/execution.md), with control
   data known exactly and other data as a free choice.
 - A guard that reads an unset variable enables nothing and is reported, like a failing data function.
-- The net core gains one reset, withdraw, limited to inbox places. No transition feeds those places, and only the
-  environment writes into them, once per request or, for a message place, while it is empty. So the model check can
-  treat a withdrawn place like a pending answer that will not come, and the state space stays as bounded as without
-  withdraw.
+- The net core gains one reset (NET-010): a firing empties the places that its transition names, together with the
+  open outbox entries that answer into them. The places are inbox places (a withdraw: no transition feeds those places,
+  and only the environment writes into them) or the ordinary places of a scope (a scope cancel, TRANS-005). The set is
+  fixed at translation time, a reset never adds a token (NET-011) and leaves the instance data alone. So the model
+  check explores it as any firing (EXEC-004), and under its bound of one token per place (SOUND-006) the state space
+  stays finite as it is without resets.
 - Messages from outside wait in their place, at most one per name; a second one is rejected until the first is
   consumed. BPMN instead drops a message that no catch awaits.

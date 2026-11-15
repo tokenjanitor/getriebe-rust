@@ -8,6 +8,10 @@ use std::process::Command;
 use statur_compiler::graph::{Block, Process};
 use statur_compiler::{Code, Source, check, check_graphs, parse};
 
+/// Drafts that use constructs the compiler does not translate yet. They stay out of the bundle of the example files;
+/// `drafts_wait_for_their_constructs` shows that `E-NOT-YET` is all that the checks have against them.
+const DRAFTS: &[&str] = &["main/timeout-cancel.statur"];
+
 fn examples() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -67,7 +71,10 @@ fn round_trip(file: &str, text: &str) {
 // LANG-010, LANG-012
 #[test]
 fn introductory_examples_pass_the_checks() {
-    let files = examples();
+    let files: Vec<(String, String)> = examples()
+        .into_iter()
+        .filter(|(f, _)| !DRAFTS.contains(&f.as_str()))
+        .collect();
     for name in ["approval", "invoicing", "parallel", "waiting"] {
         let file = format!("intro/{name}.statur");
         assert!(files.iter().any(|(f, _)| *f == file), "{file} is missing");
@@ -86,6 +93,23 @@ fn introductory_examples_pass_the_checks() {
         )
     });
     assert_eq!(processes.len(), files.len());
+}
+
+// LANG-011: a draft reads, and only the constructs that are not translated yet stand in its way.
+#[test]
+fn drafts_wait_for_their_constructs() {
+    let files = examples();
+    for draft in DRAFTS {
+        let (file, text) = files
+            .iter()
+            .find(|(f, _)| f == draft)
+            .unwrap_or_else(|| panic!("{draft} is missing"));
+        let diagnostics = check(&[Source { file, text }]).expect_err(draft);
+        assert!(
+            diagnostics.iter().all(|d| d.code == Code::NotYet),
+            "{draft}: {diagnostics:?}"
+        );
+    }
 }
 
 // LANG-010: the checks take graphs from any reader; here, a graph changed after reading.

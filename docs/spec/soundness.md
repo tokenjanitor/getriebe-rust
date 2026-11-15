@@ -53,13 +53,15 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   EXEC-006). The assumptions are: every open effect entry may be answered with a result; every open timer entry may
   expire, in any order of the open timers (the check computes with no durations); a message may arrive for every message
   place that holds no token, as long as the instance is not complete (EXEC-006; the check does not track message ids, so
-  it lets a message of a name arrive again after it was consumed). A failure of an effect is not a move of the
-  environment: a task whose failure has no catcher leaves the instance stuck (TRANS-010), which is the same for every
-  such task and no property of the model's control flow, and it is reported as a hint for each such task
-  (`I-SOUND-FAILURE`). Once the model can catch the failure of a task (an error catcher at the task or in an enclosing
-  scope; planned, TRANS-010), the failure of that task is a move of the environment in addition to its result, and the
-  failure path is explored like any other; the assumption that the effect gives a result, and the hint, stay for every
-  task without a catcher. The assumptions are part of the report.
+  it lets a message of a name arrive again after it was consumed). A failure of an effect is a move of the environment
+  for a task whose failure place some transition consumes, which is a task with a catcher (TRANS-021): its open effect
+  entry may be answered with its failure in addition to its result, and the failure path is explored like any other. For
+  every other task a failure is not a move: it leaves the instance stuck (TRANS-010), which is the same for every such
+  task and no property of the model's control flow, so the check assumes that the effect gives a result and reports a
+  hint for each such task (`I-SOUND-FAILURE`). The cancel of a scope is no move of the environment but the firing of a
+  boundary event, an error end or a handler (EXEC-004); since the moves of the environment and the firings interleave
+  freely, a race between an answer and a cancel is explored in both orders (CONC-011). The assumptions are part of the
+  report.
 - **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. At the
   creation of an instance, each control variable is unset or holds any value of its domain, since the start data may set
   it (DATA-007); each combination is an initial state. The values of all other variables are not kept. A guard is
@@ -184,9 +186,14 @@ caller does with it (SOUND-010).
 ## Scope
 
 The model check covers every construct that the compiler translates (the constructs of [constructs.md](../constructs.md)
-marked core with a translation scheme). Constructs of later milestones add steps to the reference stepper (cancel
-scopes, boundary and error events, multi-instance, partial and inclusive joins). The explorer takes its steps only from
-the stepper, so a new step enters the check there, together with the flawed models that show its findings and, where it
-adds a property, with that property marked experimental (SOUND-014). What the check does not do: it takes no
-user-written properties (temporal formulas), only these; it does not check data flow (a variable that is read before it
-is written); and it computes no durations.
+marked core with a translation scheme). Cancel scopes, boundary events and error events add no step to the reference
+stepper: a cancel is a firing with a reset (EXEC-004), and a failure is an answer step (EXEC-005) that the environment
+takes where a catcher exists (SOUND-003). They enter the check with their translation, together with flawed models in
+the catalogue. There is no property for what is left in a scope: after a firing with a reset, the places of the scope
+are empty (NET-011), and a place that the translation forgot in the place set of a scope (TRANS-005) shows up in the
+check of the whole instance as a token that blocks completion (`P-COMPLETE`) or as too many tokens (`P-SAFE`), and in
+the test of the place sets that every construct has. Constructs of later milestones (multi-instance, partial and
+inclusive joins) add steps to the stepper. The explorer takes its steps only from the stepper, so a new step enters the
+check there, together with the flawed models that show its findings and, where it adds a property, with that property
+marked experimental (SOUND-014). What the check does not do: it takes no user-written properties (temporal formulas),
+only these; it does not check data flow (a variable that is read before it is written); and it computes no durations.

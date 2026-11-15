@@ -13,13 +13,15 @@ page names each construct as core, deferred or dropped. The translation scheme o
 | Multi-choice, multi-merge | inclusive gateway | open |
 | Task kinds: service, script, business rule, send, receive, user, manual | external work as start and completion firings; a script runs in a handler, not in the engine; a failure without a catcher leaves the instance stuck | TRANS-009, TRANS-010, TRANS-013 (receive) |
 | Embedded sub-process and call activity | embedded: in place; call: inlined from the same deployment, with its own namespace for data; no recursion | TRANS-015, TRANS-016 |
-| Scope cancel (interrupting boundary events, terminate end event, aborting a sub-process) | resets the tokens of one properly nested scope | open |
-| Event sub-process, interrupting and non-interrupting | handler net on top of scope cancel | open |
+| Boundary events at tasks (timer, message, error), interrupting and non-interrupting | the boundary event takes the busy token and withdraws the requests of the task; no reset of ordinary places | TRANS-017, TRANS-019 |
+| Scope cancel (interrupting boundary events at a sub-process or call activity, terminate end event) | resets the places of one properly nested scope in one firing | TRANS-005, TRANS-018, TRANS-019, TRANS-020 |
+| Event sub-process, interrupting and non-interrupting | handler net on top of scope cancel; a non-interrupting one fires at most once per run of its scope | TRANS-022 |
+| Error end event, error catching | the catcher is resolved statically; a catch-all also catches the failure of a task | TRANS-006, TRANS-021 |
 | Multi-instance: sequential, fixed count, count known at run time | token identity; no completion condition | open |
 | Inclusive split; inclusive join in acyclic blocks | dead-path elimination; compile error in a cycle | open |
 | Partial join (n out of m) | counter place; later arrivals are ignored | open |
 | Intermediate timer and message catch | time and messages as tokens in inbox places | TRANS-013 |
-| Message start, throw, error and message end, boundary events | error catcher resolved statically | open |
+| Message start, throw, message end | message events between instances | open |
 | Message flow between processes, correlation | outbox and inbox; correlation by key fields | open |
 
 ## Model check
@@ -49,8 +51,26 @@ check with their steps in the reference stepper.
 - **Messages wait.** A message from outside waits in its place until a catch consumes it, at most one per message
   name: a second message of that name is rejected until the first is consumed, so a catch always reads the values of
   the message it consumes (EXEC-006). BPMN drops a message that no catch awaits.
-- **Failed tasks.** Until boundary events exist, a task whose effect fails leaves the instance stuck and visible
-  (TRANS-010) instead of raising an error that could end it.
+- **Failed tasks.** A task whose effect fails and for which no catch-all exists (an error boundary event without code at
+  the task or an enclosing scope, or an error event sub-process without code) leaves the instance stuck and visible
+  (TRANS-010) instead of raising an error that could end it. A handler reports only a result or a failure, so an error
+  with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
+  a task never fires: it is rejected.
+- **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
+  their entries are closed, a late answer is rejected, and no further attempt is handed out (FIRE-012), but the
+  handler may have carried the effect out or still does. There is no compensation. Handlers must work idempotently on
+  the effect id.
+- **A message after a cancel.** A cancel leaves the message places alone (TRANS-023): a message that waits there stays
+  for a later catch, and one that arrives after the cancel is accepted and waits (it never keeps the instance from
+  completing). A message boundary event or a message start of an event sub-process consumes a message that arrived
+  before its host started, as soon as the host runs; BPMN catches only what arrives while the host runs.
+- **Terminate.** A terminate end event ends the nearest enclosing scope (a sub-process, an event sub-process, a called
+  process) and the flow continues behind it; only at the top level of a process does it end the instance. It does not
+  recall running effects.
+- **Event sub-processes.** A non-interrupting event sub-process, like a non-interrupting boundary event, triggers at most
+  once per run of its scope or host (TRANS-019); BPMN has no such limit. An event sub-process at the top level of a
+  process is not supported yet, and a scope with an event sub-process ends only after every handler that started has
+  ended. An error thrown inside an event sub-process is not caught by the event sub-processes of its own scope.
 
 ## Dropped
 

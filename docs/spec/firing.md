@@ -3,17 +3,17 @@
 - **FIRE-001** A firing is atomic and runs within one transaction. With group commit, that transaction may hold
   several writes, each under its own savepoint: a write that fails on its own (for example a stale firing) changes
   nothing, and the outcome is that of the writes committed one after another, each in a transaction of its own.
-- **FIRE-002** The transaction consumes and produces tokens, removes the tokens of withdrawn places (NET-010), writes
-  the instance data, appends the outbox entries of the firing's requests, closes the entries it withdraws (FIRE-012),
-  appends a journal record, and checks the version of the process instance.
+- **FIRE-002** The transaction consumes and produces tokens, removes the tokens of reset places (NET-010), writes
+  the instance data, appends the outbox entries of the firing's requests, closes the entries that answer into reset
+  places (FIRE-012), appends a journal record, and checks the version of the process instance.
 - **FIRE-003** Effects requested through the outbox run only after the commit, and an attempt is handed out only after
   its lease has committed.
 - **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking. The journal
   records every change of the marking (each firing and each token written into an inbox place) and the completion of
   the instance; each record increments the version, and a firing or a token also checks it.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
-- **FIRE-006** Every committed outbox entry is executed at least once. Recovery is a scan of the outbox; the marking is
-  not rebuilt from a log.
+- **FIRE-006** Every committed outbox entry is executed at least once, unless a reset closes it first (FIRE-012).
+  Recovery is a scan of the outbox; the marking is not rebuilt from a log.
 - **FIRE-007** Every effect has a stable id that all its attempts carry. Its result returns as a token in its result
   place, or its failure as a token in its failure place, carrying that id; duplicate results and results of stale
   attempts are dropped.
@@ -53,10 +53,18 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   result place; the journal record of the
   token holds the values. A result whose values fail the check of DATA-002 is dropped like the result of a stale
   attempt. When the last attempt expires, a failure token without data enters the failure place instead.
-- **FIRE-012** A firing that withdraws inbox places (NET-010) closes, in its transaction, every outbox entry of the
-  instance that was open before the firing and answers into one of them, with the outcome `withdrawn`; for an effect,
-  that is an entry whose result or failure place is withdrawn. A later answer to such an entry is rejected (STORE-010),
-  and the shell hands out no further attempt.
+- **FIRE-012** A firing that resets inbox places (NET-010: a withdraw, or the cancel of a scope whose places include
+  inbox places) closes, in its transaction, every outbox entry of the instance that was open before the firing and
+  answers into one of them, with the outcome `withdrawn`: for an effect an entry whose result or failure place is
+  reset, for a timer an entry whose place is reset. The entries follow from the reset places of the transition alone,
+  whichever part of the process opened them. The record of the firing in the journal names its transition and its
+  binding, so replay repeats the reset (FIRE-004). Afterwards:
+  - a later answer to such an entry is rejected (STORE-010), and no further attempt is handed out, since a lease can
+    no longer be written to a closed entry (STORE-009);
+  - the handler gets at most one more call for the entry, the attempt whose lease had committed before the firing and
+    that the shell had not handed out yet (CONC-010); its answer is rejected as well;
+  - an attempt that is already running is not recalled: the effect may have happened or may still happen outside the
+    engine, and the engine does not compensate it. Handlers therefore work idempotently on the effect id (FIRE-007).
 
 ## Store contract
 
@@ -79,7 +87,8 @@ on SQLite and the platform (see below).
 - **STORE-010** A token that answers an outbox entry (a result, a failure or a timer token) is accepted only if the
   entry is open and, for an effect, the token belongs to the current attempt. Accepting writes the token, the data that
   comes with it and the journal record, increments the version current in the transaction and closes the entry, all in
-  one transaction; otherwise nothing changes.
+  one transaction; otherwise nothing changes. An entry closed with the outcome `withdrawn` (FIRE-012) is closed like
+  any other: an answer to it is rejected, and the caller learns that the entry is closed.
 - **STORE-011** Completion is part of the transaction that makes an instance complete (FIRE-008): within it the store
   checks that the instance has no token outside its message places, no open outbox entry and no enabled transition, and
   only then appends the completion record and marks it complete. A write to a complete instance is rejected and changes

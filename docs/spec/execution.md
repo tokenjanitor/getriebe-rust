@@ -21,9 +21,10 @@ The workflow layer has no semantics of its own beyond this system: a process mod
   the specification speaks of enabled transitions for a deployed process (CONC-003, CONC-004, FIRE-008), it means this.
   A guard that cannot be evaluated and a data function that fails enable nothing and are reported (DATA-003, DATA-005).
 - **EXEC-004** A firing step takes an enabled transition and its binding. It applies the net core (NET-003, NET-010),
-  writes the result of the data function evaluated on the data before the step (DATA-003), creates one outbox entry per
-  request (NET-007, FIRE-010), and closes every entry that was open before the step and answers into a withdrawn place
-  (FIRE-012).
+  which includes the reset of the places the transition names, writes the result of the data function evaluated on the
+  data before the step (DATA-003), creates one outbox entry per request (NET-007, FIRE-010), and closes every entry
+  that was open before the step and answers into a reset place (FIRE-012). The cancel of a scope is part of this
+  step: it is not a step of its own, and it leaves the instance data as they are.
 - **EXEC-005** An answer step accepts a token for an open outbox entry: the result of an effect with its values, the
   failure of an effect after its last attempt, or a timer token at or after its deadline. It writes the token into the
   entry's place (NET-009), writes the values (FIRE-011) and closes the entry (STORE-010).

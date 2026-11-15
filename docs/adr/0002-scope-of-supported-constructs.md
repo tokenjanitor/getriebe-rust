@@ -30,12 +30,17 @@ Milestone, interleaved routing and critical section have no BPMN construct and a
 
 ## Consequences
 
-- Scope cancel is the only reset of places that transitions feed. Soundness of models that use it is checked per model
-  over the state space and is not decided in general. The model check exists before scope cancel does
-  ([ADR 0011](0011-model-check-by-explicit-state-exploration.md)): it explores the reference stepper, so scope cancel
-  becomes checkable by entering the stepper as a step, together with its flaws in the catalogue. The check is available,
-  not enforced: the semantics of a model that is not sound is defined (the instance stays stuck and visible), and
-  whether a deployment requires soundness is the policy of the caller. Besides it, a firing may only withdraw inbox
-  places (NET-010), which takes back timers and effects that are no longer awaited.
+- The net core has one reset, the cancel of a scope (NET-010): a firing empties a set of places that its transition
+  names, which the translation computes from the properly nested block of a sub-process, call activity or event
+  sub-process. A reset of inbox places only is a withdraw, which takes back timers and effects that are no longer
+  awaited ([ADR 0008](0008-workflow-layer-compiled-to-net-and-description.md)). A reset never adds a token, and the
+  places it empties are fixed at translation time, so it is not an arbitrary cancellation region. Soundness of models
+  that use it is checked per model over the state space and is not decided in general. The model check exists before
+  scope cancel does ([ADR 0011](0011-model-check-by-explicit-state-exploration.md)): it explores the reference stepper,
+  so scope cancel becomes checkable as part of its firing step, together with its flaws in the catalogue. The check is
+  available, not enforced: the semantics of a model that is not sound is defined (the instance stays stuck and
+  visible), and whether a deployment requires soundness is the policy of the caller.
+- A cancel does not recall external work: the entries of the cancelled requests are closed and a late answer is
+  rejected, but a running effect may have happened (FIRE-012). Compensation stays deferred.
 - Multi-instance with a run-time count is unbounded; it is checked with a bound or an abstraction of the count, which
   enters the model check with its step in the stepper.
