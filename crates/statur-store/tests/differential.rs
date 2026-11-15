@@ -9,6 +9,7 @@ mod common;
 use common::{Gate, Rng, Scratch, hold_first, kind, reply_text};
 use statur_core::example;
 use statur_core::net::{Binding, Marking, Net, Request, Transition};
+use statur_store::Aliases;
 use statur_store::driver;
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::expr::{self, Assignment, Expr};
@@ -79,6 +80,60 @@ fn some_names(rng: &mut Rng, schema: &DataSchema) -> BTreeSet<String> {
         .filter(|_| rng.chance(40))
         .cloned()
         .collect()
+}
+
+/// Random input and result variables of an effect spec with their aliases (DATA-009): each declared variable is seen
+/// under its own name or under the alias `<name>@`, the same for inputs and results.
+fn some_aliases(rng: &mut Rng, schema: &DataSchema) -> (Aliases, Aliases) {
+    let aliases: Aliases = schema
+        .variables
+        .keys()
+        .map(|v| {
+            let alias = if rng.chance(50) {
+                format!("{v}@")
+            } else {
+                v.clone()
+            };
+            (v.clone(), alias)
+        })
+        .collect();
+    let mut some = || -> Aliases {
+        aliases
+            .iter()
+            .filter(|_| rng.chance(40))
+            .map(|(v, a)| (v.clone(), a.clone()))
+            .collect()
+    };
+    (some(), some())
+}
+
+/// Random values of an effect result under `results`, its aliases with the variable behind each: mostly under an
+/// alias with a value for that variable, sometimes under a declared name, which may be no alias, or under an
+/// undeclared one.
+fn some_result(rng: &mut Rng, schema: &DataSchema, results: &BTreeMap<String, String>) -> Data {
+    let declared: Vec<&String> = schema.variables.keys().collect();
+    let aliases: Vec<(&String, &String)> = results.iter().collect();
+    let mut values = Data::new();
+    for _ in 0..rng.index(4) {
+        let (name, variable) = if !aliases.is_empty() && rng.chance(90) {
+            let (a, v) = aliases[rng.index(aliases.len())];
+            (a.clone(), v.clone())
+        } else if !declared.is_empty() && rng.chance(70) {
+            let v = declared[rng.index(declared.len())].clone();
+            (v.clone(), v)
+        } else {
+            ("undeclared".to_string(), "undeclared".to_string())
+        };
+        let value = match schema.variables.get(&variable) {
+            Some(v) if rng.chance(92) => value_for(rng, v, schema.limits.value),
+            _ => {
+                let ty = TYPES[rng.index(4)];
+                random_value(rng, ty, schema.limits.value)
+            }
+        };
+        values.insert(name, value);
+    }
+    values
 }
 
 /// A random value of type `ty`; a text or bytes up to one byte above `limit`, often close to it.
@@ -356,6 +411,7 @@ fn random_net(rng: &mut Rng) -> Template {
                     let result = results[rng.index(results.len())];
                     let failure = failures[rng.index(failures.len())];
                     requests.push(Request::Effect { result, failure });
+                    let (inputs, outs) = some_aliases(rng, &schema);
                     effects.push(EffectSpec {
                         handler: format!("h{}", rng.index(3)),
                         attempt_limit: 1 + rng.index(3) as u32,
@@ -365,8 +421,8 @@ fn random_net(rng: &mut Rng) -> Template {
                         } else {
                             rng.below(1000)
                         },
-                        inputs: some_names(rng, &schema),
-                        results: some_names(rng, &schema),
+                        inputs,
+                        results: outs,
                     });
                 } else if !timers.is_empty() {
                     let duration = if rng.chance(5) {
@@ -491,12 +547,13 @@ fn gateway_net(rng: &mut Rng) -> Template {
             result: RESULT,
             failure: FAILURE,
         });
+        let (inputs, results) = some_aliases(rng, &schema);
         effects.push(EffectSpec {
             handler: "h".to_string(),
             attempt_limit: 1 + rng.index(2) as u32,
             lease_duration: rng.below(1000),
-            inputs: some_names(rng, &schema),
-            results: some_names(rng, &schema),
+            inputs,
+            results,
         });
     }
     let mut transitions = vec![Transition {
@@ -614,6 +671,8 @@ enum Call {
     /// bundle that fails `Bundle::validate` in the way it names.
     Deploy {
         counts: Vec<usize>,
+        /// The capacity of every place, above 1 now and then (EXEC-010).
+        capacities: Vec<usize>,
         broken: Option<&'static str>,
     },
     Create {
@@ -692,14 +751,22 @@ impl Call {
 }
 
 /// The bundle that a deployment of `template` with `counts` stores, broken as `broken` says.
-fn bundle_of(template: &Template, counts: &[usize], broken: Option<&str>) -> Bundle {
-    let mut bundle = Bundle::of(vec![template.process(counts)]);
+fn bundle_of(
+    template: &Template,
+    counts: &[usize],
+    capacities: &[usize],
+    broken: Option<&str>,
+) -> Bundle {
+    let mut process = template.process(counts);
+    process.capacities = capacities.to_vec();
+    let mut bundle = Bundle::of(vec![process]);
     match broken {
         None => {}
         Some("counts") => bundle.processes[0].counts.push(1),
         Some("source") => bundle.sources.clear(),
         Some("name") => bundle.processes.push(bundle.processes[0].clone()),
         Some("empty") => bundle.processes.clear(),
+        Some("capacity") => bundle.processes[0].capacities[0] = 0,
         Some(other) => unreachable!("{other}"),
     }
     bundle
@@ -715,9 +782,11 @@ fn apply<S: Store + ?Sized>(
         r.map(|v| format!("{v:?}"))
     }
     match call {
-        Call::Deploy { counts, broken } => {
-            text(store.deploy(&bundle_of(template, counts, *broken)))
-        }
+        Call::Deploy {
+            counts,
+            capacities,
+            broken,
+        } => text(store.deploy(&bundle_of(template, counts, capacities, *broken))),
         Call::Create {
             process,
             start,
@@ -864,10 +933,27 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
                 (false, false, _) => rng.index(4),
             })
             .collect();
+        let capacities: Vec<usize> = (0..net.places())
+            .map(|p| {
+                let message = matches!(
+                    template.inbox.as_ref().and_then(|i| i.get(&p)),
+                    Some(InboxKind::Message { .. })
+                );
+                if message || rng.chance(70) {
+                    1
+                } else {
+                    2 + rng.index(3)
+                }
+            })
+            .collect();
         let broken = rng
             .chance(15)
-            .then(|| ["counts", "source", "name", "empty"][rng.index(4)]);
-        return Call::Deploy { counts, broken };
+            .then(|| ["counts", "source", "name", "empty", "capacity"][rng.index(5)]);
+        return Call::Deploy {
+            counts,
+            capacities,
+            broken,
+        };
     }
     if ids.is_empty() || roll < 10 {
         let process = if rng.chance(5) {
@@ -970,7 +1056,7 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
         let id = entry.as_ref().map_or(missing, |e| e.id);
         let (is_effect, current, limit, results) = match entry.as_ref().map(|e| &e.kind) {
             Some(EntryKind::Effect(e)) => (true, e.attempt, e.attempt_limit, e.results.clone()),
-            _ => (false, rng.below(3) as u32, 1, BTreeSet::new()),
+            _ => (false, rng.below(3) as u32, 1, BTreeMap::new()),
         };
         if lease {
             return Call::Lease {
@@ -1002,7 +1088,7 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
             (true, _) | (false, 3) => Answer::Result {
                 attempt: near(rng, current),
                 time,
-                values: some_values(rng, &description.schema, Some(&results)),
+                values: some_result(rng, &description.schema, &results),
             },
             (false, _) => Answer::Timer,
         };
@@ -1127,7 +1213,7 @@ fn random_fire(
     }
     let mut effects = description.effects(transition).to_vec();
     if rng.chance(6) {
-        match rng.index(5) {
+        match rng.index(6) {
             // A lease duration above the range of the store, which a deployment does not take.
             4 => {
                 if let Some(e) = effects.first_mut() {
@@ -1141,12 +1227,20 @@ fn random_fire(
                 handler: "extra".to_string(),
                 attempt_limit: 1,
                 lease_duration: 1,
-                inputs: BTreeSet::new(),
-                results: BTreeSet::new(),
+                inputs: Aliases::new(),
+                results: Aliases::new(),
             }),
             2 => {
                 if let Some(e) = effects.first_mut() {
                     e.attempt_limit = 0;
+                }
+            }
+            3 => {
+                // DATA-009: two declared variables under one alias, so that only the check of the aliases refuses.
+                let declared: Vec<&String> = description.schema.variables.keys().take(2).collect();
+                if let (Some(e), [first, second]) = (effects.first_mut(), declared.as_slice()) {
+                    e.inputs.insert(first.to_string(), "same".to_string());
+                    e.results.insert(second.to_string(), "same".to_string());
                 }
             }
             _ => {
@@ -1156,7 +1250,7 @@ fn random_fire(
                     } else {
                         &mut e.results
                     };
-                    names.insert("undeclared".to_string());
+                    names.insert("undeclared".to_string(), "undeclared".to_string());
                 }
             }
         }
@@ -1535,7 +1629,7 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
-    let seed = 110;
+    let seed = 112;
     let nets = differential(test, Rng::new(seed), Profile::Dev, (40, 80), true, false);
     assert!(nets > 40, "seed {seed} was covered within 40 nets");
 }
@@ -1668,8 +1762,12 @@ fn a_failed_commit_stops_the_store_and_either_outcome_recovers() {
 /// The write that `call` stands for, or `None` for a read; as `apply` does it.
 fn write_of(call: &Call, template: &Template) -> Option<Write> {
     Some(match call {
-        Call::Deploy { counts, broken } => Write::Deploy {
-            bundle: Arc::new(bundle_of(template, counts, *broken)),
+        Call::Deploy {
+            counts,
+            capacities,
+            broken,
+        } => Write::Deploy {
+            bundle: Arc::new(bundle_of(template, counts, capacities, *broken)),
         },
         Call::Create {
             process,

@@ -529,6 +529,98 @@ fn two_tokens_in_a_place_are_a_finding() {
     assert_eq!(counterexample.steps[0].transition, t);
 }
 
+/// An and-split into `k` branches whose ends put their tokens into one counter, and a join that takes `k` tokens from
+/// it with one weighted edge, as the counter of a partial join does (TRANS-031); the counter has capacity `capacity`.
+/// With `twice`, the first branch can deliver a second token. Returns the process and the counter.
+fn counter(k: usize, capacity: usize, twice: bool) -> (Process, usize) {
+    let mut m = Model::new();
+    let s = m.place("start", 1);
+    let branches: Vec<usize> = (0..k).map(|i| m.place(&format!("b{i}"), 0)).collect();
+    let real = m.place("real", 0);
+    let end = m.place("end", 0);
+    m.capacity(real, capacity);
+    m.transition("split", &[s], &branches);
+    for (i, &b) in branches.iter().enumerate() {
+        m.transition(&format!("arrive{i}"), &[b], &[real]);
+    }
+    if twice {
+        m.transition("arrive_twice", &[branches[0]], &[real, real]);
+    }
+    m.transition("join", &vec![real; k], &[end]);
+    m.transition("finish", &[end], &[]);
+    (m.build(), real)
+}
+
+// SOUND-006, EXEC-010: a counter with capacity K holds up to K tokens and is safe; the same net with the default
+// capacity 1 is reported, at the second token in the counter.
+#[test]
+fn a_counter_with_capacity_k_is_safe() {
+    for k in [2, 3, 5] {
+        let (process, real) = counter(k, k, false);
+        let report = run(&process);
+        assert_eq!(
+            verdicts(&report),
+            [Verdict::Holds, Verdict::Holds, Verdict::Holds],
+            "k = {k}"
+        );
+        assert_eq!(report.exploration.unsafe_states, 0);
+        assert!(report.exploration.exhaustive);
+
+        let mut process = process;
+        process.capacities[real] = 1;
+        let report = run(&process);
+        let Finding::Unsafe { place, tokens, .. } = &report.property(Property::Safe).findings[0]
+        else {
+            panic!("expected an unsafe finding");
+        };
+        assert_eq!((*place, *tokens), (real, 2), "k = {k}");
+    }
+}
+
+// SOUND-006, EXEC-010: a counter over its capacity stays `E-SOUND-UNSAFE`: a branch that delivers twice puts one token
+// more into the counter than its K branches can bring.
+#[test]
+fn a_place_over_its_capacity_is_reported() {
+    let (process, real) = counter(2, 2, true);
+    let report = run(&process);
+    assert_eq!(report.property(Property::Safe).verdict, Verdict::Violated);
+    let finding = &report.property(Property::Safe).findings[0];
+    assert_eq!(finding.code(), "E-SOUND-UNSAFE");
+    let Finding::Unsafe {
+        place,
+        tokens,
+        counterexample,
+    } = finding
+    else {
+        panic!("expected an unsafe finding, got {finding:?}");
+    };
+    assert_eq!((*place, *tokens), (real, 3));
+    assert_eq!(counterexample.end.tokens, [(real, 3)]);
+    // The capacity is that of the description: a counter of capacity 3 takes the double delivery.
+    let mut process = process;
+    process.capacities[real] = 3;
+    assert_eq!(
+        run(&process).property(Property::Safe).verdict,
+        Verdict::Holds
+    );
+}
+
+// The explorer takes only a capacity of at least 1 for every place (EXEC-010).
+#[test]
+fn capacities_that_do_not_fit_the_net_are_refused() {
+    let (mut process, real) = counter(2, 2, false);
+    process.capacities[real] = 0;
+    assert!(matches!(
+        check(&process, &Configuration::default()),
+        Err(CheckError::Description(_))
+    ));
+    process.capacities.pop();
+    assert!(matches!(
+        check(&process, &Configuration::default()),
+        Err(CheckError::Description(_))
+    ));
+}
+
 /// A net that, after an open choice, either hangs at once or fans out into `n` parallel branches that all complete.
 fn fan_out(n: usize) -> Process {
     let mut m = Model::new();

@@ -278,9 +278,17 @@ fn check_with<S: Store + ?Sized>(
                 // The token that the record stands for: a timer's, or an effect's result or failure by its place.
                 let reply = match state.entries.get(answers).map(|e| &e.kind) {
                     Some(Kind::Timer { .. }) if values.is_empty() => Some(Reply::Timer),
+                    // The record holds the values under their variables; the result came under their aliases
+                    // (DATA-009). A variable without an alias keeps its name, and the step refuses it.
                     Some(Kind::Effect(e)) if e.result_place == *place => Some(Reply::Result {
                         time: *time,
-                        values: values.clone(),
+                        values: values
+                            .iter()
+                            .map(|(n, v)| {
+                                let alias = e.results.iter().find(|(_, var)| *var == n);
+                                (alias.map_or(n, |(a, _)| a).clone(), v.clone())
+                            })
+                            .collect(),
                     }),
                     Some(Kind::Effect(e)) if e.failure_place == *place && values.is_empty() => {
                         Some(Reply::Failure { time: *time })

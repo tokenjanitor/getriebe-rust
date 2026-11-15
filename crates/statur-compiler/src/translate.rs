@@ -122,6 +122,8 @@ struct PlaceDef {
     origin: Origin,
     inbox: Option<InboxKind>,
     count: usize,
+    /// The capacity (EXEC-010): 1 for every place of the schemes translated so far (TRANS-032).
+    capacity: usize,
 }
 
 struct TransitionDef {
@@ -229,6 +231,7 @@ impl<'a> Builder<'a> {
             origin,
             inbox,
             count: 0,
+            capacity: 1,
         });
         self.places.len() - 1
     }
@@ -664,11 +667,12 @@ impl<'a> Builder<'a> {
             [h] => h.clone(),
             _ => n.id.clone(),
         };
+        // DATA-009: outside a copy of a multi-instance node, the handler sees a variable under its own name.
         let vars = |key: &str| {
             n.words(key)
                 .iter()
-                .map(|v| sc.name(v))
-                .collect::<BTreeSet<_>>()
+                .map(|v| (sc.name(v), sc.name(v)))
+                .collect::<BTreeMap<_, _>>()
         };
         EffectSpec {
             handler,
@@ -784,6 +788,7 @@ impl<'a> Builder<'a> {
                 transitions,
             },
             counts: self.places.iter().map(|d| d.count).collect(),
+            capacities: self.places.iter().map(|d| d.capacity).collect(),
             description: Description {
                 schema: DataSchema {
                     variables: self.variables,
