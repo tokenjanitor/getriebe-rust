@@ -17,6 +17,11 @@
 //! `gateway_step`: messages from outside, before and after the gateway, and firings that withdraw the requests of
 //! the other events.
 //!
+//! `crash_child_scope` writes directly too, on the scope of `common::scope` with the policy `scope_step`: cancels of
+//! the scope with effects under lease, after a result and before the second task, and normal ends; it logs
+//! `cancelling` before every firing of the cancel, and the parent kills some children right after that line, so that
+//! the kill lands at the commit of a cancel.
+//!
 //! `crash_child_deploy` stores deployments of large bundles one after another; the parent checks that every
 //! deployment is there completely or not at all (STORE-013).
 
@@ -25,7 +30,8 @@
 mod common;
 
 use common::{
-    Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, gateway, step,
+    Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, gateway, scope,
+    step,
 };
 use statur_core::net::{Net, Request, Transition};
 use statur_store::Aliases;
@@ -77,15 +83,17 @@ enum Policy {
     Effects,
     /// The event-based gateway with `gateway_step`.
     Gateway,
+    /// The scope with `scope_step`.
+    Scope,
 }
 
 impl Policy {
     /// The policy of the child test `child`.
     fn of(child: &str) -> Policy {
-        if child == "crash_child_gateway" {
-            Policy::Gateway
-        } else {
-            Policy::Effects
+        match child {
+            "crash_child_gateway" => Policy::Gateway,
+            "crash_child_scope" => Policy::Scope,
+            _ => Policy::Effects,
         }
     }
 
@@ -103,6 +111,7 @@ impl Policy {
                 &effects_description(),
             ),
             Policy::Gateway => gateway::deploy(store),
+            Policy::Scope => scope::deploy(store),
         }
     }
 
@@ -111,6 +120,16 @@ impl Policy {
         match self {
             Policy::Effects => step(store, id),
             Policy::Gateway => gateway_step(store, id),
+            Policy::Scope => scope_step(store, id),
+        }
+    }
+
+    /// Whether the next step of the policy on instance `id` fires the cancel of the scope: on the scope it does
+    /// whenever the cancel is enabled.
+    fn cancels_next<S: Store + ?Sized>(self, store: &mut S, id: InstanceId) -> bool {
+        self == Policy::Scope && {
+            let instance = store.load(id).unwrap();
+            !instance.completed && instance.marking.is_enabled(&scope::net(), scope::CANCEL)
         }
     }
 }
@@ -208,9 +227,101 @@ fn gateway_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool
     Ok(true)
 }
 
-/// Carries instance `id` to its end with `policy`, logging every step.
+/// One step of a deterministic policy that carries instance `id` of the scope to its end. Instances take four cases
+/// in turn by their id: the boundary timer cancels the scope while both effects run, A at its last attempt (0), after
+/// the result of A and with B under lease (1), or before B has started (3); or both tasks end and the scope ends
+/// normally (2). A step is the first of: `end`; `enter`; `start_b` (but in case 3); the next write of an open effect,
+/// the lowest entry first (its lease, or in case 0 the second lease of A; its result only in case 2, and in case 1 for
+/// A); the end of a task that has its result (case 2); `leave`; the timer token; the cancel. After the
+/// cancel and after `leave`, the policy tries the writes the store must refuse on the entries the firing closed: a
+/// lease and a result of each effect, the timer token (`EntryClosed`). Returns false when nothing is left to do.
+fn scope_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
+    let case = id % 4;
+    let instance = store.load(id)?;
+    if instance.completed {
+        return Ok(false);
+    }
+    let start = instance.marking.start_time();
+    let net = scope::net();
+    let enabled = |t: usize| instance.marking.is_enabled(&net, t);
+    let fire = |store: &mut S, t: usize| -> Result<bool, StoreError> {
+        let commit = scope::fire(store, id, t)?;
+        // FIRE-012, STORE-010, STORE-009: what the firing withdrew takes no token and no lease any more.
+        for e in store.outbox(id)? {
+            if !commit.withdrawn.contains(&e.id) {
+                continue;
+            }
+            match e.kind {
+                EntryKind::Timer { .. } => {
+                    refused_as(store.answer(e.id, Answer::Timer), "EntryClosed")
+                }
+                EntryKind::Effect(effect) => {
+                    refused_as(store.lease(e.id, effect.attempt, start), "EntryClosed");
+                    let late = scope::result(e.id, effect.attempt.max(1), start + 7);
+                    refused_as(store.answer(e.id, late), "EntryClosed");
+                }
+            }
+        }
+        Ok(true)
+    };
+    if enabled(scope::END) {
+        return fire(store, scope::END);
+    }
+    if enabled(scope::ENTER) {
+        return fire(store, scope::ENTER);
+    }
+    if case != 3 && enabled(scope::START_B) {
+        return fire(store, scope::START_B);
+    }
+    for e in store.outbox(id)? {
+        let EntryKind::Effect(effect) = &e.kind else {
+            continue;
+        };
+        if e.state != EntryState::Open {
+            continue;
+        }
+        let a = e.id.position == 1;
+        let leases = if case == 0 && a { scope::ATTEMPTS } else { 1 };
+        if effect.attempt < leases {
+            store.lease(e.id, effect.attempt, start + u64::from(effect.attempt))?;
+            return Ok(true);
+        }
+        if case == 2 || (case == 1 && a) {
+            store.answer(e.id, scope::result(e.id, effect.attempt, start + 3))?;
+            return Ok(true);
+        }
+    }
+    if case == 2 {
+        for t in [scope::A_OK, scope::B_OK, scope::LEAVE] {
+            if enabled(t) {
+                return fire(store, t);
+            }
+        }
+    }
+    if let Some(timer) = store
+        .outbox(id)?
+        .into_iter()
+        .find(|e| e.state == EntryState::Open && matches!(e.kind, EntryKind::Timer { .. }))
+    {
+        store.answer(timer.id, Answer::Timer)?;
+        return Ok(true);
+    }
+    if enabled(scope::CANCEL) {
+        return fire(store, scope::CANCEL);
+    }
+    Ok(false)
+}
+
+/// Carries instance `id` to its end with `policy`, logging every step, and on the scope `cancelling` before the
+/// cancel.
 fn drive<S: Store>(policy: Policy, store: &mut S, id: InstanceId, log: &Mutex<File>) {
-    while policy.step(store, id).unwrap() {
+    loop {
+        if policy.cancels_next(store, id) {
+            ack(log, &format!("cancelling {id}"));
+        }
+        if !policy.step(store, id).unwrap() {
+            break;
+        }
         ack(log, &format!("step {id}"));
     }
 }
@@ -248,6 +359,13 @@ fn crash_child() {
 #[ignore = "child process of the crash tests"]
 fn crash_child_gateway() {
     direct_child(Policy::Gateway);
+}
+
+/// The child on the scope, as `crash_child`.
+#[test]
+#[ignore = "child process of the crash tests"]
+fn crash_child_scope() {
+    direct_child(Policy::Scope);
 }
 
 /// A child that writes through the store directly, with `policy`.
@@ -347,6 +465,10 @@ fn recover<S: Store>(policy: Policy, store: &mut S, log: &Mutex<File>) -> Proces
     process
 }
 
+/// How many milliseconds after a `cancelling` line a kill aimed at a cancel lands at most. The durable commit of the
+/// cancel syncs, so a few milliseconds reach past it.
+const CANCEL_WINDOW: u64 = 12;
+
 /// What the logs of the children acknowledged: per instance the number of acknowledged steps.
 #[derive(Default)]
 struct Acked {
@@ -363,6 +485,8 @@ struct Log {
     recovery_steps: usize,
     /// A full group had started and its commit had not returned: the kill landed in it.
     in_full_group: bool,
+    /// The instance of the last `cancelling` line: the child was about to fire its cancel, or had fired it.
+    cancelling: Option<InstanceId>,
 }
 
 impl Log {
@@ -385,6 +509,7 @@ impl Acked {
         };
         let (mut recovering, mut recovered, mut recovery_steps) = (false, false, 0);
         let mut in_full_group = false;
+        let mut cancelling = None;
         for line in complete.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words.as_slice() {
@@ -392,6 +517,7 @@ impl Acked {
                 ["recovered"] => recovered = true,
                 ["group"] => in_full_group = true,
                 ["committed"] => in_full_group = false,
+                ["cancelling", id] => cancelling = Some(id.parse().unwrap()),
                 ["step", id] => {
                     if recovering && !recovered {
                         recovery_steps += 1;
@@ -406,15 +532,17 @@ impl Acked {
             recovered,
             recovery_steps,
             in_full_group,
+            cancelling,
         }
     }
 }
 
-/// Whether the log at `path` holds the complete line `line`.
-fn logged(path: &Path, line: &str) -> bool {
+/// Whether the log at `path` holds the complete line `line`, or with `prefix` a complete line that starts with it.
+fn logged(path: &Path, line: &str, prefix: bool) -> bool {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let complete = format!("{line}\n");
-    text.split_inclusive('\n').any(|raw| raw == complete)
+    text.split_inclusive('\n')
+        .any(|raw| raw == complete || (prefix && raw.starts_with(line) && raw.ends_with('\n')))
 }
 
 /// What the store holds of one instance: the instance with its data, its journal and its outbox entries.
@@ -448,7 +576,7 @@ fn model_states(policy: Policy, id: InstanceId) -> Vec<State> {
 }
 
 struct Run {
-    /// The child test: `crash_child` or `crash_child_thread`.
+    /// The child test: `crash_child`, `crash_child_gateway`, `crash_child_scope` or `crash_child_thread`.
     child: &'static str,
     /// How many writes a child has in flight at most: one per worker.
     in_flight_per_child: usize,
@@ -462,6 +590,10 @@ struct Run {
     most_in_flight: usize,
     /// Kills that landed while a full group was in flight.
     in_full_group: usize,
+    /// Kills right after a `cancelling` line, by what the recovered instance holds: no cancel, the cancel that the
+    /// child had not acknowledged (the kill landed between its commit and the line of the step), the acknowledged
+    /// cancel.
+    at_cancel: [usize; 3],
     /// The model states per instance, computed once.
     models: BTreeMap<InstanceId, Vec<State>>,
     rng: Rng,
@@ -478,6 +610,7 @@ impl Run {
             in_flight: 0,
             most_in_flight: 0,
             in_full_group: 0,
+            at_cancel: [0; 3],
             models: BTreeMap::new(),
             rng: Rng::from_env(test),
         }
@@ -510,10 +643,19 @@ impl Run {
 
     /// Waits until the child has logged `line`, then lets it run for `ms` more milliseconds, kills it with SIGKILL
     /// (`Child::kill` on Unix) and reads its log.
-    fn kill_after_line(&mut self, mut child: Child, line: &str, ms: u64) -> Log {
+    fn kill_after_line(&mut self, child: Child, line: &str, ms: u64) -> Log {
+        self.kill_after_logged(child, line, false, ms)
+    }
+
+    /// As `kill_after_line`, after the first line that starts with `prefix`.
+    fn kill_after_prefix(&mut self, child: Child, prefix: &str, ms: u64) -> Log {
+        self.kill_after_logged(child, prefix, true, ms)
+    }
+
+    fn kill_after_logged(&mut self, mut child: Child, line: &str, prefix: bool, ms: u64) -> Log {
         let path = self.log_path();
         let start = Instant::now();
-        while !logged(&path, line) {
+        while !logged(&path, line, prefix) {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("the child ended before logging {line:?}: {status}");
             }
@@ -603,6 +745,32 @@ impl Run {
         }
         self.most_in_flight = self.most_in_flight.max(unacked);
     }
+
+    /// Counts a kill right after instance `id` announced its cancel, with `acked` steps acknowledged before the
+    /// check, by what the recovered instance (checked just before) holds: no cancel, the cancel without its
+    /// acknowledgement, or the acknowledged cancel. Every case matched a state of the model: the cancel is there with
+    /// everything it removed and closed, or not at all.
+    fn count_cancel(&mut self, id: InstanceId, acked: usize) {
+        let models = &self.models[&id];
+        // The number of steps up to and including the cancel: the first model state whose journal holds it.
+        let cancel = 1 + models
+            .iter()
+            .position(|(_, journal, _)| {
+                journal.iter().any(|r| {
+                    matches!(r, Record::Fire { transition, .. } if *transition == scope::CANCEL)
+                })
+            })
+            .expect("the policy cancels the scope");
+        let steps = self.acked.steps[&id];
+        let case = if steps < cancel {
+            0
+        } else if acked < cancel {
+            1
+        } else {
+            2
+        };
+        self.at_cancel[case] += 1;
+    }
 }
 
 /// What the second kills of the double crashes hit.
@@ -629,11 +797,23 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
     } else {
         (Run::new(test, child, 1), 60, 20)
     };
-    for _ in 0..single {
+    // On the scope, two of three single kills land within `CANCEL_WINDOW` milliseconds after a child has announced a
+    // cancel: shortly before its commit, inside it, or shortly after it.
+    let at_cancel = child == "crash_child_scope";
+    for i in 0..single {
         let child = run.spawn();
-        let ms = run.rng.below(window);
-        run.kill_after_line(child, "recovered", ms);
-        run.check(1);
+        if at_cancel && i % 3 != 2 {
+            let ms = run.rng.below(CANCEL_WINDOW);
+            let log = run.kill_after_prefix(child, "cancelling ", ms);
+            let id = log.cancelling.unwrap();
+            let acked = run.acked.steps.get(&id).copied().unwrap_or(0);
+            run.check(1);
+            run.count_cancel(id, acked);
+        } else {
+            let ms = run.rng.below(window);
+            run.kill_after_line(child, "recovered", ms);
+            run.check(1);
+        }
     }
     let mut recoveries = Recoveries {
         during: 0,
@@ -668,13 +848,17 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
     eprintln!(
         "{test}: {instances} instances, {finished} of them finished, {} of {} checks found an unacknowledged \
          step (at most {}), {} of {double} second kills during recovery, {} of them after a recovery step, {} \
-         kills in a full group",
+         kills in a full group; kills at a cancel: {} found it left out, {} committed but not acknowledged, {} \
+         acknowledged",
         run.in_flight,
         single + double + 1,
         run.most_in_flight,
         recoveries.during,
         recoveries.after_a_recovery_step,
         run.in_full_group,
+        run.at_cancel[0],
+        run.at_cancel[1],
+        run.at_cancel[2],
     );
     recoveries.in_full_group = run.in_full_group;
     assert!(finished > 0, "no instance was completed");
@@ -686,6 +870,11 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
         assert!(
             !thread || recoveries.in_full_group > 0,
             "no kill landed while a full group was in flight"
+        );
+        assert!(
+            !at_cancel || run.at_cancel.iter().all(|&n| n > 0),
+            "the kills at a cancel did not find every side of its commit: {:?}",
+            run.at_cancel
         );
     }
 }
@@ -734,6 +923,37 @@ fn recovered_state_equals_the_model_after_kills_on_the_gateway() {
         3,
         2,
         false,
+    );
+}
+
+// NET-010, FIRE-002, FIRE-012, STORE-009, STORE-010, EXEC-004, FIRE-004, FIRE-005, FIRE-008, STORE-001, STORE-002: the
+// same on the scope, with most single kills right after a child has announced the cancel of a scope: the recovered
+// store equals the model up to the last committed step, so the cancel is there completely (the tokens of the scope
+// removed, its ordinary places included, the entries of the effects under lease closed `withdrawn`, its journal
+// record, which the replay repeats) or not at all, and the late leases and results to the closed entries are refused
+// after the restart too.
+#[test]
+fn recovered_state_equals_the_model_after_kills_at_a_cancel() {
+    crash(
+        "recovered_state_equals_the_model_after_kills_at_a_cancel",
+        "crash_child_scope",
+        3,
+        1,
+        false,
+    );
+}
+
+// The same at a cancel with many kills, outside the gates; the kills at a cancel find it left out, committed without
+// its acknowledgement, and acknowledged.
+#[test]
+#[ignore = "slow: many kills"]
+fn recovered_state_equals_the_model_after_many_kills_at_a_cancel() {
+    crash(
+        "recovered_state_equals_the_model_after_many_kills_at_a_cancel",
+        "crash_child_scope",
+        100,
+        50,
+        true,
     );
 }
 
@@ -958,7 +1178,7 @@ fn crash_deploy(test: &str, kills: usize, must_cover: bool) {
         // At least one deployment of its own first, so that every child adds one, then a random point inside or after
         // the next.
         let wait = acked + 2 + run.rng.below(2);
-        while !logged(&path, &format!("deploying {wait}")) {
+        while !logged(&path, &format!("deploying {wait}"), false) {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("the child ended before deploying: {status}");
             }

@@ -47,7 +47,8 @@ decide ==> reject                          // default edge
   [out=total]`; `end e terminate`, `end e error "code"`, `end e message "name" [to=… key=…]`; `boundary id timer
   "PT30M" on host_id [nonint]` (interrupting unless `nonint`), whose outgoing edge is a normal edge; the other
   triggers are `boundary id message "stop" on host_id [out=a]` and `boundary id error "code" on host_id`, and an
-  `error` without a text catches every error and every failure of a task (TRANS-006, TRANS-021). The outgoing edges of
+  `error` without a text catches every error thrown inside its host and every failure of a task in it (TRANS-006,
+  TRANS-021); at a call activity, where no error comes out, only failures. The outgoing edges of
   an `eventgw` must lead to `catch` nodes or `receive` tasks, which have no other incoming edge. A message that goes
   to another instance (`throw`, `send` or `end` with a message) names the receiving process with `to`, the variable
   that holds the key of the receiving instance with `key`, and the variables it carries with `in` (LANG-017). A
@@ -182,23 +183,24 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
   with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
   non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a task
-  (`E-ATTR`), since a task raises no error with a code (TRANS-021). A host may have several boundary events. A
-  non-interrupting boundary event stands at the top level of a process that no call activity calls; in the block of a
-  sub-process or of an event sub-process and in a called process it is not translated yet (`E-NOT-YET`), since the end
-  of the block would have to wait for its branch. Its *branch*, the nodes that its outgoing edges lead to, runs next to
-  the rest of the process to end nodes of its own: no node of the branch is reached from the start node of the process
-  other than through the event, and the host lies on no cycle (as LANG-020 defines it, also through the edges of its
-  boundary events) and has no `loop` (`E-NONINT-BRANCH` otherwise). So the branch carries one token at most, and nothing
-  waits for it but the completion of the instance (TRANS-019). A join behind the event would wait for ever when the
-  event does not fire.
+  and at a call activity (`E-ATTR`), since neither raises an error with a code: a task reports a failure (TRANS-021),
+  and an error does not leave a called process (TRANS-006). A host may have several boundary events. A non-interrupting
+  boundary event stands at the top level of a process that no call activity calls; in the block of a sub-process or of
+  an event sub-process and in a called process it is not translated yet (`E-NOT-YET`), since the end of the block would
+  have to wait for its branch. Its *branch*, the nodes that its outgoing edges lead to, runs next to the rest of the
+  process to end nodes of its own: no node of the branch is reached from the start node of the process other than
+  through the event, and the host lies on no cycle (as LANG-020 defines it, also through the edges of its boundary
+  events) and has no `loop` (`E-NONINT-BRANCH` otherwise). So the branch carries one token at most, and nothing waits
+  for it but the completion of the instance (TRANS-019). A join behind the event would wait for ever when the event does
+  not fire.
 - **LANG-014** An event sub-process (`subprocess id event`) stands in the block of a sub-process or of another event
   sub-process and has no incoming and no outgoing edge (`E-EVENTSUB-EDGE`). Its start node names `timer`, `message` or
   `error` as its trigger; `nonint` is allowed for `timer` and `message`, not for `error` (`E-ATTR`). At the top level of
   a process, also of one that other processes call, an event sub-process is not translated yet and is rejected with
   `E-NOT-YET`.
-- **LANG-015** An `end` node with `error "code"` needs a catcher that the walk of TRANS-006 finds (`E-ERROR-NOCATCH`).
-  If two catchers of one level of that walk have the same code, or two have none, the catcher is ambiguous
-  (`E-ERROR-AMBIGUOUS`). A code is a text, compared exactly.
+- **LANG-015** An `end` node with `error` names the code of its error (`E-ATTR` otherwise) and needs a catcher that the
+  walk of TRANS-006 finds inside its own process (`E-ERROR-NOCATCH`). If two catchers of one level of that walk have the
+  same code, or two have none, the catcher is ambiguous (`E-ERROR-AMBIGUOUS`). A code is a text, compared exactly.
 
 - **LANG-016** A variable declared `data name: type correlation` is the *correlation variable* of its process: its
   value, the correlation key, picks one instance of the process for messages from other instances (TRANS-007). A
@@ -338,9 +340,10 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE`, `E-HOST-PARALLEL` and `E-NONINT-BRANCH`
 belong to boundary events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and
 `E-MSG-DATA` belong to messages between instances. They are reported once those constructs are translated; until then
-the construct itself gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for
-boundary events at every host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages
-between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start.
+the construct itself gives `E-NOT-YET`. Boundary events and error ends are translated, so their codes are reported;
+`E-EVENTSUB-EDGE` comes with event sub-processes. Codes are reported already, next to the `E-NOT-YET` of the construct,
+for messages between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the
+message start.
 A model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from

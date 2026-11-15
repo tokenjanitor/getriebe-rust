@@ -536,10 +536,7 @@ fn not_yet() {
     let cases = [
         "process p\ndata xs: bytes\nstart s\nservice a [multi=parallel over=xs]\nend e\ns -> a -> e\n",
         "process p\nstart s\nsubprocess a [multi=parallel count=2]\n  start x\n  catch c message \"m\"\n  end y\n  x -> c -> y\nend e\ns -> a -> e\n",
-        "process p\nstart s\nsubprocess a\n  start x\n  end y\n  x -> y\nboundary b timer \"PT1H\" on a\nend e\nend f\ns -> a -> e\nb -> f\n",
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
-        "process p\nstart s\nend e terminate\ns -> e\n",
-        "process p\nstart s\nend e error \"failed\"\ns -> e\n",
         "process p\ndata k: text\nstart s\nend e message \"done\" [to=q key=k]\ns -> e\n",
         "process p\ndata k: text\ndata v: int\nstart s\nthrow t message \"invoice\" [to=q key=k in=v]\nend e\ns -> t -> e\n",
         "process p\ndata k: text\nstart s\nsend t message \"invoice\" [to=q key=k attempts=2 retry=PT5S]\nend e\ns -> t -> e\n",
@@ -555,13 +552,13 @@ fn not_yet() {
         [Code::NotYet, Code::NotYet]
     );
     // the diagnostic names the construct
-    let terminate = cases
+    let handler = cases
         .iter()
-        .find(|c| c.contains("terminate"))
+        .find(|c| c.contains(" event\n"))
         .expect("a case");
-    let found = diagnostics(&[("m.statur", terminate)]);
+    let found = diagnostics(&[("m.statur", handler)]);
     assert!(
-        found[0].message.contains("terminate end event"),
+        found[0].message.contains("event sub-process"),
         "{}",
         found[0]
     );
@@ -982,10 +979,90 @@ fn boundary_host() {
     let nested = "process p\nstart s\nsubprocess b\n  start bs\n  service a\n  end be\n  bs -> a -> be\n\
                   boundary x timer \"PT1H\" on a\nend e\nend f\ns -> b -> e\nx -> f\n";
     assert_eq!(codes(nested), [Code::BoundaryHost]);
-    // a boundary event at a sub-process comes with its translation
-    let sub = "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
-               boundary x timer \"PT1H\" on b\nend e\nend f\ns -> b -> e\nx -> f\n";
-    assert_eq!(codes(sub), [Code::NotYet]);
+    // a sub-process and a call activity are hosts, with every trigger (TRANS-018); an error with a code does not
+    // leave a called process (TRANS-006), so a call activity catches none
+    for (event, at_call) in [
+        ("timer \"PT1H\" on b", vec![]),
+        ("timer \"PT1H\" on b [nonint]", vec![]),
+        ("message \"stop\" on b", vec![]),
+        ("error on b", vec![]),
+        ("error \"late\" on b", vec![Code::Attr]),
+    ] {
+        let sub = format!(
+            "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
+             boundary x {event}\nend e\nend f\ns -> b -> e\nx -> f\n"
+        );
+        assert_eq!(codes(&sub), [], "{event}");
+        let call = format!(
+            "process p\nstart s\ncall b [process=q]\nboundary x {event}\nend e\nend f\ns -> b -> e\nx -> f\n"
+        );
+        let callee = "process q\nstart s\nend e\ns -> e\n";
+        assert_eq!(
+            codes_of(&[("p.statur", &call), ("q.statur", callee)]),
+            at_call,
+            "{event}"
+        );
+    }
+}
+
+// LANG-015, TRANS-006: an error end needs a catcher at a sub-process around it, inside its own process.
+#[test]
+fn error_nocatch() {
+    let nested = |end: &str, catcher: &str| {
+        format!(
+            "process p\nstart s\nsubprocess outer\n  start os\n  subprocess inner\n    start is\n    end ie {end}\n\
+             \x20   is -> ie\n  end oe\n  os -> inner -> oe\n{catcher}end e\n{}s -> outer -> e\n{}",
+            if catcher.is_empty() { "" } else { "end f\n" },
+            if catcher.is_empty() { "" } else { "x -> f\n" }
+        )
+    };
+    // at the top level of a process nothing catches
+    assert_eq!(
+        codes("process p\nstart s\nend e error \"late\"\ns -> e\n"),
+        [Code::ErrorNocatch]
+    );
+    // two levels out, with the code or as a catch-all
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x error \"late\" on outer\n"
+        )),
+        []
+    );
+    assert_eq!(
+        codes(&nested("error \"late\"", "boundary x error on outer\n")),
+        []
+    );
+    // an error end names its code (E-ATTR)
+    assert_eq!(
+        codes(&nested("error", "boundary x error on outer\n")),
+        [Code::Attr]
+    );
+    // no catcher, or another code
+    assert_eq!(codes(&nested("error \"late\"", "")), [Code::ErrorNocatch]);
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x error \"other\" on outer\n"
+        )),
+        [Code::ErrorNocatch]
+    );
+    // a timer is no catcher
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x timer \"PT1H\" on outer\n"
+        )),
+        [Code::ErrorNocatch]
+    );
+    // an error does not leave the process that throws it, also when a call activity catches it
+    let caller = "process p\nstart s\ncall c [process=q]\nboundary x error on c\nend e\nend f\n\
+                  s -> c -> e\nx -> f\n";
+    let callee = "process q\nstart s\nend e error \"late\"\ns -> e\n";
+    assert_eq!(
+        codes_of(&[("p.statur", caller), ("q.statur", callee)]),
+        [Code::ErrorNocatch]
+    );
 }
 
 // LANG-013: the trigger fits the event and the host (E-ATTR).

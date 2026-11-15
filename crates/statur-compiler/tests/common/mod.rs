@@ -3,11 +3,14 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
+
 use statur_compiler::{Bundle, Code, Source, compile};
+use statur_store::deploy::Process;
 use statur_store::driver;
 use statur_store::{
-    Answer, Data, Effect, EntryKind, EntryState, Instance, InstanceId, ModelStore, OutboxEntry,
-    Store, Value,
+    Accepted, Answer, Commit, Data, Effect, EntryKind, EntryState, FireArgs, Instance, InstanceId,
+    Message, ModelStore, OutboxEntry, Record, Store, StoreError, Value,
 };
 
 pub fn bundle(files: &[(&str, &str)]) -> Bundle {
@@ -186,4 +189,150 @@ pub fn done(_: &Effect) -> Reply {
 
 pub fn tokens(i: &Instance) -> usize {
     i.marking.token_slice().len()
+}
+
+/// The names of the places of a transition's row, or of a list of places.
+pub fn named(process: &Process, places: impl IntoIterator<Item = usize>) -> BTreeSet<String> {
+    places
+        .into_iter()
+        .map(|p| process.places[p].name.clone())
+        .collect()
+}
+
+pub fn transition(process: &Process, name: &str) -> usize {
+    process
+        .transitions
+        .iter()
+        .position(|o| o.name == name)
+        .unwrap_or_else(|| panic!("no transition {name}"))
+}
+
+/// What transition `name` consumes, produces and withdraws, by place name.
+pub fn arcs(process: &Process, name: &str) -> [BTreeSet<String>; 3] {
+    let t = &process.net.transitions[transition(process, name)];
+    let row = |r: &[usize]| named(process, (0..r.len()).filter(|&p| r[p] > 0));
+    [
+        row(&t.pre),
+        row(&t.post),
+        named(process, t.withdraw.iter().copied()),
+    ]
+}
+
+pub fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+pub fn transitions(process: &Process) -> Vec<&str> {
+    process
+        .transitions
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect()
+}
+
+pub fn places(process: &Process) -> Vec<&str> {
+    process.places.iter().map(|o| o.name.as_str()).collect()
+}
+
+/// The open entry of kind effect or timer.
+pub fn open(run: &mut Run, effect: bool) -> OutboxEntry {
+    run.open()
+        .into_iter()
+        .find(|e| matches!(e.kind, EntryKind::Effect(_)) == effect)
+        .unwrap_or_else(|| panic!("no open {}", if effect { "effect" } else { "timer" }))
+}
+
+pub fn state(run: &mut Run, entry: &OutboxEntry) -> EntryState {
+    run.store
+        .outbox(run.id)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == entry.id)
+        .expect("the entry exists")
+        .state
+}
+
+/// Fires transition `name` of the instance, with the lowest binding and the writes of its data function: the choice
+/// the scheduler may make instead of the lowest enabled transition (CONC-011).
+pub fn fire(run: &mut Run, name: &str) -> Commit {
+    let instance = run.store.load(run.id).unwrap();
+    let deployed = run.store.process(instance.process).unwrap();
+    let t = deployed
+        .process
+        .transitions
+        .iter()
+        .position(|o| o.name == name)
+        .unwrap();
+    let binding = instance
+        .marking
+        .lowest_binding(&deployed.net, t)
+        .unwrap_or_else(|| panic!("{name} is not enabled"));
+    let description = deployed.description();
+    let fire = FireArgs {
+        version: instance.version,
+        transition: t,
+        binding,
+        effects: description.effects(t).to_vec(),
+        writes: description.writes(t, &instance.data).unwrap(),
+    };
+    run.store.fire(run.id, &fire).unwrap()
+}
+
+/// The name of the transition a commit fired: the last firing in the journal.
+pub fn fired(run: &mut Run, commit: &Commit) -> String {
+    let instance = run.store.load(run.id).unwrap();
+    let deployed = run.store.process(instance.process).unwrap();
+    let journal = run.store.journal(run.id).unwrap();
+    let transition = journal
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Fire { transition, .. } => Some(*transition),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no firing before {commit:?}"));
+    deployed.process.transitions[transition].name.clone()
+}
+
+/// Takes the lease of the open effect, as a worker does before it calls the handler.
+pub fn lease(run: &mut Run, entry: &OutboxEntry) {
+    run.now += 10;
+    run.store.lease(entry.id, 0, run.now).unwrap();
+}
+
+pub fn result(run: &mut Run, entry: &OutboxEntry) -> Result<Accepted, StoreError> {
+    run.store.answer(
+        entry.id,
+        Answer::Result {
+            attempt: 1,
+            time: run.now,
+            values: data(&[]),
+        },
+    )
+}
+
+pub fn message(run: &mut Run, name: &str, id: &str) -> Result<Accepted, StoreError> {
+    run.now += 10;
+    run.store.message(
+        run.id,
+        &Message {
+            name: name.to_string(),
+            id: id.to_string(),
+            time: run.now,
+            values: data(&[]),
+        },
+    )
+}
+
+/// Fires with `driver::fire_next` and returns the name of the transition, or `None` if nothing is enabled.
+pub fn next(run: &mut Run) -> Option<String> {
+    let commit = driver::fire_next(&mut run.store, run.id).unwrap()?;
+    Some(fired(run, &commit))
+}
+
+pub fn finish(run: &mut Run) -> Instance {
+    run.settle();
+    let i = run.check();
+    assert!(i.completed, "{:?}", i.marking);
+    i
 }

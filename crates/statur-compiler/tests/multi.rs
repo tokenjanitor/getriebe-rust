@@ -431,9 +431,8 @@ fn places_of(process: &Process, nodes: &[&str]) -> Vec<String> {
 }
 
 // TRANS-005, TRANS-028, TRANS-029: the places of the copies of a multi-instance node in a sub-process have origins in
-// the block of the sub-process: the place set of its scope, computed from the nodes of the block (which the compiler
-// does not do yet; the test stands in for it), holds the copy, edge and body places of every copy and no place
-// outside.
+// the block of the sub-process, and the place set of its scope holds the copy, edge and body places of every copy and
+// no place outside: a deadline at the sub-process resets exactly these, its active place and its own timer.
 #[test]
 fn the_places_of_copies_lie_in_the_scope_of_the_block() {
     let text = "process p
@@ -497,6 +496,33 @@ s -> box -> after -> e
     let i = run.run(done);
     assert!(i.completed);
     assert_eq!(run.log, ["par", "par", "seq", "seq", "after"]);
+
+    // TRANS-018: with a deadline at the sub-process, its cancel resets exactly the places of the block
+    let timed = text
+        .replace(
+            "service after\n",
+            "boundary late timer \"PT1H\" on box\nservice after\nend x\n",
+        )
+        .replace(
+            "s -> box -> after -> e\n",
+            "s -> box -> after -> e\nlate -> x\n",
+        );
+    let timed = bundle(&[("p.statur", &timed)]).processes.remove(0);
+    let late = timed
+        .transitions
+        .iter()
+        .position(|o| o.name == "late")
+        .expect("the deadline has a transition");
+    let mut reset: Vec<String> = timed.net.transitions[late]
+        .withdraw
+        .iter()
+        .map(|&p| timed.places[p].name.clone())
+        .collect();
+    reset.sort();
+    let mut expected = places_of(&timed, &block);
+    expected.extend(["box.active".to_string(), "late.timer".to_string()]);
+    expected.sort();
+    assert_eq!(reset, expected);
 }
 
 // LANG-019, DATA-008: the diagnostics of multi-instance nodes with a fixed count.

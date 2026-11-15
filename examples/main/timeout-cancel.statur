@@ -1,9 +1,8 @@
 // Draft. Main example 2: timeout and cancel. The payment of an order, with reminders, runs in a sub-process. A deadline
 // of 14 days at the sub-process interrupts it: the whole payment part is cancelled (the request, the reminder timer
 // and the wait for the payment), no token is left behind, and the order ends as cancelled. A payment that arrives
-// after that is rejected, since the order is complete. The deadline is a timer boundary event on the sub-process, so
-// the example needs boundary events and the reset of a scope, which come later; until then the compiler rejects it
-// with E-NOT-YET.
+// after that is rejected, since the order is complete. The deadline is a timer boundary event on the sub-process,
+// which cancels the scope of the sub-process (TRANS-018). The tests that run the example come later.
 process order_payment_deadline
 
 data total: int                         // start data
