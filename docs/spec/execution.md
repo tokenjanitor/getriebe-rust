@@ -50,8 +50,8 @@ The workflow layer has no semantics of its own beyond this system: a process mod
 - **EXEC-009** A close step closes an open message entry of an instance with the outcome `delivered`, or
   `undeliverable` with a reason (STORE-015). It changes neither the marking nor the data, and it needs nothing but the
   entry being open; whether the message arrived, or never can, is decided by the delivery (STORE-016), not by the
-  step. If it leaves the instance with no token outside the message places, no open entry and no enabled transition,
-  it completes it (EXEC-007).
+  step. It is recorded in the journal. If it leaves the instance with no token outside the message places, no open
+  entry and no enabled transition, it completes it (EXEC-007).
 
 The order of steps is free within these rules: a run of an instance is any sequence of steps that are possible one
 after another. The scheduler of the shell picks one run (CONC-003, CONC-004); the model check of a process explores

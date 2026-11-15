@@ -22,8 +22,9 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
   Any number of delivery workers run, in any order.
 - **CONC-007** Guaranteed order: the firings of one instance are totally ordered; tokens in one inbox place are
   consumed in commit order; messages of one sender to one receiver with the same name arrive in the sender's order,
-  since a message is accepted only after every earlier message of its stream is closed (STORE-016). Not guaranteed: a
-  global order, an order between different names, between instances or between different senders.
+  since a message is accepted only after every earlier message of its stream is closed (STORE-016); one that is closed
+  as undeliverable no longer holds back the later ones. Not guaranteed: a global order, an order between different
+  names, between instances or between different senders.
 - **CONC-008** External work is handed out with a lease. An expired lease re-issues the work with the same effect id.
   The attempt limit and the lease duration come from the request and are stored in the outbox entry when it is created;
   the shell has no defaults for them. A handler that reports an error ends its attempt early: if the attempt is still
@@ -49,22 +50,25 @@ For a deployed process, an enabled transition is one whose guard also holds (EXE
 - **CONC-012** A delivery that cannot be decided yet is tried again. While an earlier message of its stream is open,
   or the place of its name holds a token, it is tried again without limit and without counting an attempt, since the
   receiver may consume later; the sender stays incomplete meanwhile, which shows as an open entry. While no instance
-  has the key and the message cannot start one, it is tried again after the retry delay, up to the attempt limit of
-  the entry, and then closed as undeliverable (STORE-016). A complete receiver, a missing place, a second start and
-  invalid values close the entry at once. The shell tries every open message entry at the latest after its retry
-  delay, so that a lost hint does not leave it waiting (CONC-009). Every open entry is thus eventually delivered,
-  closed as undeliverable, or held for ever by a receiver that never consumes, which the model check is to report once
-  it covers messages (SOUND-005).
+  has the key and the message cannot start one, it is tried again, but not before the next attempt of the entry (the
+  retry delay after the previous one), up to the attempt limit, and then closed as undeliverable (STORE-016). A
+  complete receiver, a missing place, a second start and invalid values close the entry at once. The shell tries a
+  waiting entry again when something changed that may let it through (an entry of its stream was closed, a token left
+  the place of its name) and at the latest after its retry delay, so that a lost hint does not leave it waiting
+  (CONC-009). Every open entry is thus eventually delivered or closed as undeliverable, unless the receiver never
+  consumes. That can hold two instances for ever: each keeps an open entry for a message that the other no longer
+  awaits, so neither completes and neither entry can be accepted. The model check is to report such a state once it
+  covers messages (SOUND-005).
 
 ## Time
 
 Timestamps and deadlines are milliseconds of the injected clock.
 
 - **TIME-001** Time enters as tokens in an inbox place written by a timer service. The clock is injectable; the shell
-  reads it only for the timer service, for leases (writing them, their expiry and the margin of CONC-010), for the next
-  attempt of a message entry (STORE-016) and for the transactions that write a result or failure token, accept a message
-  or create an instance. The firing path never
-  receives it. A deadline is stored as data in the outbox entry (NET-008).
+  reads it only for the timer service, for leases (writing them, their expiry and the margin of CONC-010), for the
+  next attempt of a message entry (STORE-016) and for the transactions that write a result or failure token, accept a
+  message or create an instance. The firing path never receives it. A deadline is stored as data in the outbox entry
+  (NET-008).
 - **TIME-002** The timer service writes the timer token and closes the timer entry in one transaction (STORE-010), not
   before the deadline and at most once. The timer token carries the deadline as its timestamp, so a chain of timers
   does not drift by the time the engine was down.

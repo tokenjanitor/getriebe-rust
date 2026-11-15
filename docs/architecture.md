@@ -70,7 +70,8 @@ The engine offers these calls to an embedding (a sketch; names and types follow 
   (same id, so a retrying sender knows it got through), or rejected with the reason: unknown or complete instance, no
   message place of that name, a message of that name still waiting, or values that fail the check (STORE-012).
   Messages from one instance to another do not pass through this call: the shell's delivery worker brings them over
-  (STORE-016) and closes the entry of the sender afterwards (STORE-015).
+  (STORE-016) and closes the entry of the sender afterwards (STORE-015). A message whose id the instance accepted
+  before is answered as accepted before, also when the instance is complete.
 - **stuck** instances: those with a token in a failure place (TRANS-010), with the task and the effect id. Errors of
   guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
 - **answer**, **wait idle** and **stop**, as before.

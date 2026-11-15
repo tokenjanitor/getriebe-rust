@@ -205,18 +205,18 @@ wait; the engine delivers the message in order per stream and tells the sender n
 
 - **TRANS-024** A `start` node with a message trigger is the message start of its process. It is the ordinary start
   node (TRANS-008): the initial marking is the same and the node has no transition of its own. The trigger adds a way
-  to start the process: a message to this process with the name of the start, whose key picks no instance, creates one
-  (STORE-016) from the newest version of the process, if that has this message start, with the values of the message
-  written into the variables of the `out` list of the start (DATA-007) and its key as the value of the correlation
-  variable (EXEC-008). A process with a message start declares a correlation variable (LANG-018); the process can also
-  be started with start data (TRANS-002), which then name the key too. A key value is used once, and a second message
-  with this name and a key that is used already finds the instance: if it has the id of the first message, it is a
-  duplicate and is delivered; any other is rejected as undeliverable with the reason `key_used` (STORE-016), also
-  after the instance has completed. The name of the start is a message place of the process only if a catch has the
-  same name, and then a message of that name for an existing instance is a message for that catch (TRANS-013). A
-  process that other processes call (TRANS-016) keeps its message start and its correlation variable for starts of its
-  own; inside a call the trigger is ignored and the correlation variable is an ordinary variable under the name of the
-  call node.
+  to start the process: a message from another instance to this process with the name of the start, whose key picks no
+  instance, creates one (STORE-016) from the newest version of the process, if that has this message start, with the
+  values of the message written into the variables of the `out` list of the start (DATA-007) and its key as the value
+  of the correlation variable (EXEC-008). A message from outside is addressed to an instance and creates none; the
+  outside way to start a process is the start with data (TRANS-002), which names the key too. A process with a message
+  start declares a correlation variable (LANG-018). A key value is used once, and a second message with this name and
+  a key that is used already finds the instance: if it has the id of the first message, it is a duplicate and is
+  delivered; any other is rejected as undeliverable with the reason `key_used` (STORE-016), also after the instance
+  has completed. The name of a message start is no name of a catch of the same process (LANG-018), so the start has no
+  message place. A process that other processes call (TRANS-016) keeps its message start and its correlation variable
+  for starts of its own; inside a call the trigger is ignored and the correlation variable is an ordinary variable
+  under the name of the call node.
 
 Names of messages that a called process sends (`message "name"` at a throw, send or end node) are those of the receiver
 and stay as they are; names that a called process receives are named under its call node (TRANS-016).

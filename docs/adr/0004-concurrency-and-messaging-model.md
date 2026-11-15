@@ -40,8 +40,8 @@ closing would find the key free and start a second instance. Keys stay until the
 
 ## Consequences
 
-- No janitor-like process is needed for completion: the transaction of the firing that leaves an instance complete
-  also records its completion.
+- No janitor-like process is needed for completion: the transaction that leaves an instance complete (a firing, or the
+  closing of its last message entry) also records its completion.
 - The ready-to-run hint for an instance is only a hint; the marking is the truth, so a lost hint is found again by a
   scan of instances with enabled automatic transitions.
 - Throughput is measured with a reference benchmark but not optimized yet. The store may batch commits as long as each

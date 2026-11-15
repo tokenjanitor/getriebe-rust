@@ -4,13 +4,12 @@ Example process models live here as files in the text notation (see [the notatio
 They are compiled, and verified where possible, in CI. The documentation shows excerpts of these files and diagrams
 generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
-The first three introductory examples in `intro/` and the first main example in `main/` pass the checks of the compiler
-(`staturc check` on their files, and a test in every gate); they cannot run yet, since the translation into nets is
-still missing. Until it is there, a test runs a main example as a net written by hand in Rust. The other examples are
-drafts: the compiler reads them and rejects them with `E-NOT-YET` until their constructs are translated, and a test
-shows that this is all it has against them. The second main example needs boundary events and the cancel of a scope;
-the fourth introductory example, the collaboration of an order and its payment, needs messages between instances and
-has two files, `ordering.statur` and `payment.statur`.
+The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
+the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
+them. The examples cannot run yet, since the translation into nets is still missing; until it is there, a test runs a
+main example as a net written by hand in Rust. The drafts are the second main example, which needs boundary events and
+the cancel of a scope, and the collaboration of an order and its payment in `intro/`, which needs messages between
+instances and has two files, `ordering.statur` and `payment.statur`.
 
 Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
 same order-handling setting as the introductory ones. The first is here; the second and the fourth are drafted.
@@ -197,7 +196,7 @@ flowchart LR
 process `payment` to charge it, and waits up to 14 days for the answer. The order number is the correlation key of both
 processes. The request, a message with the key, starts an instance of the payment process (a message start); the payment
 answers with a message to the order that has the same key. The order sends and goes on, and it ends as dropped if the
-deadline comes first; an answer that arrives then finds a completed order and stays as an undeliverable message, visible
+deadline comes first; an answer that arrives after the order has completed stays as an undeliverable message, visible
 in its entry. A draft: the claim, the test and the status come with the example.
 
 <!-- diagram: intro/ordering.statur -->

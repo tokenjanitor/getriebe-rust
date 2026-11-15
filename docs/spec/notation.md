@@ -184,22 +184,23 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   value into the correlation variable of the called process with `in`, which is the start of that process (TRANS-016).
   A text key is at most 1 KiB (DATA-002 and the limit of the process version apply on top).
 - **LANG-017** A `throw`, an `end` and a `send` node with a message carry `to` (the id of a process of the same
-  deployment) and `key` (a variable of the sending process of type `text` or `int`), and may carry `in` (the
-  variables the message carries), `attempts` and `retry` (the attempt limit, and the delay for the case that no
-  instance has the key yet, STORE-016; defaults 5 and PT10S; the `effects` declaration does not apply to them).
-  `send` without a message is a handler task; with a message it takes none of `handler`, `out`, `lease`, `loop`,
-  `multi`, `over` and `count` (`E-ATTR`). Since the whole deployment is known, the compiler checks: the target
-  process exists and receives a message of that name, as its message start or at a catch, a receive task, a message
-  boundary event or the message start of an event sub-process (`E-MSG-TARGET`); it declares a correlation variable
-  of the type of `key` (`E-MSG-KEY`); and every variable of `in` is declared in the target with the same type and is
-  written by the message there, that is, named in the `out` lists of the nodes of that name (`E-MSG-DATA`). A
-  variable of that `out` list that `in` leaves out keeps its value. The names a called process sends are those of
-  the receiver; the names it receives follow TRANS-016.
-- **LANG-018** A `start` node at the top level of a process with a message trigger is its message start: one per process
-  (LANG-012), with `out` naming the variables that the message writes, and not the correlation variable, which the key
-  of the message sets (`E-CORR-WRITE`). A process with a message start declares a correlation variable
-  (`E-CORR-MISSING`). In the block of an event sub-process a start with a message is the trigger of the handler
-  (LANG-014), not a message start.
+  deployment) and `key` (a variable of the sending process; `E-ATTR` if one is missing, `E-DATA-UNKNOWN` if it is not
+  declared, `E-MSG-KEY` if its type is not `text` or `int`), and may carry `in` (the variables the message carries),
+  `attempts` and `retry` (the attempt limit, and the delay for the case that no instance has the key yet, STORE-016;
+  defaults 5 and PT10S; the `effects` declaration does not apply to them). `send` without a message is a handler task;
+  with a message it takes none of `handler`, `out`, `lease`, `loop`, `multi`, `over` and `count` (`E-ATTR`). Since the
+  whole deployment is known, the compiler checks: the target process exists and receives a message of that name, as
+  its message start or at a catch, a receive task, a message boundary event or the message start of an event
+  sub-process (`E-MSG-TARGET`); it declares a correlation variable of the type of `key` (`E-MSG-KEY`); and every
+  variable of `in` is declared in the target with the same type and is written by the message there, that is, named in
+  the `out` lists of the nodes of that name (`E-MSG-DATA`). A variable of that `out` list that `in` leaves out keeps
+  its value. The names a called process sends are those of the receiver; the names it receives follow TRANS-016.
+- **LANG-018** A `start` node at the top level of a process with a message trigger is its message start: one per
+  process (LANG-012), with `out` naming the variables that the message writes, and not the correlation variable, which
+  the key of the message sets (`E-CORR-WRITE`). A process with a message start declares a correlation variable
+  (`E-CORR-MISSING`), and no catch, receive task or message boundary event of the process has the name of the start
+  (`E-ATTR`). In the block of an event sub-process a start with a message is the trigger of the handler (LANG-014),
+  not a message start.
 
 ## Diagnostic codes
 
@@ -221,7 +222,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-JOIN-WAIT` | `wait` larger than the number of incoming edges | LANG-001 |
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
-| `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`) | DATA-001 |
+| `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`, `key`) | DATA-001 |
 | `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
 | `E-MSG-OUT` | catch nodes, message boundary events and message starts of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
 | `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
@@ -233,7 +234,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-CORR-WRITE` | the correlation variable in an `out` list | LANG-016, LANG-018 |
 | `E-CORR-MISSING` | message start in a process without a correlation variable | LANG-018 |
 | `E-MSG-TARGET` | `to` names no process of the deployment, or the target receives no message of that name | LANG-017 |
-| `E-MSG-KEY` | target without a correlation variable, or one whose type is not that of `key` | LANG-017 |
+| `E-MSG-KEY` | `key` of a type other than `text` or `int`; target without a correlation variable, or one whose type is not that of `key` | LANG-017 |
 | `E-MSG-DATA` | variable of `in` not declared in the target with the same type, or not written by the message there | LANG-017 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
 | `E-NOT-YET` | construct not translated yet | LANG-011 |

@@ -278,7 +278,8 @@ _Avoid_: Error token, exception
 
 **Journal**:
 The record of every change of a process instance's marking: fired transitions with their bindings and tokens written
-into inbox places, and at its end the completion, each written in the same transaction and used for audit.
+into inbox places, the closing of message entries, and at its end the completion, each written in the same transaction
+and used for audit.
 _Avoid_: Event log, history
 
 **Model store**:

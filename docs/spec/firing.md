@@ -9,8 +9,10 @@
 - **FIRE-003** Effects requested through the outbox run only after the commit, and an attempt is handed out only after
   its lease has committed.
 - **FIRE-004** Replaying the journal of an instance from its initial marking yields the live marking. The journal
-  records every change of the marking (each firing and each token written into an inbox place) and the completion of
-  the instance; each record increments the version, and a firing or a token also checks it.
+  records every change of the marking (each firing and each token written into an inbox place), the closing of a
+  message entry and the completion of the instance; each record increments the version, and a firing or a token also
+  checks it. The record of the creation of an instance holds its start data and, for a message start, the id of the
+  message.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
 - **FIRE-006** Every committed outbox entry is executed at least once, unless a reset closes it first (FIRE-012); a
   message entry is delivered at least once or closed as undeliverable (CONC-012). Recovery is a scan of the outbox; the
@@ -68,15 +70,14 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   - the handler gets at most one more call for the entry, the attempt whose lease had committed before the firing and
     that the shell had not handed out yet (CONC-010); its answer is rejected as well;
   - an attempt that is already running is not recalled: the effect may have happened or may still happen outside the
-    engine, and the engine does not compensate it. Handlers therefore work idempotently on the effect id (FIRE-007).
-
-A message entry answers into no place, so no reset closes it: a message that has been sent stays on its way when its
-sender cancels a scope, as an effect that is already running does.
+    engine, and the engine does not compensate it. Handlers therefore work idempotently on the effect id (FIRE-007);
+  - a message entry answers into no place, so no reset closes it: a message that has been sent stays on its way when
+    its sender cancels a scope.
 
 ### Message entries, keys and streams
 
 A message entry is the request of a sender to hand one message to another instance. It carries, besides the fields
-every entry has:
+every entry has (the id of the message is the id of the entry, FIRE-009):
 
 | Field | Content |
 |---|---|
@@ -98,8 +99,8 @@ model store and the embedded store both meet (STORE-014 to STORE-016):
 | stream index | stream and sequence number | the entry | with the entry (STORE-015) |
 | accepted message ids | instance and message id | nothing | in the transaction that accepts the message or creates the instance by it (STORE-012) |
 
-The key index covers all versions of a process, and an open-entry index serves the scan of the shell (CONC-009). The id
-of a message is the id of its entry (FIRE-009), so the receiver deduplicates on it.
+The key index covers all versions of a process that declare a correlation variable, and an open-entry index serves the
+scan of the shell (CONC-009). The receiver deduplicates on the id of the message.
 
 ## Store contract
 
@@ -127,7 +128,8 @@ on SQLite and the platform (see below).
 - **STORE-011** Completion is part of the transaction that makes an instance complete (FIRE-008): within it the store
   checks that the instance has no token outside its message places, no open outbox entry and no enabled transition, and
   only then appends the completion record and marks it complete. A write to a complete instance is rejected and changes
-  nothing: a firing, a lease, a token that answers an outbox entry, a message (STORE-012) and a delivery (STORE-016).
+  nothing: a firing, a lease, a token that answers an outbox entry, a message (STORE-012) and a delivery (STORE-016). A
+  message whose id the instance accepted before is no write (STORE-012).
 - **STORE-012** A message for an instance, from outside or from another instance (STORE-016), is accepted only if the
   instance exists and is not complete, its process version has a message place for the message name, that place holds
   no token, the instance has not accepted a message with the same id, and the values that come with it pass the check
@@ -143,48 +145,52 @@ on SQLite and the platform (see below).
   description and its source, or none. A stored process version never changes, and every instance names the process
   version it was created from.
 - **STORE-014** A process whose versions declare a correlation variable (LANG-016) has at most one instance per key
-  value, over all its versions. The key index maps the name of the process and the key value (a `text` of at most 1
-  KiB, or an `int`) to the instance. Every creation of an instance of such a process, a start with data (TRANS-002) or
-  a message start (TRANS-024), takes the key value from its data (for a message start from the key of the message) and
-  writes the index entry in the transaction that creates the instance. If the data hold no value for the variable, or
-  the entry exists already, the creation is rejected with the reason (*key missing*, *key used*) and nothing changes.
-  An entry is never changed or removed, also not when its instance completes, until the instance is archived (not
-  specified yet). Since only the creation writes the correlation variable (LANG-016), the index never has to follow a
-  change of data.
+  value, over all the versions that declare it. The key index maps the name of the process and the key value (a `text`
+  of at most 1 KiB, or an `int`) to the instance. Every creation of an instance of such a process, a start with data
+  (TRANS-002) or a message start (TRANS-024), takes the key value from its data (for a message start from the key of
+  the message) and writes the index entry in the transaction that creates the instance. If the data hold no value for
+  the variable, the value has the wrong type or is too long, or the entry exists already, the creation is rejected
+  with the reason (*key missing*, *key invalid*, *key used*) and nothing changes. An entry is never changed or
+  removed, also not when its instance completes, until the instance is archived (not specified yet). Since only the
+  creation writes the correlation variable (LANG-016), the index never has to follow a change of data.
 - **STORE-015** A firing creates one message entry per message request of its transition (FIRE-002, NET-012), in its
   transaction. The entry is open and holds the target, name and values of its request, the attempt limit and retry
   delay of the description, no attempt yet, and the next sequence number of its stream: 1 for the first entry of the
   stream, otherwise one more than the highest number the sender has used for it. An entry is closed once, by a
   conditional update that needs it open (as in STORE-009 and STORE-010), with the outcome `delivered`, or
-  `undeliverable` and a reason. Closing changes neither the marking nor the data of the sender and sets its ready hint
-  (CONC-009). It appends a journal record and increments the version only if it leaves the sender complete (FIRE-008,
-  STORE-011): then the same transaction appends the completion record. A closed entry is never opened again; it stays
-  in the store with its outcome and reason until the sender is archived, so a message that was not delivered stays
+  `undeliverable` and a reason; a second closing finds it closed, changes nothing and tells the caller. Closing
+  appends a journal record that names the entry, its outcome and its reason, increments the version current in the
+  transaction (it does not check the version a firing was computed on, as for a token, STORE-003), changes neither the
+  marking nor the data of the sender, and sets its ready hint (CONC-009). If it leaves the sender complete (FIRE-008,
+  STORE-011), the same transaction appends the completion record. A closed entry is never opened again; it stays in
+  the store with its outcome and reason until the sender is archived, so a message that was not delivered stays
   visible.
 - **STORE-016** A delivery tries to bring the message of one open entry *e* to its receiver in one transaction. The
   first of these rules that applies decides:
   1. An entry of the stream of *e* with a lower sequence number is still open: nothing changes, *e* waits.
   2. The key index names an instance *R* for the target process and key:
      1. *R* has accepted the id of *e*: nothing changes; the message is delivered.
-     2. *R* is complete, or its process version has no message place for the name: *e* is closed `undeliverable`, with
-        the reason `complete`, or `key_used` if the name is that of the message start of *R*'s process (a second start
-        with the key), or else `no_place`.
-     3. The place of the name holds a token: nothing changes, *e* waits.
+     2. The name is that of the message start of the process version of *R*: *e* is closed `undeliverable` with the
+        reason `key_used` (a second start with the key, also when *R* has completed since).
+     3. *R* is complete, or its process version has no message place for the name: *e* is closed `undeliverable` with
+        the reason `complete` or `no_place`.
      4. The values fail the check (DATA-007): *e* is closed `undeliverable` with the reason `values`.
-     5. Otherwise *R* accepts the message as STORE-012 says; the message is delivered.
+     5. The place of the name holds a token: nothing changes, *e* waits.
+     6. Otherwise *R* accepts the message as STORE-012 says; the message is delivered.
   3. There is no such instance, and the newest version of the target process has a message start with the name of *e*:
      the transaction creates the instance with the values of the message and the key (TRANS-024, STORE-014); if the
-     values fail the check, *e* is closed `undeliverable` with the reason `values` and nothing is created. Otherwise the
-     message is delivered.
-  4. There is no such instance and no start: the transaction counts an attempt at *e* and sets its next attempt to the
-     time plus the retry delay; if the attempts have reached the limit, it closes *e* `undeliverable` with the reason
-     `unknown_key`; otherwise *e* waits.
+     values or the key fail the check, *e* is closed `undeliverable` with the reason `values` and nothing is created.
+     Otherwise the message is delivered.
+  4. There is no such instance and no start: if the time is before the next attempt of *e*, nothing changes. Otherwise
+     the transaction counts an attempt at *e* and sets its next attempt to the time plus the retry delay; if the
+     attempts have reached the limit, it closes *e* `undeliverable` with the reason `unknown_key`; otherwise *e* waits.
 
   A closing in the rules above is part of the delivery transaction, since nothing has been written to a receiver. A
   message that is *delivered* is not closed there: the entry is closed in a transaction of its own right after
   (STORE-015). A crash between the two leaves *e* open, and the next delivery finds the id accepted (rule 2.1), so the
   message arrives once however often the delivery runs. The rules read the state of the store only, so any number of
-  workers may deliver in any order.
+  workers may deliver in any order. A message of a stream that is closed as undeliverable no longer holds back the later
+  ones.
 
 The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
 [ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:

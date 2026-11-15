@@ -567,7 +567,7 @@ impl<'a> Checker<'a> {
             if timer_catch { " with a timer" } else { "" }
         );
         self.attrs(p, &n.attrs, &allowed, &what);
-        for key in ["in", "out"] {
+        for key in ["in", "out", "key"] {
             for v in n.words(key) {
                 if is_id(v) && declared(p, v).is_none() {
                     let message = format!(
@@ -599,6 +599,23 @@ impl<'a> Checker<'a> {
         };
         if let Some(message) = pointless {
             self.report(p, n.line, Code::Attr, message, "Remove the attribute.");
+        }
+        if matches!(n.kind, Kind::Throw | Kind::End | Kind::Send) && message_event {
+            for (key, hint) in [
+                (
+                    "to",
+                    "Write `to=<process id>`: the process that receives the message.",
+                ),
+                (
+                    "key",
+                    "Write `key=<variable>`: the variable that holds the key of the receiver.",
+                ),
+            ] {
+                if n.attr(key).is_none() {
+                    let message = format!("A message to another instance needs `{key}`.");
+                    self.report(p, n.line, Code::Attr, message, hint);
+                }
+            }
         }
         if n.kind == Kind::Call && n.attr("process").is_none() {
             let hint = "Write `[process=<id>]`.";

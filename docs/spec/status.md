@@ -136,6 +136,6 @@ names is checked in review.
 | LANG-013 | notation.md | open | - |
 | LANG-014 | notation.md | open | - |
 | LANG-015 | notation.md | open | - |
-| LANG-016 | notation.md | open | - |
-| LANG-017 | notation.md | open | - |
-| LANG-018 | notation.md | open | - |
+| LANG-016 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |
+| LANG-017 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |
+| LANG-018 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |

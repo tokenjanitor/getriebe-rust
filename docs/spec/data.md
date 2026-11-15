@@ -26,9 +26,9 @@ workflow layer become guards on transitions, which are evaluated on the instance
   expression reads an unset variable) or its writes fail the check, the firing does not take place, the shell reports
   the error, and it does not try that firing again until the instance changes or the engine restarts.
 - **DATA-004** The journal record of a firing, of an accepted result or of an accepted message, and the creation of an
-  instance, hold the values they wrote, unset writes included. Replaying the journal of an instance yields its live
-  instance data together with its marking (FIRE-004); replay applies the recorded writes and never calls a data
-  function or evaluates a guard.
+  instance, hold the values they wrote, unset writes included; that of a message start also the id of the message.
+  Replaying the journal of an instance yields its live instance data together with its marking (FIRE-004); replay
+  applies the recorded writes and never calls a data function or evaluates a guard.
 - **DATA-005** A transition may carry a guard, an expression of type `bool` (DATA-006) over the instance data. It is
   evaluated on the data at the version that the firing checks, like a data function. A guard that reads an unset
   variable cannot be evaluated: the transition is not enabled (EXEC-003), the shell reports the error, and it does
