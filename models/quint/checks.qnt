@@ -22,6 +22,7 @@ module full {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set("results", "timers"),
     MESSAGE_NAMES = Set("pay"),
     EXTERNAL = Set(("pay", 0), ("pay", 1)),
     MAX_SENDS = 2,
@@ -47,6 +48,7 @@ module effects {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -74,6 +76,7 @@ module shell {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -99,6 +102,7 @@ module messages {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -125,6 +129,7 @@ module mixed {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 0,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -152,6 +157,7 @@ module withdraw {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -180,6 +186,7 @@ module gateway {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("timers"),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set("pay"),
     EXTERNAL = Set(("pay", 0), ("pay", 1)),
     MAX_SENDS = 2,
@@ -207,6 +214,94 @@ module timers {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("timers"),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// The cancel of a scope (NET-010, FIRE-012, TRANS-005): one instance with an
+/// effect and a timer in the scope. The cancel resets the results and the
+/// timers in one firing, so an answer, a timer, a late hand-out and a crash
+/// race it. One shell worker. For TLC.
+module cancel {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// The cancel of a scope with a catch that waits for a message from outside:
+/// the message may come before or after the cancel. The cancel takes the
+/// waiting catch back and leaves the message places alone (TRANS-023). One timer in
+/// the scope, no effect. For TLC.
+module cancelmsg {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0)),
+    MAX_SENDS = 1,
+    MAX_CATCHES = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
+/// A scope that does not hold everything of its instance: the cancel resets
+/// the results of its effects, the timer lies outside and only a withdraw takes
+/// it back. The cancel must not close the timer's entry. One shell worker, one
+/// timer. For TLC.
+module scope {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("timers"),
+    CANCEL_PLACES = Set("results"),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
