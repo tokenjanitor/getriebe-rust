@@ -273,8 +273,11 @@ pub struct Embedding {
 
 /// A running engine.
 pub struct Engine<S> {
-    /// A reading connection for the start by name and the query of the stuck instances.
+    /// A reading connection for the start by name.
     reader: Mutex<Reader>,
+    /// A reading connection for the query of the stuck instances, which reads every instance, so that it does not hold
+    /// up the starts by name.
+    queries: Mutex<Reader>,
     /// The margin of the effect worker, in percent (CONC-010), for the check of a deployment (LANG-009).
     margin: u64,
     clock: Arc<dyn Clock>,
@@ -300,6 +303,7 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
     ) -> Result<Engine<S>, StoreError> {
         let scan = read::scan(&mut reader, true)?;
         let own = reader.another()?;
+        let queries = reader.another()?;
         // First of the threads: if a later start fails, dropping the pool ends them.
         let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
@@ -344,6 +348,7 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             .spawn(move || driver.run(first, inputs))?;
         Ok(Engine {
             reader: Mutex::new(own),
+            queries: Mutex::new(queries),
             margin: config.machine.effects.margin,
             clock,
             events,
@@ -405,11 +410,10 @@ impl<S> Engine<S> {
         }
     }
 
-    /// The stuck instances (TRANS-010): every failure token of an instance that is not complete, with the task and the
-    /// effect id, in the order of instance and token id (see [`read::stuck`]). It reads committed state; after
-    /// [`Engine::wait_idle`] only the failure tokens that no catcher takes are left.
+    /// The stuck instances (TRANS-010): every token in a failure place without a catcher, with the task and the effect
+    /// id, in the order of instance and token id (see [`read::stuck`]). It reads committed state, every instance once.
     pub fn stuck(&self) -> Result<Vec<Stuck>, StoreError> {
-        let mut reader = self.reader.lock().map_err(|_| StoreError::Stopped)?;
+        let mut reader = self.queries.lock().map_err(|_| StoreError::Stopped)?;
         read::stuck(&mut *reader)
     }
 

@@ -77,7 +77,8 @@ The engine (`statur_shell::Engine`) offers these calls to an embedding:
   before is answered as accepted before, also when the instance is complete.
 - **stuck** (`Engine::stuck`) instances: those with a token in a failure place (TRANS-010), with the task and the
   effect id. Errors of guards and data functions are reported as notices when they happen (DATA-003, DATA-005).
-- **answer**, **wait idle** and **stop**, as before.
+- **answer** an outbox entry from outside (`Engine::answer`), **wait idle** (`Engine::wait_idle`) and **stop**
+  (`Engine::stop`).
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).

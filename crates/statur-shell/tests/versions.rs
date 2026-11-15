@@ -114,8 +114,9 @@ fn completed(notices: &Receiver<Notice>) -> Vec<InstanceId> {
 // both. Version 1 is a single timer, version 2, deployed while an instance of version 1 waits, a chain of two timers:
 // a start by name takes the latest version at the time of the start, a start by version the version it names, and
 // every instance stays on its version. A restart while instances of both versions wait takes up the timers of both
-// from the scan at start; then every instance runs to its end on the net of its own version, and its journal checks
-// against the stored description of that version.
+// from the scan at start, and the scan finds an instance of version 2 ready that no hint announced; then every
+// instance runs to its end on the net of its own version, and its journal checks against the stored description of
+// that version.
 #[test]
 fn two_versions_run_side_by_side_across_a_deployment_and_a_restart() {
     let scratch = Scratch::new("two_versions_side_by_side");
@@ -172,29 +173,45 @@ fn two_versions_run_side_by_side_across_a_deployment_and_a_restart() {
     assert_eq!(fired(&mut reader, b), vec![0, 1]);
     assert_eq!(fired(&mut reader, c), vec![0]);
     assert!(completed(&notices).is_empty());
+    // An instance of version 2 created past the engine gets no hint: only the scan at the restart finds it ready.
+    let d = match engine
+        .store()
+        .call(Write::Create {
+            process: v2,
+            start: 0,
+            data: Data::new(),
+        })
+        .unwrap()
+    {
+        statur_store::Reply::Created(id) => id,
+        other => panic!("{other:?}"),
+    };
+    engine.wait_idle().unwrap();
+    assert_eq!(fired(&mut reader, d), Vec::<usize>::new());
     let ended = engine.stop();
     assert!(ended.error.is_none());
     drop(ended);
 
-    // The restart finds the open timers of both versions.
+    // The restart finds the open timers of both versions and the ready instance of version 2.
     let (engine, notices, mut reader) =
         start(&scratch.db(), config(2, None), Handlers::new(), &clock);
     clock.set(200);
     engine.wait_idle().unwrap();
     let mut done = completed(&notices);
     done.sort();
-    assert_eq!(done, vec![a, b, c]);
+    assert_eq!(done, vec![a, b, c, d]);
     assert_eq!(fired(&mut reader, a), vec![0, 1]);
     assert_eq!(fired(&mut reader, b), vec![0, 1, 2]);
     assert_eq!(fired(&mut reader, c), vec![0, 1]);
+    assert_eq!(fired(&mut reader, d), vec![0, 1, 2]);
     let mut store = engine.stop().store;
-    for id in [a, b, c] {
+    for id in [a, b, c, d] {
         let instance = driver::check(&mut store, id).unwrap();
         assert!(instance.completed);
     }
     assert_eq!(
-        [a, b, c].map(|id| store.load(id).unwrap().process),
-        [v1, v2, v1]
+        [a, b, c, d].map(|id| store.load(id).unwrap().process),
+        [v1, v2, v1, v2]
     );
 }
 
@@ -371,7 +388,7 @@ fn process(name: &str, lease_list: &[u64]) -> Process {
     Process::from_net(name, &net, &counts, description)
 }
 
-// LANG-009, CONC-010: the margin of a lease is its share of the margin, rounded up to a whole millisecond, at most the
+// LANG-009, CONC-010: the margin of a lease is its share of the lease, rounded up to a whole millisecond, at most the
 // lease; a lease must be longer than its margin.
 #[test]
 fn the_margin_of_a_lease() {
@@ -489,6 +506,31 @@ fn failing() -> Net {
     .unwrap()
 }
 
+/// The gate of [`held`].
+const F_GATE: usize = 3;
+
+/// A task with a catcher that cannot fire yet: as [`failing`], with a transition that takes the failure token together
+/// with a token of the gate place, which stays empty.
+fn held() -> Net {
+    let t = |pre: &[(usize, usize)], requests| transition(4, pre, &[], requests);
+    Net::new(
+        4,
+        vec![F_RESULT, F_FAILURE],
+        vec![
+            t(
+                &[(F_START, 1)],
+                vec![Request::Effect {
+                    result: F_RESULT,
+                    failure: F_FAILURE,
+                }],
+            ),
+            t(&[(F_RESULT, 1)], vec![]),
+            t(&[(F_FAILURE, 1), (F_GATE, 1)], vec![]),
+        ],
+    )
+    .unwrap()
+}
+
 /// The process `name` of [`failing`] whose failure place belongs to the task `task`, with one attempt.
 fn failing_process(name: &str, task: &str) -> Process {
     let mut process = Process::from_net(name, &failing(), &[1, 0, 0], waiting_description());
@@ -497,8 +539,8 @@ fn failing_process(name: &str, task: &str) -> Process {
 }
 
 // TRANS-010: a failure token that no catcher takes leaves its instance stuck, and the engine lists it with the task
-// and the effect id, over all versions and after a restart. A failure token that a catcher takes is gone once the
-// engine is idle, and its instance completes.
+// and the effect id, over all versions and after a restart. A failure token whose place has a catcher is not listed,
+// though the catcher cannot fire yet and the instance stays incomplete with the token.
 #[test]
 fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
     let scratch = Scratch::new("stuck_instances");
@@ -519,8 +561,8 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
     let caught = engine
         .deploy(bundle(
             "caught",
-            &waiting(),
-            &waiting_counts(),
+            &held(),
+            &[1, 0, 0, 0],
             waiting_description(),
         ))
         .unwrap()
@@ -532,19 +574,14 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
         .unwrap();
     let c = engine.create(Start::Version(caught), Data::new()).unwrap();
     // An attempt with its handler counts as outside work, so `wait_idle` may return before its report: wait for the
-    // failure tokens and the completion. The hint of a failure token reaches the machine before its notice.
-    let mut failed = Vec::new();
-    let mut complete = false;
+    // failure tokens. The hint of a failure token reaches the machine before its notice.
+    let mut failed = 0;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while failed.len() < 3 || !complete {
+    while failed < 3 {
         let left = deadline.saturating_duration_since(Instant::now());
-        match notices
-            .recv_timeout(left)
-            .expect("the failures and the completion")
-        {
-            Notice::Effect(EffectNotice::Failed { entry, .. }) => failed.push(entry.instance),
-            Notice::Completed(id) => complete |= id == c,
-            _ => {}
+        let notice = notices.recv_timeout(left).expect("the failures");
+        if matches!(notice, Notice::Effect(EffectNotice::Failed { .. })) {
+            failed += 1;
         }
     }
     engine.wait_idle().unwrap();
@@ -566,7 +603,14 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
     ];
     assert_eq!(engine.stuck().unwrap(), expected);
     assert!(!reader.load(a).unwrap().completed);
-    assert!(reader.load(c).unwrap().completed);
+    let held = reader.load(c).unwrap();
+    assert!(!held.completed);
+    let in_failure = held
+        .marking
+        .token_slice()
+        .iter()
+        .filter(|t| t.place == F_FAILURE);
+    assert_eq!(in_failure.count(), 1);
     engine.stop();
 
     let (engine, _notices, _reader) = start(&scratch.db(), config(2, None), handlers(), &clock);
