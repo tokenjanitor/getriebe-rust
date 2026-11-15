@@ -6,11 +6,11 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The examples approval, parallel work and waiting and the first main example are compiled from their files and
-run on the engine. The drafts are the second main example, which needs boundary
-events and the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
-collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
-`ordering.statur` and `payment.statur`.
+them. The introductory examples (approval, parallel work, waiting) and the first main example are compiled from their
+files and run on the engine. The drafts are the second main example, which needs boundary events and the cancel of a
+scope, the third main example, which needs a multi-instance node and a partial join, and the collaboration of an order
+and its payment in `intro/`, which needs messages between instances and has two files, `ordering.statur` and
+`payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
@@ -81,11 +81,13 @@ reference's marking, instance data and journal (up to the times and attempt numb
 reached the receiver under its effect id, and the receiver has carried out each effect exactly once. The crash points
 are complete because every commit of the engine and every hand-over passes through the hooks that count them (only the
 schema is created before, when the store is first opened), and stable because every killed run passes the same crash
-points as the run it repeats up to the kill. For that, the receiver takes a call only when the engine has nothing else
-under way: the hand-over of the payment would otherwise race the firing that starts the deadline. The gates run a short
-selection on the dev profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second
-crash); every crash point and every pair (36 single and 676 double crashes, about four minutes) runs on the durable
-profile with `cargo test -p statur-shell --test crash_recovery -- --ignored`.
+points as the run it repeats up to the kill. For that, the receiver takes a call and the time moves only when the
+engine has nothing else under way, and the store commits one write at a time, without group commit: the two branches
+of the order would otherwise race each other, the hand-over of the payment or its next attempt against the firing that
+starts the deadline (kills in a full group are tested with the store). The gates run a short selection on the dev
+profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every crash
+point and every pair (36 single and 676 double crashes) runs on the durable profile with
+`cargo test -p statur-shell --test crash_recovery -- --ignored`.
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a

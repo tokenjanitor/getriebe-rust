@@ -12,11 +12,12 @@
 //! own, which outlives the kill as an outside system would: every call it gets, and every effect id it has carried
 //! out. It carries out each effect id once and answers repeated calls of an id with the same values: it deduplicates
 //! by effect id. The test clock of the engine is the time of the world; the child keeps it in a synced file, so that
-//! it does not go back across a crash. Time moves only when nothing else can happen: past the expiry of a lease
-//! written before a crash, so that the next attempt is handed out, and to the deadline once the payment has been
-//! taken; never while a commit or a hand-over is between its two crash points. The receiver takes a call only when
-//! the engine has nothing else under way ([`World::settle`]), so that the two branches of the order pass their crash
-//! points in the same order in every run.
+//! it does not go back across a crash. Time moves only when nothing else can happen, once the engine is idle: past the
+//! expiry of a lease written before a crash, so that the next attempt is handed out, and to the deadline once the
+//! payment has been taken; never while a commit or a hand-over is between its two crash points. The receiver takes a
+//! call only when the engine has nothing else under way ([`World::settle`]), and the store thread commits one write at
+//! a time, without group commit. All three keep the two branches of the order from racing each other, so that a run
+//! passes its crash points in the same order every time.
 //!
 //! **The crash points.** A crash point is a place in the run where the durable state can stand when the process
 //! dies: before and after every commit of the store (the deployment of the order process, a creation, a firing, a
@@ -56,6 +57,7 @@ use statur_shell::machine::Notice;
 use statur_shell::{Clock, TestClock};
 use statur_store::deploy::InboxKind;
 use statur_store::driver;
+use statur_store::thread as store_thread;
 use statur_store::{
     Accepted, Answer, Attempt, Commit, Data, EntryKind, EntryState, FireArgs, GroupStore, Instance,
     InstanceId, Message, OutboxEntry, OutboxId, Profile, Record, Reply, SqliteStore, Store,
@@ -89,6 +91,10 @@ const ATTEMPTS: Attempt = 3;
 
 /// The time of the world when the first child starts.
 const START: Timestamp = 1_000_000;
+
+/// The crash points of a run without a crash: before and after each of the 16 commits (the deployment, the creation,
+/// the nine firings of the translated net, two leases, two results and the timer token) and of the 2 hand-overs.
+const CRASH_POINTS: usize = 36;
 
 /// The order: the only instance of a run.
 const ORDER: InstanceId = 1;
@@ -240,9 +246,8 @@ impl World {
 
     /// Waits until the main thread of the child has seen the engine idle (`Engine::wait_idle`, which counts the
     /// attempts with their handlers as outside work): the receiver takes a call only when the order has nothing else
-    /// under way.
-    /// Without it, the hand-over of the payment would race the firing that starts the deadline in the other branch,
-    /// and the crash points would not come in the same order in every run.
+    /// under way. Without it, the hand-over of the payment would race the firing that starts the deadline in the other
+    /// branch, and the crash points would not come in the same order in every run.
     fn settle(&self) {
         let (tx, rx) = mpsc::channel();
         self.settling.lock().unwrap().push(tx);
@@ -555,8 +560,16 @@ fn crash_recovery_child() {
             seen.lock().unwrap().push(format!("{notice:?}"));
         }
     });
+    // The store thread commits one write at a time. With group commit, whether two writes that the engine issues
+    // together (after a crash, the lease of an open effect and the firing in the other branch) land in one transaction
+    // or in two would depend on how soon the store thread takes them, and the crash points would differ between runs.
+    // Kills in a full group are the business of the store's crash tests (`crates/statur-store/tests/crash.rs`).
     let config = Config {
         scan_interval: None,
+        store: store_thread::Config {
+            group_commit: false,
+            ..store_thread::Config::default()
+        },
         ..Config::default()
     };
     let gate = Gate {
@@ -595,11 +608,19 @@ fn crash_recovery_child() {
         if instance.completed {
             break;
         }
+        // Time moves only once the engine is idle: after a crash between the lease of the payment and the start of the
+        // deadline, the firing in the other branch would otherwise race the next attempt of the payment.
+        let move_to = |to: Timestamp| {
+            if clock.now() < to {
+                engine.wait_idle().unwrap();
+                world.advance(&clock, to);
+            }
+        };
         let outbox = reader.outbox(ORDER).unwrap();
         for entry in outbox.iter().filter(|e| e.state == EntryState::Open) {
             match &entry.kind {
                 EntryKind::Effect(effect) if stale.contains(&(entry.id, effect.attempt)) => {
-                    world.advance(&clock, effect.expiry.unwrap() + 1);
+                    move_to(effect.expiry.unwrap() + 1);
                 }
                 // The payment has been taken: the next thing to happen is the deadline.
                 EntryKind::Timer { deadline, .. }
@@ -609,7 +630,7 @@ fn crash_recovery_child() {
                         .iter()
                         .any(|t| t.place == order.paid) =>
                 {
-                    world.advance(&clock, *deadline);
+                    move_to(*deadline);
                 }
                 _ => {}
             }
@@ -839,7 +860,8 @@ impl Runs {
         let effect_places = Order::of(&bundle()).effect_places;
         let run = run_child(&dir, &log, None, name);
         let reference = end(&dir, profile(name), &effect_places);
-        // The order went the way of a payment and a shipment.
+        // The order went the way of a payment and a shipment, past the crash points the documentation counts.
+        assert_eq!(run.points.len(), CRASH_POINTS, "{:#?}", run.points);
         assert!(reference.order.data.contains_key("payment"));
         assert!(reference.order.data.contains_key("parcel"));
         Runs {
