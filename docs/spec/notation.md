@@ -127,7 +127,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 |---|---|---|
 | `handler` | a name of letters, digits, `_`, `.` and `-` | handler tasks: tasks except `receive` and `send … message` |
 | `in` | variables | handler tasks, `call`, `throw`, `send … message`, `end … message` |
-| `out` | variables | tasks except `send … message`, `call`, `catch … message`, `start … message`, `boundary` |
+| `out` | variables | tasks except `send … message`, `call`, `catch … message`, `start … message`, `boundary … message` |
 | `attempts` | a whole number of at least 1 | handler tasks, `effects`, `throw`, `send … message`, `end … message` |
 | `lease` | a duration | handler tasks, `effects` |
 | `to` | a process id (required) | `throw`, `send … message`, `end … message` |
@@ -173,10 +173,11 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
   gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
   sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
-  every node except an end node and an event sub-process has an outgoing edge, a start node has no incoming edge and an
-  end node no outgoing edge, every node except a start node, a boundary event and an event sub-process has an incoming
-  edge, and a node with `loop` or `multi` has exactly one outgoing edge. A multi-instance node counts as one token in
-  and one token out: its copies join inside it, or at the partial join that follows (LANG-019, LANG-020).
+  every node except an end node and an event sub-process has an outgoing edge, a start node and a boundary event have no
+  incoming edge and an end node no outgoing edge, every node except a start node, a boundary event and an event
+  sub-process has an incoming edge, and a node with `loop` or `multi` has exactly one outgoing edge. A multi-instance
+  node counts as one token in and one token out: its copies join inside it, or at the partial join that follows
+  (LANG-019, LANG-020).
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than a `receive` task
   and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
   with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
@@ -307,7 +308,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-HOST-PARALLEL` | parallel branches reach a node with boundary events, or a scope with an event sub-process, without a join | LANG-012 |
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
-| `E-FLOW-START-END` | edge into a start node or out of an end node | LANG-012 |
+| `E-FLOW-START-END` | edge into a start node or a boundary event, or out of an end node | LANG-012 |
 | `E-FLOW-ORPHAN` | node other than a start node, boundary event or event sub-process without an incoming edge | LANG-012 |
 | `E-LOOP-OUT` | node with `loop` or `multi` and more than one outgoing edge | LANG-012 |
 | `E-SOUND-STUCK` | model check: a reachable state from which completion is not reachable, with a shortest run | SOUND-005 |
@@ -320,8 +321,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary
 events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to
 messages between instances. They are reported once those constructs are translated; until then the construct itself
-gives `E-NOT-YET`, except for messages between instances, whose codes are reported already, next to the `E-NOT-YET` of
-the correlation variable, of the nodes that send and of the message start. A model may produce several diagnostics in
+gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for boundary events at every
+host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages between instances,
+next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start. A model may produce several diagnostics in
 one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
