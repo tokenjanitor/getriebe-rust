@@ -60,9 +60,10 @@ its capacity. A construct that needs a new step becomes part of the check with t
   the message it consumes (EXEC-006). BPMN drops a message that no catch awaits.
 - **Failed tasks.** A task whose effect fails and for which no catch-all exists (an error boundary event without code at
   the task or an enclosing scope, or an error event sub-process without code) leaves the instance stuck and visible
-  (TRANS-010) instead of raising an error that could end it. A handler reports only a result or a failure, so an error
-  with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
-  a task never fires: it is rejected, as at a call activity, since an error does not leave its process.
+  (TRANS-010), unless the cancel of an enclosing scope takes the task, instead of raising an error that could end it. A
+  handler reports only a result or a failure, so an error with a code is thrown only by an error end event of the model
+  (TRANS-006), and an error boundary event with a code at a task never fires: it is rejected, as at a call activity,
+  since an error does not leave its process.
 - **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
   their entries are closed, a late answer is rejected, and no new attempt begins (FIRE-012); an attempt leased before
   may still reach its handler once, and the handler may have carried the effect out or still does. There is no

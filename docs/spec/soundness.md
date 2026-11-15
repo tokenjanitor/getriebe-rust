@@ -58,9 +58,11 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   entry as delivered or undeliverable (EXEC-009), at any time; until then the extension point is open. A failure of an
   effect is a move of the environment for a task whose failure place some transition consumes, which is a task with a
   catcher (TRANS-021): its open effect entry may be answered with its failure in addition to its result, and the
-  failure path is explored like any other. For every other task a failure is not a move: it leaves the instance stuck
-  (TRANS-010), which is the same for every such task and no property of the model's control flow, so the check assumes
-  that the effect gives a result and reports a hint for each such task (`I-SOUND-FAILURE`). The cancel of a scope is
+  failure path is explored like any other. For every other task a failure is not a move: it leaves the task waiting
+  for ever, and the instance stuck unless the cancel of an enclosing scope takes it (TRANS-010). That is the same for
+  every such task and no property of the model's control flow, so the check assumes that the effect gives a result and
+  reports a hint for each such task (`I-SOUND-FAILURE`); a run in which such an effect fails and a cancel takes the task
+  is explored as the run in which the effect has not answered yet. The cancel of a scope is
   no move of the environment but the firing of a boundary event, an error end or a handler (EXEC-004); since the moves
   of the environment and the firings interleave freely, a race between an answer and a cancel is explored in both
   orders (CONC-011). The assumptions are part of the report.
@@ -193,7 +195,7 @@ caller does with it (SOUND-010).
 | `E-SOUND-UNSAFE` | a reachable state in which a place holds more tokens than its capacity, with the shortest run | `P-SAFE` |
 | `W-SOUND-DEAD` | a transition that no run fires, with its node | `P-LIVE` |
 | `I-SOUND-UNKNOWN` | the budget was reached before the property was decided, with the number of states | any |
-| `I-SOUND-FAILURE` | a task whose failure leaves the instance stuck, since there is no catcher (TRANS-010) | (assumption of SOUND-003) |
+| `I-SOUND-FAILURE` | a task without a catcher, whose failure leaves the instance stuck unless a cancel takes the task (TRANS-010) | (assumption of SOUND-003) |
 
 ## Scope
 
@@ -204,7 +206,9 @@ takes where a catcher exists (SOUND-003). They enter the check with their transl
 the catalogue. There is no property for what is left in a scope: after a firing with a reset, the places of the scope
 are empty (NET-011), and a place that the translation forgot in the place set of a scope (TRANS-005) shows up in the
 check of the whole instance as a token that blocks completion (`P-COMPLETE`) or as too many tokens (`P-SAFE`), and in
-the test of the place sets that every construct has. Multi-instance nodes, partial joins and inclusive gateways add no
+the test of the place sets that every construct has. The failure place of a task without a catcher is the exception:
+since its failure is not a move (SOUND-003), a token forgotten there shows only in the test of the place sets.
+Multi-instance nodes, partial joins and inclusive gateways add no
 step to the stepper: their schemes are ordinary firings with guards, data functions and counter places (TRANS-025 to
 TRANS-031), and the capacity of a counter is the bound that the check holds it to (SOUND-006). They enter the check with
 their translation, together with flawed models in the catalogue: a partial join whose branch can fail to deliver, a

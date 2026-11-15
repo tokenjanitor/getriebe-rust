@@ -172,8 +172,8 @@ j -> e
     );
 }
 
-// SOUND-005, TRANS-017. Catalogue: the same flaw behind a deadline at a task: the run through the expiry hangs at the
-// join.
+// SOUND-005, TRANS-017. Catalogue: the same flaw behind a deadline at a task: every run hangs at the join, and the
+// shortest is the normal end of the task.
 #[test]
 fn a_deadline_at_a_task_joined_with_its_task_is_stuck() {
     let process = compiled(
@@ -189,8 +189,15 @@ j -> e
 ",
     );
     let report = run(&process);
-    assert_eq!(report.verdict(Property::Complete), Verdict::Violated);
+    assert_eq!(
+        verdicts(&report),
+        [Verdict::Violated, Verdict::Holds, Verdict::Violated]
+    );
     assert_eq!(dead(&process, &report), ["j", "e"]);
+    assert_eq!(
+        steps(&process, stuck(&report)),
+        ["fire a.start", "answer a.start", "fire a.done"]
+    );
 }
 
 // SOUND-003, TRANS-021: a task with a catcher may fail. The failure path is explored like any other: the
@@ -218,7 +225,7 @@ oops -> fix -> handled
 
 // SOUND-003, SOUND-005. Catalogue: a failure that leads nowhere. The way out of the catcher runs into a loop without an
 // exit: the runs through the failure, and only those, never complete. Without the failure as a move of the environment
-// the check would find the model sound.
+// the check would find no stuck state, only the catcher and the loop dead.
 #[test]
 fn a_failure_path_that_leads_nowhere_is_stuck() {
     let process = compiled(
@@ -266,8 +273,8 @@ any -> failed
 late -> expired
 ";
 
-// SOUND-003, TRANS-021, CONC-011: a failure two levels down is caught by the catch-all of the outer
-// sub-process and cancels it; it races with the deadline of the same scope. Every order is sound, both ways out fire,
+// SOUND-003, TRANS-021, CONC-011: a failure two levels down is caught by the catch-all of the enclosing sub-process,
+// two levels up, and cancels it; it races with the deadline of the same scope. Every order is sound, both ways out fire,
 // and the tasks inside have no hint, since their failures are caught.
 #[test]
 fn a_failure_caught_further_out_cancels_the_scope() {
@@ -278,9 +285,35 @@ fn a_failure_caught_further_out_cancels_the_scope() {
     assert!(report.hints.is_empty(), "{:?}", uncaught(&process, &report));
 }
 
-// TRANS-006, SOUND-003. Catalogue: an error without a catcher never reaches the check. A thrown error must have a
-// catcher in its process; the compiler rejects the model with `E-ERROR-NOCATCH`. A failure without a catcher is no
-// error of the model: it is a hint (SOUND-003, TRANS-010).
+// SOUND-003, TRANS-017, TRANS-021, CONC-011: a failure races with a deadline at the same task. Either may come first:
+// a failure after the deadline is not explored (the deadline closes the entry), and a deadline after the failure is
+// withdrawn by the catcher, so neither leaves a token behind.
+#[test]
+fn a_failure_and_a_deadline_at_one_task_race_soundly() {
+    let process = compiled(
+        "process p
+start s
+service a
+boundary oops error on a
+boundary late timer \"PT1H\" on a
+end e
+end failed
+end expired
+s -> a -> e
+oops -> failed
+late -> expired
+",
+    );
+    let report = run(&process);
+    assert_eq!(verdicts(&report), [Verdict::Holds; 3]);
+    assert_eq!(dead(&process, &report), Vec::<String>::new());
+    assert!(report.hints.is_empty(), "{:?}", uncaught(&process, &report));
+}
+
+// TRANS-006, SOUND-003, TRANS-010. Catalogue: an error without a catcher never reaches the check. A thrown error must
+// have a catcher in its process; the compiler rejects the model with `E-ERROR-NOCATCH`. A failure without a catcher is
+// no error of the model: it is a hint. (Likewise, a non-interrupting branch joined with its host is rejected with
+// `E-NONINT-BRANCH`.)
 #[test]
 fn an_error_without_a_catcher_is_a_compile_error() {
     let text = "process p
@@ -303,15 +336,16 @@ s -> b -> e
         text,
     }])
     .expect_err("an error without a catcher is rejected");
-    assert!(
-        diagnostics.iter().all(|d| d.code == Code::ErrorNocatch),
-        "{diagnostics:?}"
-    );
+    let found: Vec<(Code, u32)> = diagnostics.iter().map(|d| (d.code, d.line)).collect();
+    assert_eq!(found, [(Code::ErrorNocatch, 9)]);
 }
 
-// TRANS-020, FIRE-012. Catalogue: terminate with an open handler, whose effect the engine cannot call back. At the
-// top level, terminate resets every place while the effect of the other branch is open; the reset closes its
-// entry, so no answer is explored after it, and the instance completes. The answer before terminate is explored too.
+// TRANS-020, FIRE-012. Catalogue: terminate with an open handler. The handler is that of an effect (event
+// sub-processes are not translated); the engine cannot recall it. At the top level, terminate resets every place while
+// the effect of the other branch is open; the reset closes its entry, so no answer is explored after it, and the
+// instance completes. That is no finding: the handler may still carry the effect out, which the specification allows
+// (FIRE-012). The answer before terminate is explored too. Terminate next to a branch that still runs exists only at
+// the top level: in a block, the branches are joined before every end node.
 #[test]
 fn terminate_with_an_open_effect_is_sound() {
     let process = compiled(
@@ -328,6 +362,27 @@ s -> f
 f -> slow -> a
 f -> go -> b
 f -> fast -> stop
+",
+    );
+    let report = run(&process);
+    assert_eq!(verdicts(&report), [Verdict::Holds; 3]);
+    assert_eq!(dead(&process, &report), Vec::<String>::new());
+}
+
+// TRANS-020, TRANS-019: terminate at the top level while the branch of a non-interrupting deadline still runs: the reset
+// takes that branch too, and every order is sound.
+#[test]
+fn terminate_with_a_non_interrupting_branch_running_is_sound() {
+    let process = compiled(
+        "process p
+start s
+service a
+boundary nudge timer \"PT1H\" on a [nonint]
+service remind
+end stop terminate
+end reminded
+s -> a -> stop
+nudge -> remind -> reminded
 ",
     );
     let report = run(&process);
@@ -366,10 +421,11 @@ late -> expired
     assert_eq!(dead(&process, &report), Vec::<String>::new());
 }
 
-// SOUND-005, SOUND-006: there is no property for what is left in a scope. A cancel whose reset
-// forgets a place of its scope leaves a token there that blocks completion (`E-SOUND-STUCK`); where the forgotten
-// token meets a second one, the place holds too many (`E-SOUND-UNSAFE`). Hand-built, since the translation computes
-// the place set and its own tests check it.
+// SOUND-005, SOUND-006: there is no property for what is left in a scope. A cancel whose reset forgets a place of its
+// scope leaves a token there that blocks completion (`E-SOUND-STUCK`); where the forgotten token meets a second one, the
+// place holds too many (`E-SOUND-UNSAFE`). Hand-built, since the translation computes the place set and its own tests
+// check it. The failure place of a task without a catcher is the exception: its failure is not a move, so a token
+// forgotten there shows only in those tests.
 #[test]
 fn a_place_forgotten_by_a_cancel_is_a_finding() {
     let build = |again: bool| {
@@ -404,8 +460,14 @@ fn a_place_forgotten_by_a_cancel_is_a_finding() {
         verdicts(&forgotten),
         [Verdict::Violated, Verdict::Holds, Verdict::Holds]
     );
+    // The run: enter, step (a token in `rest`), the deadline and the cancel; `rest` keeps its token.
+    let rest = 3;
+    assert_eq!(stuck(&forgotten).end.tokens, [(rest, 1)]);
     let doubled = check(&build(true), &Configuration::default()).unwrap();
-    assert_eq!(doubled.verdict(Property::Safe), Verdict::Violated);
+    match doubled.property(Property::Safe).findings.as_slice() {
+        [Finding::Unsafe { place, tokens, .. }] => assert_eq!((*place, *tokens), (rest, 2)),
+        other => panic!("expected one unsafe finding, got {other:?}"),
+    }
 }
 
 // SOUND-005, SOUND-003: main example 2 (timeout and cancel) is sound: every run completes, whether the payment comes or

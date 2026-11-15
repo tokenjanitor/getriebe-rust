@@ -12,6 +12,7 @@ statur-core = { path = "../statur-core" }
 statur-store = { path = "../statur-store" }
 
 [dev-dependencies]
+# The tests of cancel and failures compile models in the notation; the check itself does not depend on the compiler.
 statur-compiler = { path = "../statur-compiler" }
 
 [lints]
