@@ -7,7 +7,9 @@
 //! and scans are under way; the channel of events is unbounded for that reason, and because the store thread, which
 //! sends the replies into it, must never wait for the machine thread, which may be sending to the store thread.
 //!
-//! The engine serves one net and its description; every instance in the store belongs to it.
+//! The engine serves the net and the description of one process version, which it reads from the store at its start;
+//! every instance in the store belongs to a version with that net and description, and the start and every creation
+//! check that. (Serving every stored version at once is planned.)
 //!
 //! The effect worker's writes (leases, results, failure tokens) go to the store thread like the firings, and their
 //! replies come back as events. Attempts go to a pool of handler threads ([`crate::handler`]), whose reports and
@@ -39,9 +41,10 @@ use statur_core::net::{Net, Timestamp};
 use statur_store::driver::Description;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, DataSchema, GroupStore, InstanceId, OutboxEntry, OutboxId, Reader, Reply,
-    StoreError, StoreHandle, StoreThread, Write,
+    Accepted, Answer, Data, Deployed, GroupStore, InstanceId, OutboxEntry, OutboxId, ProcessId,
+    Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
 };
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -108,8 +111,10 @@ pub struct Embedding {
 
 /// A running engine.
 pub struct Engine<S> {
-    net: Arc<Net>,
-    schema: Arc<DataSchema>,
+    /// The process version whose net and description the engine serves.
+    served: Arc<Deployed>,
+    /// A reading connection for the check of the process version of a creation.
+    reader: Mutex<Reader>,
     clock: Arc<dyn Clock>,
     events: Sender<Input>,
     handle: StoreHandle,
@@ -119,25 +124,36 @@ pub struct Engine<S> {
 }
 
 impl<S: GroupStore + Send + 'static> Engine<S> {
-    /// Starts an engine on `store`, which every instance of `net` with `description` is in. `reader` is a reading
-    /// connection to the same database; the firing workers get further ones from it. Before anything runs, the
-    /// instances and the outbox are scanned through `reader` (CONC-009, FIRE-006), so every open timer is taken up
-    /// again, and every leased effect watched. `clock` is the only source of time (TIME-001). The effects go to the
-    /// handlers of `embedding`, and every notice to its observer.
+    /// Starts an engine on `store` for the net and the description of process version `process`, which `reader`
+    /// reads from the store; every instance in the store must be of a version with that net and description, else the
+    /// start fails with `WrongNet`. `reader` is a reading connection to the same database; the firing workers get
+    /// further ones from it. Before anything runs, the instances and the outbox are scanned through `reader`
+    /// (CONC-009, FIRE-006), so every open timer is taken up again, and every leased effect watched. `clock` is the
+    /// only source of time (TIME-001). The effects go to the handlers of `embedding`, and every notice to its
+    /// observer.
     pub fn start(
         store: S,
         mut reader: Reader,
-        net: Arc<Net>,
-        description: Arc<Description>,
+        process: ProcessId,
         clock: Arc<dyn Clock>,
         config: Config,
         embedding: Embedding,
     ) -> Result<Engine<S>, StoreError> {
+        let deployed = reader.process(process)?;
+        let net = Arc::clone(&deployed.net);
+        let description = Arc::new(deployed.description().clone());
+        let mut checked = BTreeSet::from([process]);
+        for id in reader.instances()? {
+            let version = reader.load(id)?.process;
+            if checked.insert(version) && !serves(&deployed, &*reader.process(version)?) {
+                return Err(StoreError::WrongNet);
+            }
+        }
         let scan = read::scan(&mut reader, &net, &description, true)?;
+        let own = reader.another()?;
         // First of the threads: if a later start fails, dropping the pool ends them.
         let pool = Pool::start(embedding.handlers, config.machine.effects.handlers)?;
         let (machine, first) = Machine::start(config.machine, scan);
-        let schema = Arc::new(description.schema.clone());
         let workers = config.machine.workers.max(1);
         let mut readers = vec![reader];
         while readers.len() < workers {
@@ -166,8 +182,6 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
         }
         let driver = Driver {
             machine,
-            net: Arc::clone(&net),
-            schema: Arc::clone(&schema),
             handle: handle.clone(),
             jobs,
             events: events.clone(),
@@ -182,8 +196,8 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
             .name("statur-shell".to_string())
             .spawn(move || driver.run(first, inputs))?;
         Ok(Engine {
-            net,
-            schema,
+            served: deployed,
+            reader: Mutex::new(own),
             clock,
             events,
             handle,
@@ -195,13 +209,23 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 }
 
 impl<S> Engine<S> {
-    /// Creates an instance with the initial marking of `counts`, and wakes it. Its start time is the time of the clock
-    /// read for the transaction (TIME-003). Returns its id after the commit.
-    pub fn create(&self, counts: &[usize]) -> Result<InstanceId, StoreError> {
+    /// Creates an instance of process version `process` with the start data `data` (DATA-007), and wakes it. The
+    /// version must have the net and the description of the engine, else the creation fails with `WrongNet`; an
+    /// unknown version fails with `NoProcess`. Its start time is the time of the clock read for the transaction
+    /// (TIME-003). Returns its id after the commit.
+    pub fn create(&self, process: ProcessId, data: Data) -> Result<InstanceId, StoreError> {
+        let version = self
+            .reader
+            .lock()
+            .map_err(|_| StoreError::Stopped)?
+            .process(process)?;
+        if !serves(&self.served, &version) {
+            return Err(StoreError::WrongNet);
+        }
         let write = Write::Create {
-            net: Arc::clone(&self.net),
-            counts: counts.to_vec(),
+            process,
             start: self.clock.now(),
+            data,
         };
         match self.call(write)? {
             Reply::Created(id) => {
@@ -221,12 +245,7 @@ impl<S> Engine<S> {
         if matches!(answer, Answer::Timer) {
             return Err(StoreError::WrongKind(entry));
         }
-        let write = Write::Answer {
-            net: Arc::clone(&self.net),
-            schema: Arc::clone(&self.schema),
-            entry,
-            answer,
-        };
+        let write = Write::Answer { entry, answer };
         match self.call(write) {
             Ok(Reply::Accepted(accepted)) => {
                 self.closed(entry);
@@ -294,11 +313,15 @@ impl<S> Engine<S> {
     }
 }
 
+/// Whether the engine of process version `served` serves `other` too: both have the same net and description.
+fn serves(served: &Deployed, other: &Deployed) -> bool {
+    served.process.net == other.process.net
+        && served.process.description == other.process.description
+}
+
 /// The machine thread.
 struct Driver {
     machine: Machine,
-    net: Arc<Net>,
-    schema: Arc<DataSchema>,
     handle: StoreHandle,
     jobs: SyncSender<Job>,
     events: Sender<Input>,
@@ -386,12 +409,7 @@ impl Driver {
                 Command::Read { id, last, refused } => self.job(Job::Read { id, last, refused }),
                 Command::Scan => self.job(Job::Scan),
                 Command::Fire { id, fire } => {
-                    let write = Write::Fire {
-                        net: Arc::clone(&self.net),
-                        schema: Arc::clone(&self.schema),
-                        id,
-                        fire,
-                    };
+                    let write = Write::Fire { id, fire };
                     let respond = Respond {
                         events: self.events.clone(),
                         id,
@@ -420,8 +438,6 @@ impl Driver {
             }
             timers::Command::Answer(entry) => {
                 let write = Write::Answer {
-                    net: Arc::clone(&self.net),
-                    schema: Arc::clone(&self.schema),
                     entry,
                     answer: Answer::Timer,
                 };
@@ -512,12 +528,7 @@ impl Driver {
     /// Writes the token `answer` for `entry`. CONC-009: once it is accepted, the entry is closed (the reply came after
     /// the commit), and its instance gets the hint.
     fn answer(&mut self, entry: OutboxId, answer: Answer) {
-        let write = Write::Answer {
-            net: Arc::clone(&self.net),
-            schema: Arc::clone(&self.schema),
-            entry,
-            answer,
-        };
+        let write = Write::Answer { entry, answer };
         self.write(write, move |result| {
             let result = result.map(|reply| match reply {
                 Reply::Accepted(a) => a,

@@ -91,8 +91,9 @@ spec of every effect request, and the kind of every inbox place (result, failure
 _Avoid_: Metadata, annotations
 
 **Stuck instance**:
-A process instance that cannot go on and is not complete, for example because a failure token of a task has no catcher.
-It stays visible to the embedding.
+A process instance that cannot go on and is not complete, for example because a failure token of a task has no catcher,
+or because a join waits for a token that no branch will bring. It stays visible to the embedding. The model check finds
+the second kind before the instance runs.
 _Avoid_: Incident, dead instance
 
 **Deployment**:
@@ -101,8 +102,14 @@ _Avoid_: Release, upload
 
 **Process version**:
 The number of one deployed process among the deployments of its process, counted from 1. A version never changes, and
-an instance stays on the version it was started from.
+an instance stays on the version it was started from. The store also gives every version an id of its own, unique
+across processes, by which an instance names it.
 _Avoid_: Revision
+
+**Origin**:
+Where a place or a transition of a deployed process comes from: its name in the net and the node, source file and line
+of the model it was translated from. A deployed process keeps the origin of every place and transition.
+_Avoid_: Source map, debug info
 
 **Guard**:
 A condition of a transition over the instance data, evaluated outside the net core. A transition of a deployed process
@@ -208,7 +215,7 @@ into inbox places, and at its end the completion, each written in the same trans
 _Avoid_: Event log, history
 
 **Model store**:
-An in-memory implementation of the store interface, written independently of the embedded store and used as the oracle in differential and crash tests.
+An in-memory implementation of the store interface, written independently of the embedded store on top of the reference stepper, and used as the oracle in differential and crash tests.
 _Avoid_: Mock, fake
 
 **Durability profile**:
@@ -225,6 +232,39 @@ _Avoid_: Persistence layer
 The executable form of the execution of a deployed process: a pure function from a state and a step to the next state.
 It is the oracle for the model store and the basis of the model check.
 _Avoid_: Interpreter, simulator
+
+**Model check**:
+The exploration of every run of a deployed process, with the answers of effects, timers and messages as moves of the
+environment, that decides the properties of a model. It is a pure function from a deployed process and a configuration
+to a report, and it is called by the compiler's command-line tool and by the engine, not fixed in a deployment. It is
+not the Quint and TLA+ model of the protocol, which checks the shell and is part of the CI stages.
+_Avoid_: Verification (alone, ambiguous with the proofs of the net core), validation, simulation
+
+**Soundness**:
+The correctness a model is checked for: from every reachable state completion stays reachable, no place holds more than
+one token, and no transition is dead. After the soundness of workflow nets (van der Aalst), adapted to the execution of
+a deployed process. A model that is not sound has defined behaviour: the instance stays stuck.
+_Avoid_: Correctness (alone), validity
+
+**Property**:
+A named evaluation on the explored graph of the model check, with a verdict (holds, violated, unknown, not checked), a
+maturity (stable or experimental) and a cost class. The properties are `P-COMPLETE`, `P-SAFE` and `P-LIVE`.
+_Avoid_: Rule, invariant
+
+**Policy**:
+What the caller of the model check does with the verdict of a property: `enforce` rejects the model unless the
+property holds, `warn` accepts it and reports, `skip` does not check the property.
+_Avoid_: Mode, level
+
+**Counterexample**:
+A shortest run from the creation of an instance to a finding of the model check, a list of steps with node ids,
+replayed through the reference stepper before it is reported.
+_Avoid_: Trace (alone), error path
+
+**Environment move**:
+A step of the explored system that the process does not take itself: the answer of an effect, the expiry of a timer, the
+arrival of a message. The model check lets every possible one happen, in every order.
+_Avoid_: Event (alone), input
 
 **Driver**:
 The part of the shell that connects its state machine to the world: it carries out the commands of the machine (reads, writes for the store thread, notices) and reports their outcomes to it as events. The first driver uses threads and channels of the standard library.

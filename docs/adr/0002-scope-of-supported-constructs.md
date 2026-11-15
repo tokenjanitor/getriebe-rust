@@ -31,6 +31,11 @@ Milestone, interleaved routing and critical section have no BPMN construct and a
 ## Consequences
 
 - Scope cancel is the only reset of places that transitions feed. Soundness of models that use it is checked per model
-  over the state space and is not decided in general. Besides it, a firing may only withdraw inbox places (NET-010),
-  which takes back timers and effects that are no longer awaited.
-- Multi-instance with a run-time count is unbounded; it is checked with a bound or an abstraction of the count.
+  over the state space and is not decided in general. The model check exists before scope cancel does
+  ([ADR 0011](0011-model-check-by-explicit-state-exploration.md)): it explores the reference stepper, so scope cancel
+  becomes checkable by entering the stepper as a step, together with its flaws in the catalogue. The check is available,
+  not enforced: the semantics of a model that is not sound is defined (the instance stays stuck and visible), and
+  whether a deployment requires soundness is the policy of the caller. Besides it, a firing may only withdraw inbox
+  places (NET-010), which takes back timers and effects that are no longer awaited.
+- Multi-instance with a run-time count is unbounded; it is checked with a bound or an abstraction of the count, which
+  enters the model check with its step in the stepper.

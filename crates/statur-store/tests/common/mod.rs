@@ -9,8 +9,9 @@ use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
 use statur_store::{
-    Accepted, Answer, Attempt, Commit, Data, DataSchema, EffectSpec, EntryKind, EntryState,
-    FireArgs, GroupStore, Instance, InstanceId, OutboxEntry, OutboxId, Reader, Record, Reply,
+    Accepted, Answer, Attempt, Bundle, Commit, Data, DataSchema, Deployed, Deployment,
+    DeploymentId, EffectSpec, EntryKind, EntryState, FireArgs, GroupStore, Instance, InstanceId,
+    OutboxEntry, OutboxId, Process, ProcessId, ProcessVersion, Reader, Record, Reply, Source,
     Store, StoreError, StoreHandle, Type, Value, Write,
 };
 use std::path::{Path, PathBuf};
@@ -187,35 +188,45 @@ impl<S> Gate<S> {
 }
 
 impl<S: Store> Store for Gate<S> {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        self.pass(1, |s| s.deploy(bundle))
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        self.inner.processes()
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.inner.process(id)
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        self.inner.sources(id)
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
-        self.pass(1, |s| s.create(net, counts, start))
+        self.pass(1, |s| s.create(process, start, data))
     }
 
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         self.inner.instances()
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        self.inner.load(net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        self.inner.load(id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         self.inner.journal(id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
-        self.pass(1, |s| s.fire(net, schema, id, fire))
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
+        self.pass(1, |s| s.fire(id, fire))
     }
 
     fn lease(
@@ -227,14 +238,8 @@ impl<S: Store> Store for Gate<S> {
         self.pass(1, |s| s.lease(entry, attempt, now))
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
-        self.pass(1, |s| s.answer(net, schema, entry, answer))
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        self.pass(1, |s| s.answer(entry, answer))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
@@ -280,6 +285,7 @@ pub fn hold_first() -> (
 /// interface, as `format!("{v:?}")` gives it.
 pub fn reply_text(r: Result<Reply, StoreError>) -> Result<String, StoreError> {
     r.map(|reply| match reply {
+        Reply::Deployed(deployment) => format!("{deployment:?}"),
         Reply::Created(id) => format!("{id:?}"),
         Reply::Fired(commit) => format!("{commit:?}"),
         Reply::Leased(entry) => format!("{entry:?}"),
@@ -289,33 +295,17 @@ pub fn reply_text(r: Result<Reply, StoreError>) -> Result<String, StoreError> {
 
 // ---- A client of the store thread ----
 
-/// The store interface on a store thread and a reader, for the instances of one net: writes go through the thread and
-/// wait for their reply, reads go through the reader and see every write that has replied. Once the thread has
-/// stopped after a commit error, every call fails with `Stopped`, as with the store itself.
-///
-/// The store thread takes nets shared, and a net cannot be copied, so a client holds the one net it serves; every call
-/// must pass that very net.
+/// The store interface on a store thread and a reader: writes go through the thread and wait for their reply, reads
+/// go through the reader and see every write that has replied. Once the thread has stopped after a commit error, every
+/// call fails with `Stopped`, as with the store itself.
 pub struct Client {
     handle: StoreHandle,
     reader: Reader,
-    net: Arc<Net>,
 }
 
 impl Client {
-    pub fn new(handle: StoreHandle, reader: Reader, net: Arc<Net>) -> Client {
-        Client {
-            handle,
-            reader,
-            net,
-        }
-    }
-
-    fn shared(&self, net: &Net) -> Arc<Net> {
-        assert!(
-            std::ptr::eq(net, &*self.net),
-            "a client serves only the net it was made with"
-        );
-        Arc::clone(&self.net)
+    pub fn new(handle: StoreHandle, reader: Reader) -> Client {
+        Client { handle, reader }
     }
 
     fn running(&self) -> Result<(), StoreError> {
@@ -338,17 +328,40 @@ fn mismatch(reply: Reply) -> ! {
 }
 
 impl Store for Client {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        match self.call(Write::Deploy {
+            bundle: Arc::new(bundle.clone()),
+        })? {
+            Reply::Deployed(d) => Ok(d),
+            other => mismatch(other),
+        }
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        self.running()?;
+        self.reader.processes()
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.running()?;
+        self.reader.process(id)
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        self.running()?;
+        self.reader.sources(id)
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
-        let net = self.shared(net);
         match self.call(Write::Create {
-            net,
-            counts: counts.to_vec(),
+            process,
             start,
+            data: data.clone(),
         })? {
             Reply::Created(id) => Ok(id),
             other => mismatch(other),
@@ -360,9 +373,9 @@ impl Store for Client {
         self.reader.instances()
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
         self.running()?;
-        self.reader.load(net, id)
+        self.reader.load(id)
     }
 
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
@@ -370,17 +383,8 @@ impl Store for Client {
         self.reader.journal(id)
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
-        let net = self.shared(net);
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
         match self.call(Write::Fire {
-            net,
-            schema: Arc::new(schema.clone()),
             id,
             fire: fire.clone(),
         })? {
@@ -405,20 +409,8 @@ impl Store for Client {
         }
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
-        let net = self.shared(net);
-        match self.call(Write::Answer {
-            net,
-            schema: Arc::new(schema.clone()),
-            entry,
-            answer,
-        })? {
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
+        match self.call(Write::Answer { entry, answer })? {
             Reply::Accepted(accepted) => Ok(accepted),
             other => mismatch(other),
         }
@@ -433,6 +425,33 @@ impl Store for Client {
         self.running()?;
         self.reader.open_entries()
     }
+}
+
+// ---- Deployments ----
+
+/// Deploys `net` with the initial counts `counts` and `description` as a new version of the process `test`; the id of
+/// that version. Tests that create instances with other counts deploy a version per counts.
+pub fn deploy<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    counts: &[usize],
+    description: &Description,
+) -> ProcessId {
+    let process = Process::from_net("test", net, counts, description.clone());
+    store.deploy(&Bundle::of(vec![process])).unwrap().processes[0].id
+}
+
+/// Deploys `net` with `counts` and `description` (see [`deploy`]) and creates an instance of it at `start` without
+/// start data.
+pub fn create<S: Store + ?Sized>(
+    store: &mut S,
+    net: &Net,
+    counts: &[usize],
+    description: &Description,
+    start: Timestamp,
+) -> Result<InstanceId, StoreError> {
+    let process = deploy(store, net, counts, description);
+    store.create(process, start, &Data::new())
 }
 
 // ---- A net with an effect and a timer ----
@@ -623,14 +642,8 @@ pub fn plan(id: InstanceId) -> (u32, bool) {
 /// The policy also tries the writes the store must refuse: an answer before the first lease, a lease of a stale
 /// attempt, the answer of a stale attempt, a failure before the last attempt, a result with values its request does
 /// not declare or of the wrong type, and a duplicate answer.
-pub fn step<S: Store + ?Sized>(
-    store: &mut S,
-    net: &Net,
-    id: InstanceId,
-) -> Result<bool, StoreError> {
-    let description = effects_description();
-    let schema = &description.schema;
-    if driver::fire_next(store, net, &description, id)?.is_some() {
+pub fn step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
+    if driver::fire_next(store, id)?.is_some() {
         return Ok(true);
     }
     let Some(entry) = store
@@ -640,10 +653,10 @@ pub fn step<S: Store + ?Sized>(
     else {
         return Ok(false);
     };
-    let start = store.load(net, id)?.marking.start_time();
+    let start = store.load(id)?.marking.start_time();
     match entry.kind {
         EntryKind::Timer { .. } => {
-            store.answer(net, schema, entry.id, Answer::Timer)?;
+            store.answer(entry.id, Answer::Timer)?;
         }
         EntryKind::Effect(effect) => {
             let (attempts, succeeds) = plan(id);
@@ -654,18 +667,16 @@ pub fn step<S: Store + ?Sized>(
                 values: result_values(id),
             };
             if a == 0 {
-                refused(store.answer(net, schema, entry.id, result(0, start)));
+                refused(store.answer(entry.id, result(0, start)));
             } else {
                 refused(store.lease(entry.id, a - 1, start));
-                refused(store.answer(net, schema, entry.id, result(a - 1, start)));
+                refused(store.answer(entry.id, result(a - 1, start)));
                 // Values that fail the check are dropped like a stale result.
                 for values in [
                     data(&[("count", Value::Int(7))]),
                     data(&[("ok", Value::Int(1))]),
                 ] {
                     refused(store.answer(
-                        net,
-                        schema,
                         entry.id,
                         Answer::Result {
                             attempt: a,
@@ -679,8 +690,6 @@ pub fn step<S: Store + ?Sized>(
                 if a > 0 {
                     // The attempt is current but not the last one.
                     refused(store.answer(
-                        net,
-                        schema,
                         entry.id,
                         Answer::Failure {
                             attempt: a,
@@ -696,8 +705,6 @@ pub fn step<S: Store + ?Sized>(
                 result(a, time)
             } else {
                 refused(store.answer(
-                    net,
-                    schema,
                     entry.id,
                     Answer::Failure {
                         attempt: a - 1,
@@ -706,8 +713,8 @@ pub fn step<S: Store + ?Sized>(
                 ));
                 Answer::Failure { attempt: a, time }
             };
-            store.answer(net, schema, entry.id, answer.clone())?;
-            refused(store.answer(net, schema, entry.id, answer));
+            store.answer(entry.id, answer.clone())?;
+            refused(store.answer(entry.id, answer));
         }
     }
     Ok(true)

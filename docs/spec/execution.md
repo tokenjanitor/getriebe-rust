@@ -39,8 +39,8 @@ The workflow layer has no semantics of its own beyond this system: a process mod
   and no message id. If that state is already complete, the creation completes it (FIRE-008).
 
 The order of steps is free within these rules: a run of an instance is any sequence of steps that are possible one
-after another. The scheduler of the shell picks one run (CONC-003, CONC-004); the model check of a process (planned)
-explores all of them, with the answer and message steps as moves of the environment.
+after another. The scheduler of the shell picks one run (CONC-003, CONC-004); the model check of a process explores
+all of them.
 
 ## Reference stepper
 
@@ -48,5 +48,19 @@ The system is also written as a pure function: given a deployed process, a state
 its transition and binding, an answer, or a message, each with the time and values it carries), it returns the next
 state or the reason why the step is not possible. It has no store, no clock and no crash. It is the oracle for the model
 store and through it for the differential tests of the embedded store and the shell, and the basis of the model check.
-It lives with the description of a deployed process in `statur-store` and is listed as evidence for the ids above once
-it exists.
+It is the module `exec` of `statur-store`, next to the description of a deployed process. The model store keeps its
+instances as states of the stepper and runs its writes that change an instance as steps of it, and the consistency
+check of a stored instance replays the journal through it. The stepper has no clock: it takes a failure or a timer
+token whenever its entry is open, and when they may come is the business of the effect worker and the timer service
+(CONC-008, TIME-001).
+
+## Model check
+
+The model check ([soundness.md](soundness.md)) explores this system for one deployed process, from the creation of an
+instance. The firing steps are moves of the process itself; the answer steps and message steps are moves of the
+environment, which the check lets happen in every order. It keeps of a state what decides which steps are possible and
+what ends the instance (the marking, the control variables and the open outbox entries) and leaves out ids, timestamps
+and all other data. It asks, for the abstract system, whether completion (EXEC-007) stays reachable from every
+reachable state, whether a place ever holds more than one token, and whether every transition fires. The reference
+stepper above carries out each step of an exploration and replays the shortest run to a finding before it is
+reported.

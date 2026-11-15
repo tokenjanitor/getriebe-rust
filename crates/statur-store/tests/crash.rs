@@ -12,17 +12,22 @@
 //! several worker threads at once, each with instances of its own, so that the kills also hit full groups. That child
 //! logs `group` before a full group runs and `committed` after its commit returned, so the parent can count the kills
 //! that land while one is in flight.
+//!
+//! `crash_child_deploy` stores deployments of large bundles one after another; the parent checks that every
+//! deployment is there completely or not at all (STORE-013).
 
 #![cfg(unix)]
 
 mod common;
 
 use common::{Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, step};
-use statur_core::net::Net;
-use statur_store::driver;
+use statur_core::net::{Net, Request, Transition};
+use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::expr::{self, Assignment};
 use statur_store::{
-    Config, EntryState, Instance, InstanceId, ModelStore, OutboxEntry, Profile, Record,
-    SqliteStore, Store, StoreThread,
+    Bundle, Config, Data, DataSchema, EffectSpec, EntryState, InboxKind, Instance, InstanceId,
+    ModelStore, OutboxEntry, Process, ProcessId, Profile, Record, Source, SqliteStore, Store,
+    StoreThread, Type,
 };
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -59,8 +64,8 @@ fn ack(log: &Mutex<File>, line: &str) {
 }
 
 /// Carries instance `id` to its end, logging every step.
-fn drive<S: Store>(store: &mut S, net: &Net, id: InstanceId, log: &Mutex<File>) {
-    while step(store, net, id).unwrap() {
+fn drive<S: Store>(store: &mut S, id: InstanceId, log: &Mutex<File>) {
+    while step(store, id).unwrap() {
         ack(log, &format!("step {id}"));
     }
 }
@@ -78,9 +83,23 @@ fn child() -> Option<(PathBuf, Mutex<File>)> {
     Some((Path::new(&dir).join("statur.db"), Mutex::new(log)))
 }
 
+/// The process version of the effects net, deployed by the first child; a kill during that deployment leaves none, and
+/// the next child deploys it again (STORE-013).
+fn effects_process<S: Store + ?Sized>(store: &mut S) -> ProcessId {
+    if let Some(v) = store.processes().unwrap().first() {
+        return v.id;
+    }
+    common::deploy(
+        store,
+        &ending_effects_net(),
+        &COUNTS,
+        &effects_description(),
+    )
+}
+
 /// Creates instance `next` and logs its first step; fails if the store issues another id.
-fn create_next<S: Store>(store: &mut S, net: &Net, next: InstanceId, log: &Mutex<File>) {
-    let id = store.create(net, &COUNTS, start_of(next)).unwrap();
+fn create_next<S: Store>(store: &mut S, process: ProcessId, next: InstanceId, log: &Mutex<File>) {
+    let id = store.create(process, start_of(next), &Data::new()).unwrap();
     assert_eq!(id, next);
     ack(log, &format!("step {id}"));
 }
@@ -93,13 +112,12 @@ fn crash_child() {
     let Some((db, log)) = child() else {
         return;
     };
-    let net = ending_effects_net();
     let mut store = SqliteStore::open(&db, Profile::Durable).unwrap();
-    recover(&mut store, &net, &log);
+    let process = recover(&mut store, &log);
     for _ in 0..INSTANCES {
         let next = store.instances().unwrap().last().map_or(1, |l| l + 1);
-        create_next(&mut store, &net, next, &log);
-        drive(&mut store, &net, next, &log);
+        create_next(&mut store, process, next, &log);
+        drive(&mut store, next, &log);
     }
 }
 
@@ -113,7 +131,6 @@ fn crash_child_thread() {
     let Some((db, log)) = child() else {
         return;
     };
-    let net = Arc::new(ending_effects_net());
     let log = Arc::new(log);
     let store = SqliteStore::open(&db, Profile::Durable).unwrap();
     let reader = store.reader().unwrap();
@@ -135,35 +152,36 @@ fn crash_child_thread() {
         ..Config::default()
     };
     let thread = StoreThread::spawn(store, config).unwrap();
-    let mut client = Client::new(thread.handle(), reader.another().unwrap(), Arc::clone(&net));
-    recover(&mut client, &net, &log);
+    let mut client = Client::new(thread.handle(), reader.another().unwrap());
+    let process = recover(&mut client, &log);
     let next = Mutex::new(client.instances().unwrap().last().map_or(1, |l| l + 1));
     std::thread::scope(|s| {
         for _ in 0..WORKERS {
-            let mut client =
-                Client::new(thread.handle(), reader.another().unwrap(), Arc::clone(&net));
-            let (net, next, log) = (&net, &next, &log);
+            let mut client = Client::new(thread.handle(), reader.another().unwrap());
+            let (next, log) = (&next, &log);
             s.spawn(move || {
                 for _ in 0..INSTANCES / WORKERS {
                     let id = {
                         let mut next = next.lock().unwrap();
-                        create_next(&mut client, net, *next, log);
+                        create_next(&mut client, process, *next, log);
                         *next += 1;
                         *next - 1
                     };
-                    drive(&mut client, net, id, log);
+                    drive(&mut client, id, log);
                 }
             });
         }
     });
 }
 
-/// Recovery: check every instance, then carry every instance to its end, logging every step.
-fn recover<S: Store>(store: &mut S, net: &Net, log: &Mutex<File>) {
+/// Recovery: check every instance, then carry every instance to its end, logging every step. Returns the process
+/// version of the effects net, which it deploys if no child has done so.
+fn recover<S: Store>(store: &mut S, log: &Mutex<File>) -> ProcessId {
     ack(log, "recovering");
+    let process = effects_process(store);
     let ids = store.instances().unwrap();
     for &id in &ids {
-        driver::check(store, net, &effects_description(), id).unwrap();
+        driver::check(store, id).unwrap();
     }
     // FIRE-006: the outbox scan names the instances with open entries; the others may still have enabled
     // transitions, so every instance is driven, those of the scan first.
@@ -180,9 +198,10 @@ fn recover<S: Store>(store: &mut S, net: &Net, log: &Mutex<File>) {
             .collect::<Vec<_>>(),
     );
     for id in order {
-        drive(store, net, id, log);
+        drive(store, id, log);
     }
     ack(log, "recovered");
+    process
 }
 
 /// What the logs of the children acknowledged: per instance the number of acknowledged steps.
@@ -258,9 +277,9 @@ fn logged(path: &Path, line: &str) -> bool {
 /// What the store holds of one instance: the instance with its data, its journal and its outbox entries.
 type State = (Instance, Vec<Record>, Vec<OutboxEntry>);
 
-fn state<S: Store + ?Sized>(store: &mut S, net: &Net, id: InstanceId) -> State {
+fn state<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> State {
     (
-        store.load(net, id).unwrap(),
+        store.load(id).unwrap(),
         store.journal(id).unwrap(),
         store.outbox(id).unwrap(),
     )
@@ -268,15 +287,18 @@ fn state<S: Store + ?Sized>(store: &mut S, net: &Net, id: InstanceId) -> State {
 
 /// The states of instance `id` in the model store: after 1 step (the creation), 2 steps, and so on to its end.
 fn model_states(id: InstanceId) -> Vec<State> {
-    let net = ending_effects_net();
     let mut model = ModelStore::new();
+    let process = effects_process(&mut model);
     for _ in 1..id {
-        model.create(&net, &COUNTS, 0).unwrap();
+        model.create(process, 0, &Data::new()).unwrap();
     }
-    assert_eq!(model.create(&net, &COUNTS, start_of(id)).unwrap(), id);
-    let mut states = vec![state(&mut model, &net, id)];
-    while step(&mut model, &net, id).unwrap() {
-        states.push(state(&mut model, &net, id));
+    assert_eq!(
+        model.create(process, start_of(id), &Data::new()).unwrap(),
+        id
+    );
+    let mut states = vec![state(&mut model, id)];
+    while step(&mut model, id).unwrap() {
+        states.push(state(&mut model, id));
     }
     states
 }
@@ -386,7 +408,6 @@ impl Run {
     ///
     /// Then the stored steps count as acknowledged: the next child continues from them.
     fn check(&mut self, crashes: usize) {
-        let net = ending_effects_net();
         let mut store = SqliteStore::open(&self.scratch.db(), Profile::Durable).unwrap();
         let ids = store.instances().unwrap();
         for id in self.acked.steps.keys() {
@@ -395,8 +416,8 @@ impl Run {
         let mut unacked = 0;
         let mut open = Vec::new();
         for &id in &ids {
-            driver::check(&mut store, &net, &effects_description(), id).unwrap();
-            let stored = state(&mut store, &net, id);
+            driver::check(&mut store, id).unwrap();
+            let stored = state(&mut store, id);
             open.extend(
                 stored
                     .2
@@ -573,6 +594,258 @@ fn recovered_state_equals_the_model_after_many_kills_of_the_store_thread() {
         true,
         100,
         50,
+        true,
+    );
+}
+
+// ---- Deployments ----
+
+/// The process names of every bundle of `crash_child_deploy`.
+const NAMES: [&str; 3] = ["alpha", "beta", "gamma"];
+
+/// Bundle number `k` of `crash_child_deploy`: three processes whose nets, descriptions and sources depend on `k`, with
+/// a large source, so that a deployment writes many pages and a kill can land inside it.
+fn bundle(k: u64) -> Bundle {
+    let processes = NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            // A chain of `n` places; the last transition requests an effect and a timer and moves on with them.
+            let n = 20 + ((k as usize + i) % 7);
+            let places = n + 4;
+            let (result, failure, timer, message) = (n, n + 1, n + 2, n + 3);
+            let arc = |pairs: &[usize]| {
+                let mut v = vec![0; places];
+                for &p in pairs {
+                    v[p] += 1;
+                }
+                v
+            };
+            let mut transitions: Vec<Transition> = (0..n - 1)
+                .map(|p| Transition {
+                    pre: arc(&[p]),
+                    post: arc(&[p + 1]),
+                    requests: vec![],
+                    withdraw: vec![],
+                })
+                .collect();
+            transitions.push(Transition {
+                pre: arc(&[n - 1]),
+                post: arc(&[0]),
+                requests: vec![
+                    Request::Effect { result, failure },
+                    Request::Timer {
+                        place: timer,
+                        duration: 1000 * k,
+                    },
+                ],
+                withdraw: vec![message],
+            });
+            let net = Net::new(places, vec![result, failure, timer, message], transitions).unwrap();
+            let schema = DataSchema::new([
+                (
+                    "count".to_string(),
+                    statur_store::Variable::range(0, k as i64 + 10).control(),
+                ),
+                (
+                    "state".to_string(),
+                    statur_store::Variable::values(["a", "b", name]),
+                ),
+                ("note".to_string(), Type::Text.into()),
+                ("blob".to_string(), Type::Bytes.into()),
+            ]);
+            let mut specs: Vec<TransitionSpec> = (0..n)
+                .map(|t| TransitionSpec {
+                    guard: (t % 3 == 0).then(|| expr::lt(expr::var("count"), expr::int(t as i64))),
+                    data: vec![
+                        Assignment::set("note", expr::text(&format!("{name} {k} {t} \"quoted\""))),
+                        Assignment::copy("state", "state"),
+                    ],
+                    ..Default::default()
+                })
+                .collect();
+            specs[n - 1].effects = vec![EffectSpec {
+                handler: format!("{name}-{k}"),
+                attempt_limit: 1 + (k % 4) as u32,
+                lease_duration: 500 + k,
+                inputs: common::names(&["count", "note"]),
+                results: common::names(&["blob", "state"]),
+            }];
+            specs[n - 1].data.push(Assignment::unset("blob"));
+            let description = Description {
+                schema,
+                transitions: specs,
+            };
+            let mut counts = vec![0; places];
+            counts[0] = 1;
+            let mut process = Process::from_net(name, &net, &counts, description);
+            process.inbox.insert(
+                message,
+                InboxKind::Message {
+                    name: "reminder".to_string(),
+                    writes: common::names(&["note"]),
+                },
+            );
+            process.source = "main.statur".to_string();
+            for (j, o) in process
+                .places
+                .iter_mut()
+                .chain(&mut process.transitions)
+                .enumerate()
+            {
+                o.name = format!("{name}.{}", o.name);
+                o.file = if j % 2 == 0 {
+                    "main.statur"
+                } else {
+                    "lib.statur"
+                }
+                .to_string();
+                o.line = 1 + j as u32;
+            }
+            process
+        })
+        .collect();
+    Bundle {
+        sources: vec![
+            Source {
+                path: "main.statur".to_string(),
+                text: format!("process main {k}\n").repeat(4000),
+            },
+            Source {
+                path: "lib.statur".to_string(),
+                text: format!("process lib {k}\n"),
+            },
+        ],
+        processes,
+    }
+}
+
+/// The child: deploys bundle 1, 2, ... one after another, after the deployments it finds, and logs `deploying k`
+/// before and `deployed k` after deployment `k` was acknowledged.
+#[test]
+#[ignore = "child process of the crash tests"]
+fn crash_child_deploy() {
+    let Some((db, log)) = child() else {
+        return;
+    };
+    let mut store = SqliteStore::open(&db, Profile::Durable).unwrap();
+    let mut k = store.processes().unwrap().len() as u64 / NAMES.len() as u64;
+    for _ in 0..INSTANCES {
+        k += 1;
+        ack(&log, &format!("deploying {k}"));
+        let deployment = store.deploy(&bundle(k)).unwrap();
+        assert_eq!(deployment.id, k);
+        ack(&log, &format!("deployed {k}"));
+    }
+}
+
+/// The last deployment the log at `path` acknowledged, and whether the kill landed inside a deployment.
+fn read_deploy_log(path: &Path) -> (u64, bool) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let complete = match text.rfind('\n') {
+        Some(end) => &text[..end],
+        None => "",
+    };
+    let (mut acked, mut inside) = (0, false);
+    for line in complete.lines() {
+        match line.split(' ').collect::<Vec<_>>().as_slice() {
+            ["deploying", _] => inside = true,
+            ["deployed", k] => {
+                acked = k.parse().unwrap();
+                inside = false;
+            }
+            _ => panic!("log {}: unexpected line {line:?}", path.display()),
+        }
+    }
+    (acked, inside)
+}
+
+/// `kills` kills of `crash_child_deploy` at random points; after each, the store holds every acknowledged deployment
+/// and at most the one in flight besides, each completely: all its process versions, with the processes and sources
+/// of its bundle, as they were deployed. With `must_cover`, some kill must have landed inside a deployment.
+fn crash_deploy(test: &str, kills: usize, must_cover: bool) {
+    let mut run = Run::new(test, "crash_child_deploy", 1);
+    let (mut acked, mut inside_kills) = (0, 0);
+    for _ in 0..kills {
+        let mut child = run.spawn();
+        let path = run.log_path();
+        let start = Instant::now();
+        // At least one deployment of its own first, so that every child adds one, then a random point inside or after
+        // the next.
+        let wait = acked + 2 + run.rng.below(2);
+        while !logged(&path, &format!("deploying {wait}")) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("the child ended before deploying: {status}");
+            }
+            assert!(start.elapsed() < PATIENCE, "the child did not deploy");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ms = run.rng.below(40);
+        std::thread::sleep(Duration::from_millis(ms));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (logged_k, inside) = read_deploy_log(&path);
+        inside_kills += usize::from(inside);
+        let mut store = SqliteStore::open(&run.scratch.db(), Profile::Durable).unwrap();
+        let versions = store.processes().unwrap();
+        let stored = versions.len() as u64 / NAMES.len() as u64;
+        assert_eq!(
+            versions.len() as u64,
+            stored * NAMES.len() as u64,
+            "a partial deployment"
+        );
+        assert!(
+            logged_k.max(acked) <= stored && stored <= logged_k.max(acked) + 1,
+            "{stored} deployments stored, {logged_k} acknowledged"
+        );
+        for (i, v) in versions.iter().enumerate() {
+            let k = i as u64 / NAMES.len() as u64 + 1;
+            let n = i % NAMES.len();
+            assert_eq!(
+                (v.id, v.name.as_str(), v.version, v.deployment),
+                (i as u64 + 1, NAMES[n], k, k)
+            );
+            let expected = bundle(k);
+            assert_eq!(store.process(v.id).unwrap().process, expected.processes[n]);
+            if n == 0 {
+                let mut sources = expected.sources.clone();
+                sources.sort_by(|a, b| a.path.cmp(&b.path));
+                assert_eq!(store.sources(k).unwrap(), sources);
+            }
+        }
+        acked = stored;
+    }
+    eprintln!(
+        "{test}: {acked} deployments after {kills} kills, {inside_kills} kills inside a deployment"
+    );
+    assert!(
+        acked >= kills as u64,
+        "the children stored only {acked} deployments"
+    );
+    if must_cover {
+        assert!(inside_kills > 0, "no kill landed inside a deployment");
+    }
+}
+
+// STORE-013, TRANS-002, STORE-001, STORE-002: after a SIGKILL at a random point of a series of deployments, every
+// acknowledged deployment is there, and a deployment in flight is there completely or not at all: all process versions
+// of its bundle with their nets, descriptions, names and sources, or none of them. A short run inside the gates.
+#[test]
+fn a_deployment_is_stored_completely_or_not_at_all_after_kills() {
+    crash_deploy(
+        "a_deployment_is_stored_completely_or_not_at_all_after_kills",
+        4,
+        false,
+    );
+}
+
+// The same with many kills, outside the gates; some land inside a deployment.
+#[test]
+#[ignore = "slow: many kills"]
+fn a_deployment_is_stored_completely_or_not_at_all_after_many_kills() {
+    crash_deploy(
+        "a_deployment_is_stored_completely_or_not_at_all_after_many_kills",
+        60,
         true,
     );
 }
