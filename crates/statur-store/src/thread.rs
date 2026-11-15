@@ -1,7 +1,7 @@
 //! The store thread (ADR 0006): it owns the only writing connection, takes every write from a bounded queue, and
 //! replies to a write only after the transaction that contains it has committed (STORE-004). The writes are those of
-//! the store interface: the creation of an instance, a firing, a lease and an answer (a result, a failure or a timer
-//! token).
+//! the store interface: a deployment, the creation of an instance, a firing, a lease and an answer (a result, a
+//! failure or a timer token).
 //!
 //! With group commit, the thread takes the writes that wait in the queue when it starts a transaction, up to a
 //! limit, and runs them in that one transaction, each under its own savepoint, so that one sync commits them all.
@@ -17,36 +17,34 @@
 //! The thread uses threads and channels of the standard library (ADR 0007). Reads do not go through it: a
 //! [`Reader`](crate::Reader) is a reading connection for scans and tools.
 
-use crate::data::DataSchema;
+use crate::data::Data;
+use crate::deploy::{Bundle, Deployment, ProcessId};
 use crate::model::ModelStore;
 use crate::store::{
     Accepted, Answer, Attempt, Commit, FireArgs, InstanceId, OutboxEntry, OutboxId, Store,
     StoreError,
 };
-use statur_core::net::{Net, Timestamp};
+use statur_core::net::Timestamp;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
-/// A write of the store interface, as a value that can travel to the store thread. The nets and schemas are shared,
-/// so that a write does not copy them.
+/// A write of the store interface, as a value that can travel to the store thread. A bundle is shared, so that a
+/// write does not copy it.
 #[derive(Clone, Debug)]
 pub enum Write {
+    /// `Store::deploy`.
+    Deploy { bundle: Arc<Bundle> },
     /// `Store::create`.
     Create {
-        net: Arc<Net>,
-        counts: Vec<usize>,
+        process: ProcessId,
         start: Timestamp,
+        data: Data,
     },
     /// `Store::fire`.
-    Fire {
-        net: Arc<Net>,
-        schema: Arc<DataSchema>,
-        id: InstanceId,
-        fire: FireArgs,
-    },
+    Fire { id: InstanceId, fire: FireArgs },
     /// `Store::lease`.
     Lease {
         entry: OutboxId,
@@ -54,17 +52,13 @@ pub enum Write {
         now: Timestamp,
     },
     /// `Store::answer`.
-    Answer {
-        net: Arc<Net>,
-        schema: Arc<DataSchema>,
-        entry: OutboxId,
-        answer: Answer,
-    },
+    Answer { entry: OutboxId, answer: Answer },
 }
 
 /// The reply to an accepted write, of the kind of the write.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Deployed(Deployment),
     Created(InstanceId),
     Fired(Commit),
     Leased(OutboxEntry),
@@ -74,28 +68,21 @@ pub enum Reply {
 /// Runs `write` on `store` as the call of the store interface it stands for.
 pub fn apply<S: Store + ?Sized>(store: &mut S, write: &Write) -> Result<Reply, StoreError> {
     match write {
-        Write::Create { net, counts, start } => {
-            store.create(net, counts, *start).map(Reply::Created)
-        }
-        Write::Fire {
-            net,
-            schema,
-            id,
-            fire,
-        } => store.fire(net, schema, *id, fire).map(Reply::Fired),
+        Write::Deploy { bundle } => store.deploy(bundle).map(Reply::Deployed),
+        Write::Create {
+            process,
+            start,
+            data,
+        } => store.create(*process, *start, data).map(Reply::Created),
+        Write::Fire { id, fire } => store.fire(*id, fire).map(Reply::Fired),
         Write::Lease {
             entry,
             attempt,
             now,
         } => store.lease(*entry, *attempt, *now).map(Reply::Leased),
-        Write::Answer {
-            net,
-            schema,
-            entry,
-            answer,
-        } => store
-            .answer(net, schema, *entry, answer.clone())
-            .map(Reply::Accepted),
+        Write::Answer { entry, answer } => {
+            store.answer(*entry, answer.clone()).map(Reply::Accepted)
+        }
     }
 }
 

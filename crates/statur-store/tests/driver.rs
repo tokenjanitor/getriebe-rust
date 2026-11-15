@@ -36,31 +36,28 @@ fn a_stale_version_is_rejected() {
     let scratch = Scratch::new("stale_version");
     let net = example::net();
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let id = store.create(&net, &example::initial_counts(), 0).unwrap();
-    let seen = store.load(&net, id).unwrap();
+    let id = common::create(
+        &mut store,
+        &net,
+        &example::initial_counts(),
+        &Description::default(),
+        0,
+    )
+    .unwrap();
+    let seen = store.load(id).unwrap();
     let b = seen.marking.lowest_binding(&net, SPLIT).unwrap();
     store
-        .fire(
-            &net,
-            &DataSchema::default(),
-            id,
-            &fire_args(seen.version, SPLIT, b.clone()),
-        )
+        .fire(id, &fire_args(seen.version, SPLIT, b.clone()))
         .unwrap();
-    let before = store.load(&net, id).unwrap();
-    match store.fire(
-        &net,
-        &DataSchema::default(),
-        id,
-        &fire_args(seen.version, SPLIT, b),
-    ) {
+    let before = store.load(id).unwrap();
+    match store.fire(id, &fire_args(seen.version, SPLIT, b)) {
         Err(StoreError::Stale {
             expected: 0,
             actual: 1,
         }) => {}
         other => panic!("expected a stale version, got {other:?}"),
     }
-    assert_eq!(store.load(&net, id).unwrap(), before);
+    assert_eq!(store.load(id).unwrap(), before);
     assert_eq!(store.journal(id).unwrap().len(), 1);
 }
 
@@ -94,7 +91,14 @@ fn ids_above_the_stored_range_are_rejected() {
     let net = example::net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        store.create(&net, &example::initial_counts(), 0).unwrap()
+        common::create(
+            &mut store,
+            &net,
+            &example::initial_counts(),
+            &Description::default(),
+            0,
+        )
+        .unwrap()
     };
     // Move the instance to the end of the id range behind the store's back.
     let max = i64::MAX;
@@ -107,14 +111,14 @@ fn ids_above_the_stored_range_are_rejected() {
     drop(raw);
 
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let before = store.load(&net, id).unwrap();
+    let before = store.load(id).unwrap();
     assert_eq!(before.marking.next_id(), max as u64);
     let b = before.marking.lowest_binding(&net, SPLIT).unwrap();
     assert!(matches!(
-        store.fire(&net, &DataSchema::default(), id, &fire_args(0, SPLIT, b)),
+        store.fire(id, &fire_args(0, SPLIT, b)),
         Err(StoreError::OutOfRange)
     ));
-    assert_eq!(store.load(&net, id).unwrap(), before);
+    assert_eq!(store.load(id).unwrap(), before);
     assert!(store.journal(id).unwrap().is_empty());
 }
 
@@ -125,7 +129,14 @@ fn corrupt_data_are_reported() {
     let net = example::net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        store.create(&net, &example::initial_counts(), 0).unwrap()
+        common::create(
+            &mut store,
+            &net,
+            &example::initial_counts(),
+            &Description::default(),
+            0,
+        )
+        .unwrap()
     };
     let raw = rusqlite::Connection::open(scratch.db()).unwrap();
     raw.execute_batch(&format!(
@@ -134,9 +145,7 @@ fn corrupt_data_are_reported() {
     .unwrap();
     drop(raw);
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    assert!(matches!(store.load(&net, id), Err(StoreError::Corrupt(_))));
-    let other = statur_core::net::Net::new(2, vec![], vec![]).unwrap();
-    assert!(matches!(store.load(&other, id), Err(StoreError::WrongNet)));
+    assert!(matches!(store.load(id), Err(StoreError::Corrupt(_))));
 }
 
 /// The id of entry `index` that the first firing of instance `id` created.
@@ -156,12 +165,15 @@ fn a_firing_stores_its_outbox_entries() {
     let net = effects_net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-        let id = store
-            .create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 50)
-            .unwrap();
-        let commit = driver::fire_next(&mut store, &net, &effects_description(), id)
-            .unwrap()
-            .unwrap();
+        let id = common::create(
+            &mut store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            50,
+        )
+        .unwrap();
+        let commit = driver::fire_next(&mut store, id).unwrap().unwrap();
         assert_eq!(commit.version, 1);
         assert_eq!(
             commit
@@ -197,18 +209,25 @@ fn a_firing_stores_its_outbox_entries() {
         }
     );
     // A firing with the wrong effect specs fails and changes nothing.
-    let id2 = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+    let id2 = common::create(
+        &mut store,
+        &net,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &effects_description(),
+        0,
+    )
+    .unwrap();
     let b = store
-        .load(&net, id2)
+        .load(id2)
         .unwrap()
         .marking
         .lowest_binding(&net, 0)
         .unwrap();
     assert!(matches!(
-        store.fire(&net, &effects_schema(), id2, &fire_args(0, 0, b)),
+        store.fire(id2, &fire_args(0, 0, b)),
         Err(StoreError::WrongEffects)
     ));
-    assert_eq!(store.load(&net, id2).unwrap().version, 0);
+    assert_eq!(store.load(id2).unwrap().version, 0);
     assert!(store.outbox(id2).unwrap().is_empty());
 }
 
@@ -219,9 +238,16 @@ fn a_lease_changes_only_its_entry() {
     let scratch = Scratch::new("lease_only_entry");
     let net = effects_net();
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-    driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
-    let before = store.load(&net, id).unwrap();
+    let id = common::create(
+        &mut store,
+        &net,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &effects_description(),
+        0,
+    )
+    .unwrap();
+    driver::fire_next(&mut store, id).unwrap();
+    let before = store.load(id).unwrap();
     let journal = store.journal(id).unwrap();
     let leased = store.lease(first(id, 0), 0, 700).unwrap();
     match &leased.kind {
@@ -229,7 +255,7 @@ fn a_lease_changes_only_its_entry() {
         other => panic!("expected an effect, got {other:?}"),
     }
     assert_eq!(store.outbox(id).unwrap()[0], leased);
-    assert_eq!(store.load(&net, id).unwrap(), before);
+    assert_eq!(store.load(id).unwrap(), before);
     assert_eq!(store.journal(id).unwrap(), journal);
     // A second issuer that read attempt 0 cannot lease the same attempt.
     assert!(matches!(
@@ -266,31 +292,34 @@ fn an_answer_writes_its_token_and_closes_its_entry() {
     let scratch = Scratch::new("answer_closes");
     let net = effects_net();
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 5).unwrap();
-    driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+    let id = common::create(
+        &mut store,
+        &net,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &effects_description(),
+        5,
+    )
+    .unwrap();
+    driver::fire_next(&mut store, id).unwrap();
     store.lease(first(id, 0), 0, 700).unwrap();
     store.lease(first(id, 0), 1, 900).unwrap();
-    let before = store.load(&net, id).unwrap();
+    let before = store.load(id).unwrap();
     for stale in [0, 1, 3] {
         assert!(matches!(
             store.answer(
-                &net,
-                &effects_schema(),
                 first(id, 0),
                 Answer::Result {
                     attempt: stale,
                     time: 1,
                     values: Data::new(),
-                }
+                },
             ),
             Err(StoreError::StaleAttempt { .. })
         ));
     }
-    assert_eq!(store.load(&net, id).unwrap(), before);
+    assert_eq!(store.load(id).unwrap(), before);
     let accepted = store
         .answer(
-            &net,
-            &effects_schema(),
             first(id, 0),
             Answer::Result {
                 attempt: 2,
@@ -305,7 +334,7 @@ fn an_answer_writes_its_token_and_closes_its_entry() {
         store.outbox(id).unwrap()[0].state,
         EntryState::Closed(Outcome::Result)
     );
-    let instance = store.load(&net, id).unwrap();
+    let instance = store.load(id).unwrap();
     assert_eq!(instance.answers, vec![(accepted.token.id, first(id, 0))]);
     assert_eq!(
         store.journal(id).unwrap().last(),
@@ -319,28 +348,24 @@ fn an_answer_writes_its_token_and_closes_its_entry() {
     // A duplicate is dropped.
     assert!(matches!(
         store.answer(
-            &net,
-            &effects_schema(),
             first(id, 0),
             Answer::Result {
                 attempt: 2,
                 time: 334,
                 values: Data::new(),
-            }
+            },
         ),
         Err(StoreError::EntryClosed(_))
     ));
-    assert_eq!(store.load(&net, id).unwrap(), instance);
+    assert_eq!(store.load(id).unwrap(), instance);
     // The timer token carries the deadline, not a clock time.
-    let timer = store
-        .answer(&net, &effects_schema(), first(id, 1), Answer::Timer)
-        .unwrap();
+    let timer = store.answer(first(id, 1), Answer::Timer).unwrap();
     assert_eq!(
         (timer.token.place, timer.token.time),
         (TIMER, 5 + TIMER_DURATION)
     );
     assert_eq!(timer.version, 3);
-    driver::check(&mut store, &net, &effects_description(), id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // CONC-008, FIRE-011: the failure token enters the failure place only after the last attempt.
@@ -349,22 +374,27 @@ fn a_failure_needs_the_last_attempt() {
     let scratch = Scratch::new("failure_last");
     let net = effects_net();
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-    driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+    let id = common::create(
+        &mut store,
+        &net,
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &effects_description(),
+        0,
+    )
+    .unwrap();
+    driver::fire_next(&mut store, id).unwrap();
     let failure = |attempt| Answer::Failure { attempt, time: 9 };
     assert!(matches!(
-        store.answer(&net, &effects_schema(), first(id, 0), failure(0)),
+        store.answer(first(id, 0), failure(0)),
         Err(StoreError::NoAttempt(_))
     ));
     store.lease(first(id, 0), 0, 700).unwrap();
     assert!(matches!(
-        store.answer(&net, &effects_schema(), first(id, 0), failure(1)),
+        store.answer(first(id, 0), failure(1)),
         Err(StoreError::AttemptLimit(_))
     ));
     store.lease(first(id, 0), 1, 900).unwrap();
-    let accepted = store
-        .answer(&net, &effects_schema(), first(id, 0), failure(2))
-        .unwrap();
+    let accepted = store.answer(first(id, 0), failure(2)).unwrap();
     assert_eq!(accepted.token.place, FAILURE);
     assert_eq!(
         store.outbox(id).unwrap()[0].state,
@@ -381,25 +411,30 @@ fn the_effects_net_runs_to_its_end_durably() {
     let net = effects_net();
     let counts = [1, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut model = ModelStore::new();
+    let p = common::deploy(&mut model, &net, &counts, &effects_description());
     {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
+        assert_eq!(
+            common::deploy(&mut store, &net, &counts, &effects_description()),
+            p
+        );
         for _ in 0..3 {
-            let id = store.create(&net, &counts, 0).unwrap();
-            assert_eq!(model.create(&net, &counts, 0).unwrap(), id);
-            while step(&mut store, &net, id).unwrap() {
-                assert!(step(&mut model, &net, id).unwrap());
+            let id = store.create(p, 0, &Data::new()).unwrap();
+            assert_eq!(model.create(p, 0, &Data::new()).unwrap(), id);
+            while step(&mut store, id).unwrap() {
+                assert!(step(&mut model, id).unwrap());
             }
-            assert!(!step(&mut model, &net, id).unwrap());
+            assert!(!step(&mut model, id).unwrap());
         }
     }
     let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
     assert!(store.open_entries().unwrap().is_empty());
     let mut outcomes = Vec::new();
     for id in store.instances().unwrap() {
-        let instance = driver::check(&mut store, &net, &effects_description(), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert_eq!(instance.marking.token_slice().len(), 1);
         assert_eq!(instance.marking.token_slice()[0].place, DONE);
-        assert_eq!(instance, model.load(&net, id).unwrap());
+        assert_eq!(instance, model.load(id).unwrap());
         assert_eq!(store.journal(id).unwrap(), model.journal(id).unwrap());
         assert_eq!(store.outbox(id).unwrap(), model.outbox(id).unwrap());
         outcomes.push(store.outbox(id).unwrap()[0].state);
@@ -431,48 +466,55 @@ fn check_reports_an_outbox_that_does_not_fit_the_journal() {
         let scratch = Scratch::new("check_outbox");
         {
             let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-            let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-            driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+            let id = common::create(
+                &mut store,
+                &net,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+                &effects_description(),
+                0,
+            )
+            .unwrap();
+            driver::fire_next(&mut store, id).unwrap();
             store.lease(first(id, 0), 0, 0).unwrap();
             let result = Answer::Result {
                 attempt: 1,
                 time: 3,
                 values: result_values(id),
             };
-            store
-                .answer(&net, &effects_schema(), first(id, 0), result)
-                .unwrap();
-            driver::check(&mut store, &net, &effects_description(), id).unwrap();
+            store.answer(first(id, 0), result).unwrap();
+            driver::check(&mut store, id).unwrap();
         }
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
         raw.execute_batch(corruption).unwrap();
         drop(raw);
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         assert!(
-            matches!(
-                driver::check(&mut store, &net, &effects_description(), 1),
-                Err(StoreError::Corrupt(_))
-            ),
+            matches!(driver::check(&mut store, 1), Err(StoreError::Corrupt(_))),
             "{corruption}"
         );
     }
 }
 
-// STORE-003, DATA-002: a firing checks in the order the store interface promises: the version before the net, the
-// effect specs before the range of their lease durations, and the writes last. Both stores agree.
+// STORE-003, DATA-002: a firing checks in the order the store interface promises: the version first, the effect specs
+// before the range of their lease durations, and the writes last. Both stores agree.
 #[test]
 fn a_firing_checks_in_the_promised_order() {
     let scratch = Scratch::new("fire_order");
     let net = effects_net();
-    let schema = effects_schema();
-    let other = statur_core::net::Net::new(3, vec![], vec![]).unwrap();
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
     for store in stores {
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+        let id = common::create(
+            store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            0,
+        )
+        .unwrap();
         let binding = store
-            .load(&net, id)
+            .load(id)
             .unwrap()
             .marking
             .lowest_binding(&net, 0)
@@ -494,44 +536,30 @@ fn a_firing_checks_in_the_promised_order() {
         };
         let above = i64::MAX as u64 + 1;
         assert!(matches!(
-            store.fire(&other, &schema, id, &fire(1, vec![], &bad)),
+            store.fire(id, &fire(1, vec![], &bad)),
             Err(StoreError::Stale { .. })
-        ));
-        assert!(matches!(
-            store.fire(&other, &schema, id, &fire(0, vec![], &bad)),
-            Err(StoreError::WrongNet)
         ));
         for wrong in [spec(0, above, "count"), spec(1, above, "missing")] {
             assert!(matches!(
-                store.fire(&net, &schema, id, &fire(0, vec![wrong], &bad)),
+                store.fire(id, &fire(0, vec![wrong], &bad)),
                 Err(StoreError::WrongEffects)
             ));
         }
         assert!(matches!(
-            store.fire(
-                &net,
-                &schema,
-                id,
-                &fire(0, vec![spec(1, above, "count")], &bad)
-            ),
+            store.fire(id, &fire(0, vec![spec(1, above, "count")], &bad),),
             Err(StoreError::OutOfRange)
         ));
-        match store.fire(&net, &schema, id, &fire(0, vec![spec(1, 5, "count")], &bad)) {
+        match store.fire(id, &fire(0, vec![spec(1, 5, "count")], &bad)) {
             Err(StoreError::Data(DataError::WrongType(name))) => assert_eq!(name, "count"),
             other => panic!("expected a wrong type, got {other:?}"),
         }
-        assert_eq!(store.load(&net, id).unwrap().version, 0);
-        assert!(store.load(&net, id).unwrap().data.is_empty());
+        assert_eq!(store.load(id).unwrap().version, 0);
+        assert!(store.load(id).unwrap().data.is_empty());
         let good = data(&[("count", Value::Int(1))]);
         store
-            .fire(
-                &net,
-                &schema,
-                id,
-                &fire(0, vec![spec(1, 5, "count")], &good),
-            )
+            .fire(id, &fire(0, vec![spec(1, 5, "count")], &good))
             .unwrap();
-        assert_eq!(store.load(&net, id).unwrap().data, good);
+        assert_eq!(store.load(id).unwrap().data, good);
     }
 }
 
@@ -552,14 +580,21 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
     let net = effects_net();
     let id = {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+        let id = common::create(
+            &mut store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            0,
+        )
+        .unwrap();
         // A new instance has no data: every variable is unset.
-        assert!(store.load(&net, id).unwrap().data.is_empty());
-        driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+        assert!(store.load(id).unwrap().data.is_empty());
+        driver::fire_next(&mut store, id).unwrap();
         id
     };
     let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-    assert_eq!(store.load(&net, id).unwrap().data, requested());
+    assert_eq!(store.load(id).unwrap().data, requested());
     match &store.journal(id).unwrap()[0] {
         Record::Fire { writes, .. } => assert_eq!(writes, &sets(&requested())),
         other => panic!("expected a firing, got {other:?}"),
@@ -594,7 +629,7 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
         }
     }
     assert_eq!(inputs(&mut store), copied);
-    driver::check(&mut store, &net, &effects_description(), id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // DATA-001: every kind of value comes back as it was written, at the edges of its range: booleans, the smallest and
@@ -626,38 +661,39 @@ fn values_come_back_as_written() {
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
+    let spec = EffectSpec {
+        handler: "work".to_string(),
+        attempt_limit: 1,
+        lease_duration: 5,
+        inputs: schema.variables.keys().cloned().collect(),
+        results: names(&[]),
+    };
+    let description = Description {
+        schema: schema.clone(),
+        transitions: vec![TransitionSpec {
+            effects: vec![spec.clone()],
+            ..TransitionSpec::default()
+        }],
+    };
     for store in stores {
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
+        let id =
+            common::create(store, &net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], &description, 0).unwrap();
         let binding = store
-            .load(&net, id)
+            .load(id)
             .unwrap()
             .marking
             .lowest_binding(&net, 0)
             .unwrap();
-        let spec = EffectSpec {
-            handler: "work".to_string(),
-            attempt_limit: 1,
-            lease_duration: 5,
-            inputs: schema.variables.keys().cloned().collect(),
-            results: names(&[]),
-        };
-        let description = Description {
-            schema: schema.clone(),
-            transitions: vec![TransitionSpec {
-                effects: vec![spec.clone()],
-                ..TransitionSpec::default()
-            }],
-        };
         let fire = FireArgs {
             version: 0,
             transition: 0,
             binding,
-            effects: vec![spec],
+            effects: vec![spec.clone()],
             writes: sets(&values),
         };
-        store.fire(&net, &schema, id, &fire).unwrap();
-        assert_eq!(store.load(&net, id).unwrap().data, values);
-        driver::check_stored(store, &net, &description, id).unwrap();
+        store.fire(id, &fire).unwrap();
+        assert_eq!(store.load(id).unwrap().data, values);
+        driver::check_stored(store, id).unwrap();
         match &store.outbox(id).unwrap()[0].kind {
             EntryKind::Effect(e) => assert_eq!(
                 e.inputs,
@@ -671,7 +707,7 @@ fn values_come_back_as_written() {
     }
     drop(sqlite);
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-    assert_eq!(sqlite.load(&net, 1).unwrap().data, values);
+    assert_eq!(sqlite.load(1).unwrap().data, values);
 }
 
 // DATA-002: a write passes the check only if its name is declared, its value has the declared type and fits the limit
@@ -743,11 +779,15 @@ fn writes_are_checked() {
     let mut sqlite = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
+    let description = Description {
+        schema: schema.clone(),
+        transitions: vec![],
+    };
     for store in stores {
-        let id = store.create(&net, &[1], 0).unwrap();
+        let id = common::create(store, &net, &[1], &description, 0).unwrap();
         let mut expected = Data::new();
         for (writes, error) in &cases {
-            let before = store.load(&net, id).unwrap();
+            let before = store.load(id).unwrap();
             let fire = FireArgs {
                 version: before.version,
                 transition: 0,
@@ -755,38 +795,17 @@ fn writes_are_checked() {
                 effects: vec![],
                 writes: sets(writes),
             };
-            match (store.fire(&net, &schema, id, &fire), error) {
+            match (store.fire(id, &fire), error) {
                 (Err(StoreError::Data(e)), Some(error)) => {
                     assert_eq!(&e, error);
-                    assert_eq!(store.load(&net, id).unwrap(), before);
+                    assert_eq!(store.load(id).unwrap(), before);
                 }
                 (Ok(_), None) => expected.extend(writes.clone()),
                 (other, _) => panic!("{writes:?}: expected {error:?}, got {other:?}"),
             }
-            assert_eq!(store.load(&net, id).unwrap().data, expected);
-            let description = Description {
-                schema: schema.clone(),
-                transitions: vec![],
-            };
-            driver::check_stored(store, &net, &description, id).unwrap();
+            assert_eq!(store.load(id).unwrap().data, expected);
+            driver::check_stored(store, id).unwrap();
         }
-        // An empty write is not held to the limit of the instance, which the caller lowered after the fact.
-        let tight = DataSchema {
-            limits: Limits {
-                value: 4,
-                instance: 1,
-            },
-            ..schema.clone()
-        };
-        let before = store.load(&net, id).unwrap();
-        let fire = FireArgs {
-            version: before.version,
-            transition: 0,
-            binding: before.marking.lowest_binding(&net, 0).unwrap(),
-            effects: vec![],
-            writes: Writes::new(),
-        };
-        store.fire(&net, &tight, id, &fire).unwrap();
     }
 }
 
@@ -817,15 +836,22 @@ fn a_result_writes_its_values() {
     let mut model = ModelStore::new();
     let stores: [&mut dyn Store; 2] = [&mut sqlite, &mut model];
     for store in stores {
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-        driver::fire_next(store, &net, &effects_description(), id).unwrap();
+        let id = common::create(
+            store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            0,
+        )
+        .unwrap();
+        driver::fire_next(store, id).unwrap();
         store.lease(first(id, 0), 0, 0).unwrap();
         let result = |values: Data| Answer::Result {
             attempt: 1,
             time: 7,
             values,
         };
-        let before = store.load(&net, id).unwrap();
+        let before = store.load(id).unwrap();
         let large = Value::Bytes(vec![0; schema.limits.value + 1]);
         for (values, error) in [
             // `count` is declared, but not a result variable of the request.
@@ -846,21 +872,19 @@ fn a_result_writes_its_values() {
                 DataError::TooLarge("reply".to_string()),
             ),
         ] {
-            match store.answer(&net, &schema, first(id, 0), result(values)) {
+            match store.answer(first(id, 0), result(values)) {
                 Err(StoreError::Data(e)) => assert_eq!(e, error),
                 other => panic!("expected {error:?}, got {other:?}"),
             }
-            assert_eq!(store.load(&net, id).unwrap(), before);
+            assert_eq!(store.load(id).unwrap(), before);
             assert_eq!(store.outbox(id).unwrap()[0].state, EntryState::Open);
         }
         // A result may leave some of its result variables unset.
         let values = data(&[("reply", Value::Bytes(vec![1, 2, 3]))]);
-        let accepted = store
-            .answer(&net, &schema, first(id, 0), result(values.clone()))
-            .unwrap();
+        let accepted = store.answer(first(id, 0), result(values.clone())).unwrap();
         let mut expected = requested();
         expected.extend(values.clone());
-        assert_eq!(store.load(&net, id).unwrap().data, expected);
+        assert_eq!(store.load(id).unwrap().data, expected);
         assert_eq!(
             store.journal(id).unwrap()[accepted.version as usize - 1],
             Record::Inbox {
@@ -871,31 +895,34 @@ fn a_result_writes_its_values() {
             }
         );
         // The firing that takes the result reads it: its data function copies the reply.
-        driver::fire_next(store, &net, &effects_description(), id).unwrap();
+        driver::fire_next(store, id).unwrap();
         assert_eq!(
-            store.load(&net, id).unwrap().data.get("echo"),
+            store.load(id).unwrap().data.get("echo"),
             Some(&Value::Bytes(vec![1, 2, 3]))
         );
         // The timer token carries no values.
-        store
-            .answer(&net, &schema, first(id, 1), Answer::Timer)
-            .unwrap();
+        store.answer(first(id, 1), Answer::Timer).unwrap();
         match store.journal(id).unwrap().last() {
             Some(Record::Inbox { values, .. }) => assert!(values.is_empty()),
             other => panic!("expected an inbox record, got {other:?}"),
         }
-        driver::check(store, &net, &effects_description(), id).unwrap();
+        driver::check(store, id).unwrap();
 
         // A failure token carries no values either, and the result is gone with the last attempt.
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-        driver::fire_next(store, &net, &effects_description(), id).unwrap();
+        let id = common::create(
+            store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            0,
+        )
+        .unwrap();
+        driver::fire_next(store, id).unwrap();
         for attempt in 0..ATTEMPT_LIMIT {
             store.lease(first(id, 0), attempt, 0).unwrap();
         }
         store
             .answer(
-                &net,
-                &schema,
                 first(id, 0),
                 Answer::Failure {
                     attempt: ATTEMPT_LIMIT,
@@ -903,8 +930,8 @@ fn a_result_writes_its_values() {
                 },
             )
             .unwrap();
-        assert_eq!(store.load(&net, id).unwrap().data, requested());
-        driver::check(store, &net, &effects_description(), id).unwrap();
+        assert_eq!(store.load(id).unwrap().data, requested());
+        driver::check(store, id).unwrap();
     }
 }
 
@@ -933,8 +960,8 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         let scratch = Scratch::new("check_data");
         {
             let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-            let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-            driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+            let id = common::create(&mut store, &net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], &effects_description(), 0).unwrap();
+            driver::fire_next(&mut store, id).unwrap();
             store.lease(first(id, 0), 0, 0).unwrap();
             let result = Answer::Result {
                 attempt: 1,
@@ -942,12 +969,12 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
                 values: result_values(id),
             };
             store
-                .answer(&net, &effects_schema(), first(id, 0), result)
+                .answer(first(id, 0), result)
                 .unwrap();
             store
-                .answer(&net, &effects_schema(), first(id, 1), Answer::Timer)
+                .answer(first(id, 1), Answer::Timer)
                 .unwrap();
-            driver::check(&mut store, &net, &effects_description(), id).unwrap();
+            driver::check(&mut store, id).unwrap();
         }
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
         raw.execute_batch(corruption).unwrap();
@@ -955,7 +982,7 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         assert!(
             matches!(
-                driver::check(&mut store, &net, &effects_description(), 1),
+                driver::check(&mut store, 1),
                 Err(StoreError::Corrupt(_))
             ),
             "{corruption}"
@@ -971,8 +998,15 @@ fn corrupt_values_are_refused_or_reported() {
     let net = effects_net();
     {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        let id = store.create(&net, &[1, 0, 0, 0, 0, 0, 0, 0, 0], 0).unwrap();
-        driver::fire_next(&mut store, &net, &effects_description(), id).unwrap();
+        let id = common::create(
+            &mut store,
+            &net,
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &effects_description(),
+            0,
+        )
+        .unwrap();
+        driver::fire_next(&mut store, id).unwrap();
     }
     let raw = rusqlite::Connection::open(scratch.db()).unwrap();
     for refused in [

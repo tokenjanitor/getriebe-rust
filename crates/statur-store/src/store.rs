@@ -1,7 +1,11 @@
 //! The store interface: process instances with a version, their markings, their instance data, their journals and
 //! their outbox entries.
 
-use crate::data::{Data, DataError, DataSchema, Value, Writes};
+use crate::data::{Data, DataError, Value, Writes};
+use crate::deploy::{
+    Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion, Source,
+};
+use crate::driver::Description;
 use statur_core::net::{
     Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net,
     Timestamp, Token,
@@ -10,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// Identity of a process instance. The store issues ids from 1 in creation order.
 pub type InstanceId = u64;
@@ -30,9 +35,13 @@ pub const MAX_STORED: u64 = i64::MAX as u64;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Instance {
     pub id: InstanceId,
+    /// The process version the instance was created from (STORE-013); it runs on its net and description.
+    pub process: ProcessId,
     pub version: Version,
-    /// The initial counts per place; replay of the journal starts from them.
+    /// The initial counts per place, those of the process version; replay of the journal starts from them.
     pub counts: Vec<usize>,
+    /// The start data (DATA-007): the values the creation wrote. Replay starts from them.
+    pub start: Data,
     pub marking: Marking,
     /// For every token of the marking that was written into an inbox place, in token id order: its id and the outbox
     /// entry it answers.
@@ -225,13 +234,21 @@ impl Record {
     }
 }
 
-/// Whether an instance with marking `m` of `net` is complete (FIRE-008), given whether it has an open outbox entry: no
-/// token, no open entry and no enabled transition. Without a token, only a transition without input arcs can be
-/// enabled.
-pub fn is_complete(net: &Net, m: &Marking, open_entry: bool) -> bool {
+/// Whether an instance with marking `m` of `net` and instance data `data` is complete (FIRE-008, EXEC-007), given
+/// whether it has an open outbox entry: no token, no open entry and no enabled transition. Enabled is meant as EXEC-003
+/// says, with the guards and data functions of `description`; without a token, only a transition without input arcs
+/// can be enabled in the net.
+pub fn is_complete(
+    net: &Net,
+    description: &Description,
+    m: &Marking,
+    data: &Data,
+    open_entry: bool,
+) -> bool {
     m.token_slice().is_empty()
         && !open_entry
-        && (0..net.transition_count()).all(|t| !m.is_enabled(net, t))
+        && (0..net.transition_count())
+            .all(|t| !m.is_enabled(net, t) || crate::exec::evaluate(description, data, t).is_err())
 }
 
 /// What a firing names: the version it was computed on, the transition, the binding, one effect spec per effect
@@ -266,17 +283,18 @@ pub struct Accepted {
 
 /// The store interface, implemented by the SQLite store and by the model store.
 ///
-/// A store keeps no nets and no schemas; the caller passes the net and the data schema of an instance to every call
-/// that needs them, and it passes the same ones for every call on an instance. The store detects a net that does not
-/// fit (`WrongNet`), but not a different schema. Every write is atomic: it takes effect completely or not at all
-/// (STORE-001), and a write that fails changes nothing. The writes are `create`, `fire`, `lease` and `answer`; only
-/// `fire` and `answer` change instance data (DATA-003). Both stores check the conditions of a write in the order given
-/// here, so that they fail alike.
+/// A store keeps deployments (STORE-013): every process version with its net, its initial counts and its description,
+/// stored once and never changed. Every instance names the process version it was created from, and every write on it
+/// uses the net and the description of that version: the net for the net core, the schema to check instance data, and
+/// the guards and data functions to decide completion. Every write is atomic: it takes effect completely or not at
+/// all (STORE-001), and a write that fails changes nothing. The writes are `deploy`, `create`, `fire`, `lease` and
+/// `answer`; only `create`, `fire` and `answer` change instance data (DATA-003). Both stores check the conditions of a
+/// write in the order given here, so that they fail alike.
 ///
-/// A creation or a firing that leaves the instance complete (FIRE-008: no token, no open outbox entry, no enabled
-/// transition) completes it in the same transaction: it appends the completion record and increments the version once
-/// more (STORE-011). A complete instance accepts no write: a firing fails with `Completed`, and a lease or an answer
-/// with `EntryClosed`, since a complete instance has no open entry.
+/// A creation or a firing that leaves the instance complete (FIRE-008, EXEC-007: no token, no open outbox entry, no
+/// enabled transition, with the guards of the description) completes it in the same transaction: it appends the
+/// completion record and increments the version once more (STORE-011). A complete instance accepts no write: a firing
+/// fails with `Completed`, and a lease or an answer with `EntryClosed`, since a complete instance has no open entry.
 ///
 /// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
 /// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`), lies in the declared domain
@@ -285,23 +303,43 @@ pub struct Accepted {
 /// instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is a result variable of the
 /// request (`NotResult`).
 pub trait Store {
-    /// Creates a process instance that starts at `start`, with the initial marking of `counts` at version 0 and no
-    /// instance data (DATA-001). NET-005, NET-008. If the initial marking is complete, the instance is completed at
+    /// Stores the deployment of `bundle` in one transaction (STORE-013, TRANS-002): every process of the bundle becomes
+    /// a new process version, numbered one above the highest version of its name so far (from 1), with the next
+    /// process id; the deployment keeps the sources. Returns the deployment with its versions, in the order of the
+    /// processes of the bundle.
+    ///
+    /// Fails, in this order: `Bundle` if the bundle does not pass `Bundle::validate`; `OutOfRange` if the next id of a
+    /// deployment, a process version or a version of a name is above `MAX_STORED`.
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError>;
+
+    /// All process versions, in id order.
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError>;
+
+    /// The process version `id` with its compiled process, as it was deployed; `NoProcess` if there is none.
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError>;
+
+    /// The sources of deployment `id`, in path order; `NoDeployment` if there is none.
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError>;
+
+    /// Creates an instance of process version `process` that starts at `start` (EXEC-008, TRANS-002): the initial
+    /// marking of the version's counts at version 0 (NET-005, NET-008), and the start data `data` as its instance data
+    /// (DATA-007), kept with the instance for replay (DATA-004). If the instance is complete then, it is completed at
     /// version 1 (FIRE-008, STORE-011).
     ///
-    /// Fails, in this order: `WrongNet`; `IdsExhausted`; `OutOfRange` if the next id or `start` is above `MAX_STORED`.
+    /// Fails, in this order: `NoProcess`; `IdsExhausted`; `OutOfRange` if the next id or `start` is above
+    /// `MAX_STORED`; `Data` if the start data fail the check (DATA-002).
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError>;
 
     /// The ids of all process instances, in increasing order.
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError>;
 
     /// Loads instance `id` with its marking and its instance data.
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError>;
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError>;
 
     /// The journal of instance `id`, in order: record `i` (from 0) produced version `i + 1`.
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError>;
@@ -316,19 +354,16 @@ pub trait Store {
     /// version `version + 1`. If the instance is complete then, the same transaction completes it: the completion
     /// record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008, STORE-011).
     ///
-    /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
+    /// The writes and effect specs are the caller's: the store checks the writes against the schema, but it does not
+    /// evaluate the guard or the data function of the transition.
+    ///
+    /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
     /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, or a spec names a
-    /// variable that `schema` does not declare; `OutOfRange` if a deadline, a lease duration or the new version is
+    /// variable that the schema does not declare; `OutOfRange` if a deadline, a lease duration or the new version is
     /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002); `OutOfRange` if the version of the
     /// completion is above `MAX_STORED`.
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError>;
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError>;
 
     /// Writes the lease of the next attempt of the effect in entry `entry` (STORE-009): moves the entry from attempt
     /// `attempt` to `attempt + 1`, with the lease expiring at `now` plus the lease duration of the entry, if the entry
@@ -355,15 +390,9 @@ pub trait Store {
     /// Fails, in this order: `OutOfRange` if `time` is above `MAX_STORED`; `NoEntry`; `WrongKind` if the answer does
     /// not fit the kind of the entry; `EntryClosed` (a duplicate); `NoAttempt` if the effect has no lease yet;
     /// `StaleAttempt` if the attempt is not the current one; `AttemptLimit` for a failure before the last attempt;
-    /// `WrongNet`; `IdsExhausted` if the token needs an id above `Id::MAX`; `OutOfRange` if the new id or the new
-    /// version is above `MAX_STORED`; `Data` if the values of a result fail the check (FIRE-011, DATA-002).
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError>;
+    /// `IdsExhausted` if the token needs an id above `Id::MAX`; `OutOfRange` if the new id or the new version is above
+    /// `MAX_STORED`; `Data` if the values of a result fail the check (FIRE-011, DATA-002).
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError>;
 
     /// The outbox entries of instance `id`, open and closed, in id order.
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError>;
@@ -383,7 +412,14 @@ pub enum StoreError {
         expected: Version,
         actual: Version,
     },
-    /// The initial counts do not have the place count of the net, or the net does not fit the stored instance.
+    /// There is no process version with this id.
+    NoProcess(ProcessId),
+    /// There is no deployment with this id.
+    NoDeployment(DeploymentId),
+    /// The bundle of a deployment cannot be stored: the reason why it fails `Bundle::validate`. STORE-013
+    Bundle(String),
+    /// A stored outbox entry or token names a place that is not an inbox place of the instance's net, or tokens lie in
+    /// places the net lacks: the stored data do not fit the net of the process version.
     WrongNet,
     /// The transition does not exist, or the binding does not enable it. NET-003
     NotEnabled,
@@ -444,6 +480,9 @@ impl fmt::Display for StoreError {
                     "stale version: expected {expected}, the instance has {actual}"
                 )
             }
+            StoreError::NoProcess(id) => write!(f, "no process version {id}"),
+            StoreError::NoDeployment(id) => write!(f, "no deployment {id}"),
+            StoreError::Bundle(why) => write!(f, "the bundle cannot be deployed: {why}"),
             StoreError::WrongNet => write!(f, "the net does not fit"),
             StoreError::NotEnabled => write!(f, "the binding does not enable the transition"),
             StoreError::IdsExhausted => write!(f, "token ids exhausted"),

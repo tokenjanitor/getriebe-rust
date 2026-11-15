@@ -150,7 +150,7 @@ fn an_attempt_is_handed_out_after_its_lease_and_its_result_returns() {
         EntryState::Closed(Outcome::Result)
     );
     assert_eq!(inbox_records(&mut h, id), vec![(W_RESULT, entry)]);
-    let instance = driver::check(&mut h.store, &h.net, &h.description, id).unwrap();
+    let instance = driver::check(&mut h.store, id).unwrap();
     assert_eq!(
         instance.data.get("receipt"),
         Some(&Value::Text("r-1".into()))
@@ -245,7 +245,7 @@ fn a_zombie_handler_cannot_answer_for_a_later_attempt() {
 
     h.report(entry, 2, Report::Result(receipt("r-2")));
     h.run(100);
-    let instance = driver::check(&mut h.store, &h.net, &h.description, entry.instance).unwrap();
+    let instance = driver::check(&mut h.store, entry.instance).unwrap();
     assert_eq!(
         instance.data.get("receipt"),
         Some(&Value::Text("r-2".into()))
@@ -271,7 +271,7 @@ fn a_second_report_is_dropped() {
     h.report(entry, 1, Report::Result(receipt("late")));
     assert!(h.effects.is_empty());
     assert_eq!(dropped(&h), 2);
-    let instance = driver::check(&mut h.store, &h.net, &h.description, entry.instance).unwrap();
+    let instance = driver::check(&mut h.store, entry.instance).unwrap();
     assert_eq!(
         instance.data.get("receipt"),
         Some(&Value::Text("r-1".into()))
@@ -313,7 +313,7 @@ fn after_the_last_attempt_the_failure_token_enters() {
         inbox_records(&mut h, entry.instance),
         vec![(W_FAILURE, entry)]
     );
-    driver::check(&mut h.store, &h.net, &h.description, entry.instance).unwrap();
+    driver::check(&mut h.store, entry.instance).unwrap();
     let last = h.fired().last().map(|&(_, t, _)| t);
     assert_eq!(last, Some(3), "the failure is consumed");
     assert_eq!(h.completed(), vec![entry.instance]);

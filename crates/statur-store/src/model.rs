@@ -2,28 +2,33 @@
 //!
 //! It shares nothing with the SQLite store but the net core and the store interface: no SQL, no encoding, no
 //! transactions. It runs on the reference stepper (`exec`), which the SQLite store does not use: every instance is a
-//! state of the stepper, and every write that changes an instance is a step of it: a creation, a firing with the writes
-//! and effect specs of the caller, or an answer. What the model store adds is its own reading of the rest of the store
-//! contract: instance ids, versions and their check, leases and attempts, the journal, the inbox tokens' entries and
-//! the outbox scan. A write checks everything first and then replaces entries of its maps, or changes nothing, which
-//! makes atomicity and the version check evident.
-//!
-//! The store does not know guards and data functions; it passes the stepper a description with its schema only, so
-//! that a transition counts as enabled for the completion (FIRE-008) when the net enables it. The stepper agrees with
-//! that unless a transition without input arcs has a guard that does not hold or a data function that fails.
+//! state of the stepper, and every write that changes an instance is a step of it: a creation with its start data, a
+//! firing with the writes and effect specs of the caller, or an answer. The stepper gets the net and the full
+//! description of the instance's process version, so it decides completion with the guards and data functions
+//! (EXEC-003, EXEC-007). What the model store adds is its own reading of the rest of the store contract: deployments
+//! and process versions, instance ids, versions and their check, leases and attempts, the journal, the inbox tokens'
+//! entries and the outbox scan. A write checks everything first and then replaces entries of its maps, or changes
+//! nothing, which makes atomicity and the version check evident.
 
-use crate::data::{Data, DataSchema};
-use crate::driver::Description;
+use crate::data::Data;
+use crate::deploy::{
+    Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion, Source,
+};
 use crate::exec::{self, Kind, Reply, State};
 use crate::store::{
     Accepted, Answer, Attempt, Commit, Effect, EntryKind, EntryState, FireArgs, Instance,
     InstanceId, MAX_STORED, OutboxEntry, OutboxId, Record, Store, StoreError,
 };
-use statur_core::net::{Id, Marking, Net, Timestamp};
+use statur_core::net::{Id, Marking, Timestamp};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct ModelStore {
+    /// The sources of every deployment, in path order.
+    deployments: BTreeMap<DeploymentId, Vec<Source>>,
+    /// Every process version; ids are issued in increasing order from 1 and never reused.
+    processes: BTreeMap<ProcessId, Arc<Deployed>>,
     instances: BTreeMap<InstanceId, InstanceState>,
     /// The current attempt of every effect entry that has had a lease, with the expiry of that lease (STORE-009).
     leases: BTreeMap<OutboxId, (Attempt, Timestamp)>,
@@ -34,6 +39,8 @@ pub struct ModelStore {
 impl Default for ModelStore {
     fn default() -> ModelStore {
         ModelStore {
+            deployments: BTreeMap::new(),
+            processes: BTreeMap::new(),
             instances: BTreeMap::new(),
             leases: BTreeMap::new(),
             next_instance: 1,
@@ -43,21 +50,15 @@ impl Default for ModelStore {
 
 #[derive(Clone, Debug)]
 struct InstanceState {
+    /// The process version of the instance.
+    process: Arc<Deployed>,
     /// The state of the stepper; its position is the version.
     state: State,
-    counts: Vec<usize>,
+    /// The start data.
+    start: Data,
     journal: Vec<Record>,
     /// The entry each live inbox token answers.
     answers: BTreeMap<Id, OutboxId>,
-}
-
-/// The description a store can give the stepper: the schema of the instance data, no guards, no data functions and
-/// no effect specs (a firing names those itself).
-fn schema_only(schema: &DataSchema) -> Description {
-    Description {
-        schema: schema.clone(),
-        transitions: Vec::new(),
-    }
 }
 
 impl ModelStore {
@@ -116,18 +117,9 @@ impl ModelStore {
 }
 
 impl InstanceState {
-    /// Checks that `net` fits the instance: it has the place count of its initial counts.
-    fn check_net(&self, net: &Net) -> Result<(), StoreError> {
-        if self.counts.len() != net.places() {
-            return Err(StoreError::WrongNet);
-        }
-        Ok(())
-    }
-
-    fn marking(&self, net: &Net) -> Result<Marking, StoreError> {
-        self.check_net(net)?;
+    fn marking(&self) -> Result<Marking, StoreError> {
         self.state
-            .marking(net)
+            .marking(&self.process.net)
             .map_err(|_| StoreError::Corrupt("malformed marking".to_string()))
     }
 }
@@ -143,21 +135,76 @@ fn storable(v: u64) -> Result<u64, StoreError> {
 }
 
 impl Store for ModelStore {
+    fn deploy(&mut self, bundle: &Bundle) -> Result<Deployment, StoreError> {
+        bundle.validate().map_err(StoreError::Bundle)?;
+        let id = storable(self.deployments.len() as u64 + 1)?;
+        let mut versions = Vec::with_capacity(bundle.processes.len());
+        let mut added = BTreeMap::new();
+        for (i, process) in bundle.processes.iter().enumerate() {
+            let pid = storable(self.processes.len() as u64 + 1 + i as u64)?;
+            let latest = self
+                .processes
+                .values()
+                .filter(|d| d.version.name == process.name)
+                .map(|d| d.version.version)
+                .max()
+                .unwrap_or(0);
+            let version = ProcessVersion {
+                id: pid,
+                name: process.name.clone(),
+                version: storable(latest + 1)?,
+                deployment: id,
+            };
+            added.insert(
+                pid,
+                Arc::new(Deployed::new(version.clone(), process.clone())?),
+            );
+            versions.push(version);
+        }
+        let mut sources = bundle.sources.clone();
+        sources.sort_by(|a, b| a.path.cmp(&b.path));
+        self.deployments.insert(id, sources);
+        self.processes.extend(added);
+        Ok(Deployment {
+            id,
+            processes: versions,
+        })
+    }
+
+    fn processes(&mut self) -> Result<Vec<ProcessVersion>, StoreError> {
+        Ok(self.processes.values().map(|d| d.version.clone()).collect())
+    }
+
+    fn process(&mut self, id: ProcessId) -> Result<Arc<Deployed>, StoreError> {
+        self.processes
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NoProcess(id))
+    }
+
+    fn sources(&mut self, id: DeploymentId) -> Result<Vec<Source>, StoreError> {
+        self.deployments
+            .get(&id)
+            .cloned()
+            .ok_or(StoreError::NoDeployment(id))
+    }
+
     fn create(
         &mut self,
-        net: &Net,
-        counts: &[usize],
+        process: ProcessId,
         start: Timestamp,
+        data: &Data,
     ) -> Result<InstanceId, StoreError> {
+        let deployed = self.process(process)?;
         let id = self.next_instance;
         // FIRE-008, STORE-011: an instance that starts complete is completed by its creation.
         let state = State::create(
-            net,
-            &Description::default(),
+            &deployed.net,
+            deployed.description(),
             id,
-            counts,
+            &deployed.process.counts,
             start,
-            &Data::new(),
+            data,
         )?;
         let journal = if state.complete {
             vec![Record::Complete]
@@ -168,8 +215,9 @@ impl Store for ModelStore {
         self.instances.insert(
             id,
             InstanceState {
+                process: deployed,
+                start: state.data.clone(),
                 state,
-                counts: counts.to_vec(),
                 journal,
                 answers: BTreeMap::new(),
             },
@@ -181,13 +229,15 @@ impl Store for ModelStore {
         Ok(self.instances.keys().copied().collect())
     }
 
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
         let e = self.instance(id)?;
         Ok(Instance {
             id,
+            process: e.process.version.id,
             version: e.state.position,
-            counts: e.counts.clone(),
-            marking: e.marking(net)?,
+            counts: e.process.process.counts.clone(),
+            start: e.start.clone(),
+            marking: e.marking()?,
             answers: e.answers.iter().map(|(&k, &a)| (k, a)).collect(),
             data: e.state.data.clone(),
             completed: e.state.complete,
@@ -198,13 +248,7 @@ impl Store for ModelStore {
         Ok(self.instance(id)?.journal.clone())
     }
 
-    fn fire(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        id: InstanceId,
-        fire: &FireArgs,
-    ) -> Result<Commit, StoreError> {
+    fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError> {
         let e = self.instance(id)?;
         if e.state.complete {
             return Err(StoreError::Completed(id));
@@ -215,11 +259,10 @@ impl Store for ModelStore {
                 actual: e.state.position,
             });
         }
-        e.check_net(net)?;
         let mut state = e.state.clone();
         let fired = state.fire(
-            net,
-            &schema_only(schema),
+            &e.process.net,
+            e.process.description(),
             fire.transition,
             fire.binding.clone(),
             &fire.effects,
@@ -288,13 +331,7 @@ impl Store for ModelStore {
         Ok(self.outbox_entry(entry, current))
     }
 
-    fn answer(
-        &mut self,
-        net: &Net,
-        schema: &DataSchema,
-        entry: OutboxId,
-        answer: Answer,
-    ) -> Result<Accepted, StoreError> {
+    fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         let (attempt, reply) = match answer {
             Answer::Result {
                 attempt,
@@ -328,9 +365,8 @@ impl Store for ModelStore {
                 return Err(StoreError::AttemptLimit(entry));
             }
         }
-        e.check_net(net)?;
         let mut state = e.state.clone();
-        let answered = state.answer(net, &schema_only(schema), entry, &reply)?;
+        let answered = state.answer(&e.process.net, e.process.description(), entry, &reply)?;
         let e = self
             .instances
             .get_mut(&entry.instance)
@@ -373,6 +409,8 @@ impl Store for ModelStore {
 mod tests {
     use super::*;
     use crate::data::Writes;
+    use crate::deploy::Process;
+    use crate::driver::Description;
     use statur_core::example;
     use statur_core::net::Token;
 
@@ -381,7 +419,16 @@ mod tests {
     fn ids_above_the_stored_range_are_rejected() {
         let net = example::net();
         let mut store = ModelStore::new();
-        let id = store.create(&net, &example::initial_counts(), 0).unwrap();
+        let process = Process::from_net(
+            "example",
+            &net,
+            &example::initial_counts(),
+            Description::default(),
+        );
+        let deployment = store.deploy(&Bundle::of(vec![process])).unwrap();
+        let id = store
+            .create(deployment.processes[0].id, 0, &Data::new())
+            .unwrap();
         let e = &mut store.instances.get_mut(&id).unwrap().state;
         e.tokens = vec![Token {
             id: MAX_STORED - 1,
@@ -389,7 +436,7 @@ mod tests {
             time: 0,
         }];
         e.next = MAX_STORED;
-        let m = store.load(&net, id).unwrap().marking;
+        let m = store.load(id).unwrap().marking;
         let fire = FireArgs {
             version: 0,
             transition: 0,
@@ -397,10 +444,7 @@ mod tests {
             effects: vec![],
             writes: Writes::new(),
         };
-        assert!(matches!(
-            store.fire(&net, &DataSchema::default(), id, &fire),
-            Err(StoreError::OutOfRange)
-        ));
-        assert_eq!(store.load(&net, id).unwrap().version, 0);
+        assert!(matches!(store.fire(id, &fire), Err(StoreError::OutOfRange)));
+        assert_eq!(store.load(id).unwrap().version, 0);
     }
 }

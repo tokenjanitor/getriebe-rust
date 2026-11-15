@@ -151,7 +151,7 @@ fn fire<S: Store + ?Sized>(
     id: InstanceId,
     transition: usize,
 ) -> Result<statur_store::Commit, StoreError> {
-    let instance = store.load(net, id)?;
+    let instance = store.load(id)?;
     let binding = instance
         .marking
         .lowest_binding(net, transition)
@@ -165,7 +165,7 @@ fn fire<S: Store + ?Sized>(
         effects: description.effects(transition).to_vec(),
         writes: Default::default(),
     };
-    store.fire(net, &description.schema, id, &args)
+    store.fire(id, &args)
 }
 
 /// Runs `test` on the model store and on a SQLite store.
@@ -182,7 +182,7 @@ fn answered<S: Store + ?Sized>(
     net: &Net,
     d: &Description,
 ) -> (InstanceId, OutboxId) {
-    let id = store.create(net, &[1, 0, 0, 0], 5).unwrap();
+    let id = common::create(store, net, &[1, 0, 0, 0], d, 5).unwrap();
     let commit = fire(store, net, d, id, ASK).unwrap();
     assert!(
         !commit.completed,
@@ -192,8 +192,6 @@ fn answered<S: Store + ?Sized>(
     store.lease(entry, 0, 10).unwrap();
     store
         .answer(
-            net,
-            &d.schema,
             entry,
             Answer::Result {
                 attempt: 1,
@@ -202,7 +200,7 @@ fn answered<S: Store + ?Sized>(
             },
         )
         .unwrap();
-    assert!(!store.load(net, id).unwrap().completed);
+    assert!(!store.load(id).unwrap().completed);
     (id, entry)
 }
 
@@ -216,7 +214,7 @@ fn the_last_firing_completes_the_instance() {
         let (id, _) = answered(store, &net, &d);
         let commit = fire(store, &net, &d, id, OK).unwrap();
         assert_eq!((commit.version, commit.completed), (3, true));
-        let instance = driver::check(store, &net, &d, id).unwrap();
+        let instance = driver::check(store, id).unwrap();
         assert!(instance.completed);
         assert_eq!(instance.version, 4);
         assert!(instance.marking.token_slice().is_empty());
@@ -236,22 +234,20 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
     let (net, d) = (open_net(), open_description());
     both("open_entry_keeps", |store| {
         // `ask` consumes the only token and requests an effect.
-        let a = store.create(&net, &[1, 0, 0, 0], 0).unwrap();
+        let a = common::create(store, &net, &[1, 0, 0, 0], &d, 0).unwrap();
         // `ask` leaves the token in `LATER`, and `drop` consumes it while the effect is open.
-        let b = store.create(&net, &[1, 0, 0, 1], 0).unwrap();
+        let b = common::create(store, &net, &[1, 0, 0, 1], &d, 0).unwrap();
         let commit = fire(store, &net, &d, a, ASK).unwrap();
         assert!(!commit.completed && commit.entries.len() == 1);
         assert!(!fire(store, &net, &d, b, ASK).unwrap().completed);
         assert!(!fire(store, &net, &d, b, DROP_TRANSITION).unwrap().completed);
         for id in [a, b] {
-            let instance = driver::check(store, &net, &d, id).unwrap();
+            let instance = driver::check(store, id).unwrap();
             assert!(!instance.completed && instance.marking.token_slice().is_empty());
             let entry = store.outbox(id).unwrap()[0].id;
             store.lease(entry, 0, 10).unwrap();
             let accepted = store
                 .answer(
-                    &net,
-                    &d.schema,
                     entry,
                     Answer::Result {
                         attempt: 1,
@@ -260,21 +256,21 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
                     },
                 )
                 .unwrap();
-            assert!(!store.load(&net, id).unwrap().completed, "{accepted:?}");
+            assert!(!store.load(id).unwrap().completed, "{accepted:?}");
             assert!(
                 fire(store, &net, &d, id, TAKE_TRANSITION)
                     .unwrap()
                     .completed
             );
-            driver::check(store, &net, &d, id).unwrap();
+            driver::check(store, id).unwrap();
         }
     });
     let source = drain_net(true);
     both("enabled_keeps", |store| {
-        let id = store.create(&source, &[1], 0).unwrap();
+        let id = common::create(store, &source, &[1], &Description::default(), 0).unwrap();
         let commit = fire(store, &source, &Description::default(), id, 0).unwrap();
         assert!(!commit.completed);
-        let instance = driver::check(store, &source, &Description::default(), id).unwrap();
+        let instance = driver::check(store, id).unwrap();
         assert!(!instance.completed && instance.marking.token_slice().is_empty());
         // The source transition fires on, and the instance never completes.
         assert!(
@@ -285,7 +281,7 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
     });
     let drain = drain_net(false);
     both("drain_completes", |store| {
-        let id = store.create(&drain, &[2], 0).unwrap();
+        let id = common::create(store, &drain, &[2], &Description::default(), 0).unwrap();
         assert!(
             !fire(store, &drain, &Description::default(), id, 0)
                 .unwrap()
@@ -296,7 +292,7 @@ fn an_open_entry_or_an_enabled_transition_keeps_an_instance_from_completing() {
                 .unwrap()
                 .completed
         );
-        driver::check(store, &drain, &Description::default(), id).unwrap();
+        driver::check(store, id).unwrap();
     });
 }
 
@@ -307,13 +303,13 @@ fn an_instance_without_tokens_is_complete_from_its_creation() {
     let (net, d) = (ending_net(), ending_description());
     let source = drain_net(true);
     both("complete_at_creation", |store| {
-        let id = store.create(&net, &[0, 0, 0, 0], 7).unwrap();
-        let instance = driver::check(store, &net, &d, id).unwrap();
+        let id = common::create(store, &net, &[0, 0, 0, 0], &d, 7).unwrap();
+        let instance = driver::check(store, id).unwrap();
         assert!(instance.completed);
         assert_eq!(instance.version, 1);
         assert_eq!(store.journal(id).unwrap(), vec![Record::Complete]);
-        let other = store.create(&source, &[0], 7).unwrap();
-        let instance = driver::check(store, &source, &Description::default(), other).unwrap();
+        let other = common::create(store, &source, &[0], &Description::default(), 7).unwrap();
+        let instance = driver::check(store, other).unwrap();
         assert!(!instance.completed);
         assert_eq!(instance.version, 0);
     });
@@ -329,7 +325,7 @@ fn a_complete_instance_accepts_no_write() {
         let (id, entry) = answered(store, &net, &d);
         fire(store, &net, &d, id, OK).unwrap();
         let (instance, journal, outbox) = (
-            store.load(&net, id).unwrap(),
+            store.load(id).unwrap(),
             store.journal(id).unwrap(),
             store.outbox(id).unwrap(),
         );
@@ -344,7 +340,7 @@ fn a_complete_instance_accepts_no_write() {
                     effects: vec![],
                     writes: Default::default(),
                 };
-                match store.fire(&net, &d.schema, id, &args) {
+                match store.fire(id, &args) {
                     Err(StoreError::Completed(c)) => assert_eq!(c, id),
                     other => panic!("expected a complete instance, got {other:?}"),
                 }
@@ -367,15 +363,85 @@ fn a_complete_instance_accepts_no_write() {
             },
         ] {
             assert!(matches!(
-                store.answer(&net, &d.schema, entry, answer),
+                store.answer(entry, answer),
                 Err(StoreError::EntryClosed(e)) if e == entry
             ));
         }
-        assert_eq!(store.load(&net, id).unwrap(), instance);
+        assert_eq!(store.load(id).unwrap(), instance);
         assert_eq!(store.journal(id).unwrap(), journal);
         assert_eq!(store.outbox(id).unwrap(), outbox);
         assert!(store.open_entries().unwrap().is_empty());
     });
+}
+
+// FIRE-008, STORE-011, EXEC-003, EXEC-007: the stores decide completion with the guards and data functions of the
+// stored description. A transition without input arcs is enabled in the net in every marking; with a guard that does
+// not hold, a guard that cannot be evaluated or a data function that fails, it enables nothing, and the instance
+// completes. With a guard that holds, it keeps the instance from completing. The check of the instance agrees.
+#[test]
+fn completion_counts_the_guards_of_the_stored_description() {
+    use statur_store::driver::TransitionSpec;
+    use statur_store::expr::{self, Assignment};
+    use statur_store::{Type, Value};
+    let net = drain_net(true);
+    let schema = DataSchema::new([
+        ("x".to_string(), Type::Int),
+        ("flag".to_string(), Type::Bool),
+    ]);
+    let with = |guard: Option<expr::Expr>, data: Vec<Assignment>| Description {
+        schema: schema.clone(),
+        transitions: vec![
+            TransitionSpec::default(),
+            TransitionSpec {
+                guard,
+                data,
+                ..Default::default()
+            },
+        ],
+    };
+    let cases = [
+        ("false", with(Some(expr::boolean(false)), vec![]), true),
+        ("unset", with(Some(expr::var("flag")), vec![]), true),
+        (
+            "failing",
+            with(None, vec![Assignment::set("x", expr::var("x"))]),
+            true,
+        ),
+        (
+            "holds",
+            with(Some(expr::eq(expr::int(1), expr::int(1))), vec![]),
+            false,
+        ),
+    ];
+    for (name, d, completes) in cases {
+        both(&format!("guarded_completion_{name}"), |store| {
+            // At the creation, with the start token, and after the drain.
+            let empty = common::create(store, &net, &[0], &d, 0).unwrap();
+            assert_eq!(
+                driver::check(store, empty).unwrap().completed,
+                completes,
+                "{name}"
+            );
+            let id = common::create(store, &net, &[1], &d, 0).unwrap();
+            assert!(!store.load(id).unwrap().completed);
+            assert_eq!(
+                fire(store, &net, &d, id, 0).unwrap().completed,
+                completes,
+                "{name}"
+            );
+            let instance = driver::check(store, id).unwrap();
+            assert_eq!(instance.completed, completes, "{name}");
+            // A start value can make the guard hold: then the instance does not complete at its creation.
+            if name == "unset" {
+                let p = common::deploy(store, &net, &[0], &d);
+                let data = common::data(&[("flag", Value::Bool(true))]);
+                let held = store.create(p, 0, &data).unwrap();
+                let instance = driver::check(store, held).unwrap();
+                assert!(!instance.completed);
+                assert_eq!(instance.start, data);
+            }
+        });
+    }
 }
 
 // FIRE-008, STORE-011: the consistency check notices a completion that does not fit: an instance that is complete
@@ -400,17 +466,17 @@ fn check_reports_a_completion_that_does_not_fit() {
         let scratch = Scratch::new(&format!("check_completion_{n}"));
         let id = {
             let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-            let id = store.create(&net, &[2], 0).unwrap();
+            let id = common::create(&mut store, &net, &[2], &d, 0).unwrap();
             fire(&mut store, &net, &d, id, 0).unwrap();
             assert!(fire(&mut store, &net, &d, id, 0).unwrap().completed);
-            driver::check(&mut store, &net, &d, id).unwrap();
+            driver::check(&mut store, id).unwrap();
             id
         };
         let raw = rusqlite::Connection::open(scratch.db()).unwrap();
         raw.execute_batch(sql).unwrap();
         drop(raw);
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
-        match driver::check(&mut store, &net, &d, id) {
+        match driver::check(&mut store, id) {
             Err(StoreError::Corrupt(_)) => {}
             other => panic!("case {n}: expected a corrupt instance, got {other:?}"),
         }

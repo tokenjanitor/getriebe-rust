@@ -113,16 +113,17 @@ pub fn choose_firing(
     })
 }
 
-/// Loads instance `id`, chooses a transition (see `choose_firing`) and fires it, with the writes of its data function
-/// computed on the loaded instance data. `None` if no transition is enabled; a guard or a data function that cannot be
-/// evaluated enables nothing. A store refusal, of writes that fail the check for example, is returned.
+/// Loads instance `id`, chooses a transition with the net and the description of its process version (see
+/// `choose_firing`) and fires it, with the writes of its data function computed on the loaded instance data. `None` if
+/// no transition is enabled; a guard or a data function that cannot be evaluated enables nothing. A store refusal, of
+/// writes that fail the check for example, is returned.
 pub fn fire_next<S: Store + ?Sized>(
     store: &mut S,
-    net: &Net,
-    description: &Description,
     id: InstanceId,
 ) -> Result<Option<Commit>, StoreError> {
-    let instance = store.load(net, id)?;
+    let instance = store.load(id)?;
+    let deployed = store.process(instance.process)?;
+    let (net, description) = (&deployed.net, deployed.description());
     match choose_firing(net, description, &instance.marking, &instance.data) {
         None => Ok(None),
         Some((transition, binding, writes)) => {
@@ -133,14 +134,18 @@ pub fn fire_next<S: Store + ?Sized>(
                 effects: description.effects(transition).to_vec(),
                 writes,
             };
-            store.fire(net, &description.schema, id, &fire).map(Some)
+            store.fire(id, &fire).map(Some)
         }
     }
 }
 
 /// Checks the stored instance `id` and returns it. The check replays the journal through the reference stepper
-/// (`exec`), from the initial counts, and compares the state it reaches with the stored instance:
+/// (`exec`), with the net and the description of the instance's process version as the store keeps them (STORE-013),
+/// from the initial counts of the version and the start data, and compares the state it reaches with the stored
+/// instance:
 ///
+/// - the instance starts as the version says: its initial counts are those of the version, and its start data pass
+///   the check of the schema (EXEC-008, DATA-007);
 /// - the journal has one record per version, and the stepper takes every record: each firing is enabled in the net
 ///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open
 ///   entry that an earlier firing created, into the place that fits it, a timer with its deadline as the timestamp
@@ -149,8 +154,8 @@ pub fn fire_next<S: Store + ?Sized>(
 /// - the stored marking, instance data and version are those of the stepper (FIRE-004, DATA-004), and the proven
 ///   replay of the net core yields the same marking;
 /// - the instance is complete exactly when the stepper completed it, with the completion as the last record, right
-///   after the step that left the instance complete (FIRE-008, STORE-011, EXEC-007); like a store, the replay decides
-///   that without guards and data functions, and the marking alone agrees (`store::is_complete`);
+///   after the step that left the instance complete (FIRE-008, STORE-011, EXEC-007), with the guards and data
+///   functions of the description (EXEC-003); `store::is_complete` on the replayed marking agrees;
 /// - the outbox entries of the instance are exactly those of the stepper, with the ids of FIRE-009, the places and
 ///   deadlines of the outputs, the handler, attempt limit, lease duration and result variables of the effect specs in
 ///   `description`, the inputs copied after the writes (FIRE-010), and the same state; an effect has an attempt at
@@ -160,40 +165,31 @@ pub fn fire_next<S: Store + ?Sized>(
 /// - every firing was enabled when it fired (EXEC-003): on the replayed instance data before it, the guard of its
 ///   transition holds (DATA-005) and its data function evaluates to exactly the recorded writes (DATA-003), as the
 ///   stepper's firing step computes them.
-///
-/// The check needs the description that the instance was fired with; a store does not keep it.
-pub fn check<S: Store + ?Sized>(
-    store: &mut S,
-    net: &Net,
-    description: &Description,
-    id: InstanceId,
-) -> Result<Instance, StoreError> {
-    check_with(store, net, description, id, true)
+pub fn check<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<Instance, StoreError> {
+    check_with(store, id, true)
 }
 
-/// The check of `check` without the guards and data functions of `description`: for instances whose firings were
-/// given their writes by a test rather than computed by the description. The rest of the description (schema, effect
-/// specs) is checked as in `check`.
+/// The check of `check` without checking that every firing was one of the description: for instances whose firings
+/// were given their writes by a test rather than computed by the data function. The rest of the description (schema,
+/// effect specs, and the guards for the completion) counts as in `check`.
 pub fn check_stored<S: Store + ?Sized>(
     store: &mut S,
-    net: &Net,
-    description: &Description,
     id: InstanceId,
 ) -> Result<Instance, StoreError> {
-    check_with(store, net, description, id, false)
+    check_with(store, id, false)
 }
 
 fn check_with<S: Store + ?Sized>(
     store: &mut S,
-    net: &Net,
-    description: &Description,
     id: InstanceId,
     described: bool,
 ) -> Result<Instance, StoreError> {
     let corrupt = |what: String| StoreError::Corrupt(format!("instance {id}: {what}"));
-    let instance = store.load(net, id)?;
+    let instance = store.load(id)?;
     let journal = store.journal(id)?;
     let outbox = store.outbox(id)?;
+    let deployed = store.process(instance.process)?;
+    let (net, description) = (&*deployed.net, deployed.description());
     if journal.len() as u64 != instance.version {
         return Err(corrupt(format!(
             "version {} but {} journal records",
@@ -201,14 +197,16 @@ fn check_with<S: Store + ?Sized>(
             journal.len()
         )));
     }
-    // The stores decide completion without guards and data functions, so the replay does too.
-    let unguarded = Description {
-        schema: description.schema.clone(),
-        transitions: Vec::new(),
-    };
     let start = instance.marking.start_time();
-    let mut state = State::create(net, &unguarded, id, &instance.counts, start, &Data::new())
-        .map_err(|r| corrupt(format!("the instance does not start: {r}")))?;
+    let mut state = State::create(
+        net,
+        description,
+        id,
+        &instance.counts,
+        start,
+        &instance.start,
+    )
+    .map_err(|r| corrupt(format!("the instance does not start: {r}")))?;
     let mut live: BTreeMap<Id, OutboxId> = BTreeMap::new();
     for (i, record) in journal.iter().enumerate() {
         let position = i as u64 + 1;
@@ -242,7 +240,7 @@ fn check_with<S: Store + ?Sized>(
                 state
                     .fire(
                         net,
-                        &unguarded,
+                        description,
                         *transition,
                         binding.clone(),
                         description.effects(*transition),
@@ -275,7 +273,7 @@ fn check_with<S: Store + ?Sized>(
                     .ok_or_else(|| format!("no token of entry {answers} fits it"))
                     .and_then(|reply| {
                         state
-                            .answer(net, &unguarded, *answers, &reply)
+                            .answer(net, description, *answers, &reply)
                             .map_err(|r| r.to_string())
                     })
                     .map_err(|what| corrupt(format!("record {position} is refused: {what}")))?;
@@ -312,7 +310,7 @@ fn check_with<S: Store + ?Sized>(
         .map_err(|r| corrupt(format!("the replayed marking: {r}")))?;
     // The same, read from the replayed marking alone, independently of the stepper.
     let open = outbox.iter().any(|e| e.state == EntryState::Open);
-    if instance.completed != is_complete(net, &m, open) {
+    if instance.completed != is_complete(net, description, &m, &state.data, open) {
         return Err(corrupt(format!(
             "marked complete: {}, but complete in the net: {}",
             instance.completed, !instance.completed

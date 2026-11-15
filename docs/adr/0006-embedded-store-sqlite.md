@@ -6,7 +6,7 @@ canonical path, apart from the POSIX locks SQLite keeps on the database), and ha
 owned by a dedicated store thread. The shell sends its writes to that thread through a bounded
 queue. The thread runs the net core inside the transaction: it reads the instance, fires, and writes tokens, instance
 data, outbox entries, the journal record and the new version. It may group the writes waiting in its queue
-(creations of instances, firings, leases, answering tokens), up to a limit, into one transaction, each under its own
+(deployments, creations of instances, firings, leases, answering tokens), up to a limit, into one transaction, each under its own
 savepoint, so that one sync commits them all (group commit). A write that fails is rolled back to its savepoint and
 changes nothing; the others see the writes before them and commit as if they had run one after another. If the
 transaction itself does not hold, for example because SQLite abandons it after a full disk or an I/O error, nothing of

@@ -15,8 +15,8 @@ use statur_shell::read;
 use statur_store::driver::{self, Description};
 use statur_store::fault::{Durability, Kind};
 use statur_store::{
-    Answer, Fault, Faulty, GroupStore, InstanceId, ModelStore, Profile, Reader, Record, Reply,
-    SqliteStore, Store, StoreError, Value, Write,
+    Answer, Data, Fault, Faulty, GroupStore, InstanceId, ModelStore, Profile, Reader, Record,
+    Reply, SqliteStore, Store, StoreError, Value, Write,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ fn start<S: GroupStore + Send + 'static>(
     net: Net,
     description: Description,
     config: Config,
-) -> (Engine<S>, Receiver<Notice>) {
+) -> (Running<S>, Receiver<Notice>) {
     start_with(
         store,
         reader,
@@ -68,13 +68,13 @@ fn start_with<S: GroupStore + Send + 'static>(
     config: Config,
     handlers: Handlers,
     clock: &TestClock,
-) -> (Engine<S>, Receiver<Notice>) {
+) -> (Running<S>, Receiver<Notice>) {
     let (tx, rx) = mpsc::channel();
-    let engine = Engine::start(
+    let engine = Running::start(
         store,
         reader,
-        Arc::new(net),
-        Arc::new(description),
+        net,
+        description,
         Arc::new(clock.clone()),
         config,
         Embedding {
@@ -137,7 +137,6 @@ fn fire_record(transition: usize, consumed: Vec<Vec<u64>>) -> Record {
 #[test]
 fn example_net_runs_durably_through_the_shell() {
     let scratch = Scratch::new("example_net_runs_durably");
-    let net = example::net();
     let id = {
         let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
         let reader = store.reader().unwrap();
@@ -152,7 +151,7 @@ fn example_net_runs_durably_through_the_shell() {
     };
 
     let mut store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
-    let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
+    let instance = driver::check(&mut store, id).unwrap();
     assert_eq!(instance.version, 3);
     assert_eq!(
         instance.marking.token_slice(),
@@ -198,7 +197,7 @@ fn a_restart_finishes_every_instance_with_the_same_choices() {
         let mut reader = store.reader().unwrap();
         let net = fork();
         for c in &counts {
-            store.create(&net, c, 0).unwrap();
+            create(&mut store, &net, c, &plain(), 0);
         }
         // Earlier work: instance i fired i - 1 times, with the shell's choice.
         for id in 1..=counts.len() as u64 {
@@ -208,7 +207,7 @@ fn a_restart_finishes_every_instance_with_the_same_choices() {
                 let Plan::Fire(fire) = p.plan else {
                     panic!("{p:?}")
                 };
-                store.fire(&net, &Default::default(), id, &fire).unwrap();
+                store.fire(id, &fire).unwrap();
             }
         }
     }
@@ -222,7 +221,7 @@ fn a_restart_finishes_every_instance_with_the_same_choices() {
     for (i, journal) in expected.iter().enumerate() {
         let id = i as u64 + 1;
         assert_eq!(&store.journal(id).unwrap(), journal, "instance {id}");
-        driver::check(&mut store, &fork(), &plain(), id).unwrap();
+        driver::check(&mut store, id).unwrap();
         let after: Vec<u64> = fired
             .get(&id)
             .map_or(vec![], |f| f.iter().map(|&(_, v)| v).collect());
@@ -252,7 +251,7 @@ fn many_instances_run_side_by_side() {
         let versions: Vec<u64> = fired[&id].iter().map(|&(_, v)| v).collect();
         assert_eq!(versions, (1..=n).collect::<Vec<_>>(), "instance {id}");
         assert_eq!(store.journal(id).unwrap(), expected[i], "instance {id}");
-        driver::check(&mut store, &fork(), &plain(), id).unwrap();
+        driver::check(&mut store, id).unwrap();
     }
 }
 
@@ -310,7 +309,7 @@ fn an_answer_wakes_and_completes_its_instance() {
     engine.wait_idle().unwrap();
     assert_eq!(notices.try_iter().count(), 0);
     let mut store = engine.stop().store;
-    driver::check(&mut store, &waiting(), &waiting_description(), id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // FIRE-008, STORE-011: through the engine and the embedded store, the last firing completes its instance and a
@@ -319,7 +318,6 @@ fn an_answer_wakes_and_completes_its_instance() {
 #[test]
 fn a_completion_survives_a_restart() {
     let scratch = Scratch::new("completion_restart");
-    let net = drain();
     let (a, b) = {
         let store = SqliteStore::open(&scratch.db(), Profile::Durable).unwrap();
         let reader = store.reader().unwrap();
@@ -343,8 +341,6 @@ fn a_completion_survives_a_restart() {
     let (engine, notices) = start(store, reader, drain(), plain(), config(2, 8));
     engine.wait_idle().unwrap();
     let refused = engine.store().call(Write::Fire {
-        net: Arc::new(drain()),
-        schema: Arc::new(Default::default()),
         id: a,
         fire: statur_store::FireArgs {
             version: 3,
@@ -365,7 +361,7 @@ fn a_completion_survives_a_restart() {
     );
     let mut store = engine.stop().store;
     for (id, version) in [(a, 3), (b, 1)] {
-        let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert!(instance.completed);
         assert_eq!(instance.version, version);
     }
@@ -380,15 +376,16 @@ fn drain() -> Net {
 #[test]
 fn the_periodic_scan_finds_a_lost_hint() {
     let scratch = Scratch::new("periodic_scan");
-    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let reader = store.reader().unwrap();
+    let process = deploy(&mut store, &countdown(), &[1, 0], &plain());
     let mut config = config(1, 8);
     config.scan_interval = Some(Duration::from_millis(5));
     let (engine, notices) = start(store, reader, countdown(), plain(), config);
     let created = engine.store().call(Write::Create {
-        net: Arc::new(countdown()),
-        counts: vec![1, 0],
+        process,
         start: 0,
+        data: Default::default(),
     });
     let Ok(Reply::Created(id)) = created else {
         panic!("{created:?}")
@@ -414,7 +411,7 @@ fn a_store_error_stops_the_engine() {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         let reader = store.reader().unwrap();
         for c in &counts {
-            store.create(&fork(), c, 0).unwrap();
+            create(&mut store, &fork(), c, &plain(), 0);
         }
         let mut faulty = Faulty::new(store);
         faulty.fail_after(
@@ -457,7 +454,7 @@ fn a_store_error_stops_the_engine() {
                 journal,
                 "{durability:?}, instance {id}"
             );
-            driver::check(&mut store, &fork(), &plain(), id).unwrap();
+            driver::check(&mut store, id).unwrap();
         }
     }
 }
@@ -471,9 +468,9 @@ fn recovery_finishes_unfinished_instances() {
     {
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         for steps in 0..4 {
-            let id = store.create(&net, &example::initial_counts(), 0).unwrap();
+            let id = create(&mut store, &net, &example::initial_counts(), &plain(), 0);
             for _ in 0..steps {
-                driver::fire_next(&mut store, &net, &plain(), id).unwrap();
+                driver::fire_next(&mut store, id).unwrap();
             }
         }
     }
@@ -486,7 +483,7 @@ fn recovery_finishes_unfinished_instances() {
     assert_eq!(fired.values().map(Vec::len).sum::<usize>(), 3 + 2 + 1);
     let first = store.journal(1).unwrap();
     for id in 1..=4 {
-        let instance = driver::check(&mut store, &net, &plain(), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert_eq!(instance.version, 3);
         assert_eq!(store.journal(id).unwrap(), first);
     }
@@ -497,8 +494,9 @@ fn recovery_finishes_unfinished_instances() {
 #[test]
 fn a_store_error_on_a_foreign_write_stops_the_engine() {
     let scratch = Scratch::new("foreign_write_stops");
-    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let reader = store.reader().unwrap();
+    let process = deploy(&mut store, &countdown(), &[1, 0], &plain());
     let mut faulty = Faulty::new(store);
     faulty.fail_after(
         0,
@@ -510,9 +508,9 @@ fn a_store_error_on_a_foreign_write_stops_the_engine() {
     let (engine, notices) = start(faulty, reader, countdown(), plain(), config(2, 8));
     engine.wait_idle().unwrap();
     let created = engine.store().call(Write::Create {
-        net: Arc::new(countdown()),
-        counts: vec![1, 0],
+        process,
         start: 0,
+        data: Default::default(),
     });
     assert!(matches!(created, Err(StoreError::Stopped)), "{created:?}");
     assert!(matches!(engine.wait_idle(), Err(StoreError::Stopped)));
@@ -530,7 +528,13 @@ fn a_store_error_on_a_lease_stops_the_engine() {
     let scratch = Scratch::new("lease_error_stops");
     let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
     let reader = store.reader().unwrap();
-    store.create(&waiting(), &waiting_counts(), 0).unwrap();
+    create(
+        &mut store,
+        &waiting(),
+        &waiting_counts(),
+        &effect_description(2, 1000),
+        0,
+    );
     let mut faulty = Faulty::new(store);
     // The firing of the request commits, the lease fails.
     faulty.fail_after(
@@ -630,8 +634,7 @@ fn effects_run_through_their_handlers() {
     let mut store = engine.stop().store;
     for &id in &ids {
         let entry = waiting_entry(id);
-        let instance =
-            driver::check(&mut store, &waiting(), &effect_description(3, 1000), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert_eq!(
             instance.data.get("receipt"),
             Some(&Value::Text(entry.to_string()))
@@ -703,7 +706,7 @@ fn a_hanging_attempt_is_reissued_after_its_lease() {
         |n| matches!(n, Notice::Completed(c) if *c == id),
     );
     let mut store = engine.stop().store;
-    let instance = driver::check(&mut store, &waiting(), &effect_description(3, 1000), id).unwrap();
+    let instance = driver::check(&mut store, id).unwrap();
     assert_eq!(
         instance.data.get("receipt"),
         Some(&Value::Text("r-2".into()))
@@ -762,8 +765,7 @@ fn a_restart_watches_the_leased_entries() {
     });
     let mut store = engine.stop().store;
     for &id in &ids {
-        let instance =
-            driver::check(&mut store, &waiting(), &effect_description(3, 1000), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert_eq!(
             instance.data.get("receipt"),
             Some(&Value::Text("attempt 2".into()))
@@ -805,7 +807,7 @@ fn a_failing_handler_ends_in_the_failure_token() {
     let attempts: Vec<u32> = fake.calls().iter().map(|(c, _)| c.attempt).collect();
     assert_eq!(attempts, vec![1, 2]);
     let mut store = engine.stop().store;
-    driver::check(&mut store, &waiting(), &effect_description(2, 1000), id).unwrap();
+    driver::check(&mut store, id).unwrap();
     let journal = store.journal(id).unwrap();
     assert!(
         journal.iter().any(|r| matches!(
@@ -925,7 +927,7 @@ fn a_busy_handler_pool_delays_the_leases() {
     );
     let mut store = engine.stop().store;
     for id in [a, b] {
-        driver::check(&mut store, &waiting(), &effect_description(3, 1000), id).unwrap();
+        driver::check(&mut store, id).unwrap();
     }
 }
 
@@ -953,11 +955,11 @@ fn a_late_lease_reply_holds_back_every_attempt_but_the_last() {
     let reader = store.reader().unwrap();
     let fake = Fake::new(|_| Behaviour::Hang);
     let (tx, notices) = mpsc::channel();
-    let engine = Engine::start(
+    let engine = Running::start(
         store,
         reader,
-        Arc::new(waiting()),
-        Arc::new(effect_description(2, 1000)),
+        waiting(),
+        effect_description(2, 1000),
         Arc::new(Racing {
             time: Default::default(),
             step: 600,
@@ -1003,4 +1005,52 @@ fn a_late_lease_reply_holds_back_every_attempt_but_the_last() {
         "{seen:?}"
     );
     engine.stop();
+}
+
+// STORE-013: the engine serves the net and the description of one process version. It refuses to create an instance
+// of a version with another net or description, and to start on a store that holds an instance of such a version.
+#[test]
+fn the_engine_serves_only_versions_of_its_net_and_description() {
+    let scratch = Scratch::new("serves_its_versions");
+    let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let reader = store.reader().unwrap();
+    let own = deploy(&mut store, &countdown(), &[1, 0], &plain());
+    let same = deploy(&mut store, &countdown(), &[3, 0], &plain());
+    let other_net = deploy(&mut store, &fork(), &[1, 0, 0], &plain());
+    let other_description = deploy(
+        &mut store,
+        &waiting(),
+        &waiting_counts(),
+        &effect_description(2, 1000),
+    );
+    let (engine, _notices) = start(store, reader, countdown(), plain(), config(1, 8));
+    assert_eq!(engine.engine.create(own, Data::new()).unwrap(), 1);
+    assert_eq!(engine.engine.create(same, Data::new()).unwrap(), 2);
+    for p in [other_net, other_description] {
+        assert!(matches!(
+            engine.engine.create(p, Data::new()),
+            Err(StoreError::WrongNet)
+        ));
+    }
+    assert!(matches!(
+        engine.engine.create(99, Data::new()),
+        Err(StoreError::NoProcess(99))
+    ));
+    engine.wait_idle().unwrap();
+    let mut store = engine.stop().store;
+    // An instance of another version keeps an engine for the countdown from starting.
+    store.create(other_net, 0, &Data::new()).unwrap();
+    let reader = store.reader().unwrap();
+    let started = Engine::start(
+        store,
+        reader,
+        own,
+        Arc::new(TestClock::new(0)),
+        config(1, 8),
+        Embedding {
+            handlers: Handlers::new(),
+            observer: Box::new(|_| {}),
+        },
+    );
+    assert!(matches!(started, Err(StoreError::WrongNet)));
 }

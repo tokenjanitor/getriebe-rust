@@ -441,8 +441,8 @@ impl<S: Store> View for Reads<'_, S> {
     fn instances(&mut self) -> Result<Vec<InstanceId>, StoreError> {
         self.0.instances()
     }
-    fn load(&mut self, net: &Net, id: InstanceId) -> Result<Instance, StoreError> {
-        self.0.load(net, id)
+    fn load(&mut self, id: InstanceId) -> Result<Instance, StoreError> {
+        self.0.load(id)
     }
     fn journal(&mut self, id: InstanceId) -> Result<Vec<Record>, StoreError> {
         self.0.journal(id)
@@ -698,18 +698,24 @@ impl<S: Store> Driver<S> {
             "one net serves one deadline: {deadlines:?}"
         );
         self.net = net(deadlines.first().map_or(1, |&d| d as u64));
+        // The net of the run, as a process version of its own.
+        let process = crate::common::deploy(
+            self.store.as_mut().unwrap(),
+            &self.net,
+            &counts(),
+            &self.description,
+        );
         for (name, inst) in first.get("db").get("store").pairs() {
             assert_eq!(
                 inst.get("version").int(),
                 0,
                 "a run starts with new instances"
             );
-            let counts = counts();
             let id = self
                 .store
                 .as_mut()
                 .unwrap()
-                .create(&self.net, &counts, 0)
+                .create(process, 0, &Data::new())
                 .unwrap();
             self.ids.insert(name.str().to_string(), id);
             self.event(Event::Created(id));
@@ -851,13 +857,7 @@ impl<S: Store> Driver<S> {
 
     /// Writes the token `answer` for `entry` as the effect worker does, and tells the machine the outcome.
     fn answer_effect(&mut self, entry: OutboxId, answer: Answer) {
-        let result = {
-            let (net, schema) = (&self.net, &self.description.schema);
-            self.store
-                .as_mut()
-                .unwrap()
-                .answer(net, schema, entry, answer)
-        };
+        let result = { self.store.as_mut().unwrap().answer(entry, answer) };
         let closed = result.is_ok();
         self.event(Event::Effects(effects::Event::Answered { entry, result }));
         if closed {
@@ -902,8 +902,7 @@ impl<S: Store> Driver<S> {
                 };
                 let (instance, journal) = {
                     let store = self.store.as_mut().unwrap();
-                    let net = &self.net;
-                    (store.load(net, id), store.journal(id))
+                    (store.load(id), store.journal(id))
                 };
                 let (Ok(instance), Ok(journal)) = (instance, journal) else {
                     return Err(self.mismatch(step, "the read fails"));
@@ -977,11 +976,10 @@ impl<S: Store> Driver<S> {
                     _ => {
                         // The machine forgets a complete instance; the model's hint of it stays until this step.
                         let complete = {
-                            let net = &self.net;
                             self.store
                                 .as_mut()
                                 .unwrap()
-                                .load(net, id)
+                                .load(id)
                                 .is_ok_and(|i| i.completed)
                         };
                         if !complete {
@@ -1015,10 +1013,7 @@ impl<S: Store> Driver<S> {
                         durability: *durability,
                     });
                 }
-                let result = {
-                    let (net, schema) = (&self.net, &self.description.schema);
-                    self.store.as_mut().unwrap().fire(net, schema, id, &fire)
-                };
+                let result = { self.store.as_mut().unwrap().fire(id, &fire) };
                 match result {
                     // The machine takes the reply with the model's `reply`, or when a later step needs it.
                     Ok(commit) if error.is_none() => {
@@ -1159,10 +1154,7 @@ impl<S: Store> Driver<S> {
                     // Handed out before a crash: the worker outlived the engine and answers through the store, as
                     // `Engine::answer` does.
                     let result = {
-                        let (net, schema) = (&self.net, &self.description.schema);
                         self.store.as_mut().unwrap().answer(
-                            net,
-                            schema,
                             entry,
                             Answer::Result {
                                 attempt: *attempt,
@@ -1188,13 +1180,7 @@ impl<S: Store> Driver<S> {
                         self.mismatch(step, format!("the timer service does not answer {entry}"))
                     );
                 }
-                let result = {
-                    let (net, schema) = (&self.net, &self.description.schema);
-                    self.store
-                        .as_mut()
-                        .unwrap()
-                        .answer(net, schema, entry, Answer::Timer)
-                };
+                let result = { self.store.as_mut().unwrap().answer(entry, Answer::Timer) };
                 match result {
                     Ok(_) => self.event(Event::Closed(entry)),
                     Err(error) => self.event(Event::AnswerRefused { entry, error }),
@@ -1257,11 +1243,7 @@ impl<S: Store> Driver<S> {
         for (name, id) in self.ids.clone() {
             let (instance, journal, entries) = {
                 let store = self.store.as_mut().unwrap();
-                (
-                    store.load(&self.net, id)?,
-                    store.journal(id)?,
-                    store.outbox(id)?,
-                )
+                (store.load(id)?, store.journal(id)?, store.outbox(id)?)
             };
             let index = |e: OutboxId| {
                 entries
@@ -1487,11 +1469,10 @@ impl<S: Store> Driver<S> {
                 .iter()
                 .any(|(_, w)| w.get("phase").str() != "idle" && w.get("inst").str() == name);
             let complete = {
-                let net = &self.net;
                 self.store
                     .as_mut()
                     .unwrap()
-                    .load(net, id)
+                    .load(id)
                     .is_ok_and(|i| i.completed)
             };
             if held || complete {

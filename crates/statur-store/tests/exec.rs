@@ -554,7 +554,7 @@ fn the_step_that_leaves_the_instance_complete_completes_it() {
 
 // EXEC-007, EXEC-003: completion counts enabled transitions of the deployed process. A transition without input arcs is
 // enabled in the net in every marking; when its guard cannot be evaluated or does not hold, the instance without tokens
-// is complete. A store, which does not know guards, decides it in the net alone and does not complete it.
+// is complete. The stores decide it alike with the stored description (`tests/completion.rs`).
 #[test]
 fn completion_counts_the_guards_of_transitions_without_input_arcs() {
     let net = Net::new(

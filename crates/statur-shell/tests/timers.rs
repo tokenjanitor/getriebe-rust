@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use statur_core::net::{Net, Timestamp};
 use statur_shell::choice::Refused;
-use statur_shell::engine::{Config, Embedding, Engine};
+use statur_shell::engine::{Config, Embedding};
 use statur_shell::handler::Handlers;
 use statur_shell::machine::{self, Command, Event, Last, Machine, Notice, Prepared, Scan};
 use statur_shell::{Clock, TestClock, read, timers};
@@ -110,15 +110,7 @@ fn an_entry_closed_already_is_not_answered_again() {
     let id = h.create(&[1, 0]);
     h.run(100);
     let entry = entry_at(id, 1);
-    let net = Arc::clone(&h.net);
-    h.store
-        .answer(
-            &net,
-            &Default::default(),
-            entry,
-            statur_store::Answer::Timer,
-        )
-        .unwrap();
+    h.store.answer(entry, statur_store::Answer::Timer).unwrap();
     assert!(h.clock(100));
     h.run(100);
     assert_eq!(inbox_records(&mut h.store, id), vec![(T_FIRED, 100, entry)]);
@@ -148,14 +140,8 @@ fn open_timers_are_taken_up_after_a_crash() {
     assert!(h.clock(100));
     assert_eq!(h.pending_answers(), vec![entry_at(a, 1), entry_at(b, 1)]);
     let mut store = h.store;
-    let n = net();
     store
-        .answer(
-            &n,
-            &Default::default(),
-            entry_at(b, 1),
-            statur_store::Answer::Timer,
-        )
+        .answer(entry_at(b, 1), statur_store::Answer::Timer)
         .unwrap();
 
     let mut h = Harness::start(store, net(), plain(), machine::Config::default());
@@ -296,13 +282,13 @@ fn start<S: GroupStore + Send + 'static>(
     net: Net,
     clock: Arc<dyn Clock>,
     config: Config,
-) -> (Engine<S>, Receiver<Notice>) {
+) -> (Running<S>, Receiver<Notice>) {
     let (tx, rx) = mpsc::channel();
-    let engine = Engine::start(
+    let engine = Running::start(
         store,
         reader,
-        Arc::new(net),
-        Arc::new(plain()),
+        net,
+        plain(),
         clock,
         config,
         Embedding {
@@ -350,7 +336,7 @@ fn firings_do_not_read_the_clock() {
             .any(|n| matches!(n, Notice::Fired { .. }))
     );
     for id in ids {
-        let instance = driver::check(&mut store, &fork(), &plain(), id).unwrap();
+        let instance = driver::check(&mut store, id).unwrap();
         assert!(
             instance.marking.token_slice().iter().all(|t| t.time == 7),
             "TIME-003"
@@ -394,7 +380,7 @@ fn the_engine_writes_a_timer_token_at_its_deadline() {
         inbox_records(&mut store, id),
         vec![(T_FIRED, 1_250, entry_at(id, 1))]
     );
-    driver::check(&mut store, &timed(250), &plain(), id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // TIME-002, NET-008, FIRE-006: a chain of timers in the durable store, with the engine stopped after the first link
@@ -441,7 +427,7 @@ fn a_chain_of_timers_survives_a_restart_without_drift() {
             (3, 300, entry_at(id, 5)),
         ]
     );
-    driver::check(&mut store, &chain(3, 100), &plain(), id).unwrap();
+    driver::check(&mut store, id).unwrap();
 }
 
 // TIME-002, STORE-005, FIRE-006: a commit error on the timer token stops the engine. After the restart the token is
@@ -452,7 +438,7 @@ fn a_store_error_on_a_timer_token_is_recovered_once() {
         let scratch = Scratch::new("timer_store_error");
         let mut store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         let reader = store.reader().unwrap();
-        let id = store.create(&timed(100), &[1, 0], 0).unwrap();
+        let id = create(&mut store, &timed(100), &[1, 0], &plain(), 0);
         let mut faulty = Faulty::new(store);
         // The firing that requests the timer commits, the timer token fails.
         faulty.fail_after(
@@ -497,6 +483,6 @@ fn a_store_error_on_a_timer_token_is_recovered_once() {
             vec![(T_FIRED, 100, entry_at(id, 1))],
             "{durability:?}"
         );
-        driver::check(&mut store, &timed(100), &plain(), id).unwrap();
+        driver::check(&mut store, id).unwrap();
     }
 }
