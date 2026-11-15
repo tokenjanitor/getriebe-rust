@@ -35,9 +35,10 @@ enum Step {
 
 /// Explores every interleaving of firings and answers from `start`. An effect is answered with each of the results
 /// `replies` gives for it, a timer once. `cancels` names the transitions that cancel a scope; `closes_all` says that a
-/// cancel leaves no entry open (a cancel of a scope that holds every open entry). The transitions of `once` fire at
-/// most once on every path. Every end state must be completed, with no token and no open entry, and pass
-/// `driver::check`.
+/// cancel leaves no entry open (a cancel of a scope that holds every open entry). Every end state must be completed,
+/// with no token and no open entry, and pass `driver::check`. States are merged by their marking counts and data, which
+/// decide what is enabled and what is open; the checks that read the journal (the transitions of `once` fire at most
+/// once, and `all_once` counts the end states where each has fired) see the first path to a state only.
 fn explore(
     mut start: Run,
     cancels: &[&str],
@@ -270,9 +271,10 @@ fn the_place_set_holds_every_copy_and_counter() {
 #[test]
 fn a_deadline_cancels_copies_counters_and_empty_tokens_in_every_state() {
     let mut taken = BTreeSet::new();
-    for n in 0..=3 {
-        // the branches are alike: the other one is taken for one count, to keep the test fast
-        for c in [true, false].into_iter().filter(|&c| c || n == 1) {
+    // n = 0 skips every copy and the join of the node fires at once; n = 2 skips copy 3 next to running copies. The
+    // branches are alike, so the other one is taken for one count only; this keeps the test fast.
+    for n in [0, 2] {
+        for c in [true, false].into_iter().filter(|&c| c || n == 0) {
             let start = [("n", Value::Int(n)), ("c", Value::Bool(c))];
             let run = Run::new(&[("p.statur", DEADLINE)], "p", &start);
             let found = explore(
@@ -301,6 +303,7 @@ fn a_deadline_cancels_copies_counters_and_empty_tokens_in_every_state() {
         "x->u.skip",
         "x->v.skip",
         "u->j.skip",
+        "v->j.skip",
         "u.busy",
         "j.real",
         "j.skip",
@@ -333,6 +336,8 @@ f -> watch -> stop
 #[test]
 fn terminate_at_the_top_level_resets_the_partial_join_in_every_state() {
     let process = bundle(&[("p.statur", QUORUM)]).processes.remove(0);
+    // the reset of every place also covers the counters and skip edges of an inclusive block at the top level, which
+    // this model does not explore
     let [_, _, reset] = arcs(&process, "stop");
     assert_eq!(reset, all(&process));
     for p in ["quorum.gate", "quorum.real", "quorum.late", "quorum.skip"] {
