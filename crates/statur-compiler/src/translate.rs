@@ -33,7 +33,7 @@
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
 //! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
 //! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
-//! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out`, the places of copy `k` under `m.k.` | `m.split`, `m.join`, the transitions of copy `k` under `m.k.` |
+//! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), the places of copy `k` under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of copy `k` under `m.k.` |
 //! | `[multi=sequential …]` on `m` | `m.k.in` for `k` = 1, `m.k.out` for `k` < *K*, the places of copy `k` under `m.k.` | `m.entry`, the transitions of copy `k` under `m.k.` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before

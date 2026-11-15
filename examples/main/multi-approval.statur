@@ -5,8 +5,7 @@
 // copy k is stored as `review.k.approved`; the join counts arrivals and reads no result); a reviewer who could also
 // reject is a flawed variant that the model check finds (it hangs when too many reject). The lower bound of the range
 // is the number of approvals the join waits for, so the compiler rejects a range that starts below it. The
-// count from a variable and `wait` are not translated yet, so the compiler rejects the file with E-NOT-YET until they
-// are.
+// count from a variable is not translated yet, so the compiler rejects the file with E-NOT-YET until it is.
 process order_multi_approval
 
 data total: int                        // start data
