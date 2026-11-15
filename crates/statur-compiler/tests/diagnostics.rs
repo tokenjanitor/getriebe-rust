@@ -1,7 +1,7 @@
 //! One test per diagnostic code of `docs/spec/notation.md`. Each test checks the codes a model produces, not the
 //! wording of the messages, and expects exactly the listed codes, so that a rule does not drag others along.
 
-use statur_compiler::{Code, Diagnostic, Source, check};
+use statur_compiler::{Code, Diagnostic, Source, check, check_graphs, parse};
 
 fn diagnostics(files: &[(&str, &str)]) -> Vec<Diagnostic> {
     let sources: Vec<Source> = files
@@ -503,6 +503,29 @@ fn start_many() {
     );
 }
 
+/// A process that receives the messages `done`, `invoice` and `m`; with it in the bundle, the sending nodes of the
+/// tests pass the checks of LANG-017. It gives one `E-NOT-YET` itself, for its correlation variable.
+const RECEIVER: &str = "
+process q
+data k: text correlation
+data v: int
+start s
+catch a message \"done\"
+catch b message \"invoice\" [out=v]
+receive r message \"m\" [out=v]
+end e
+s -> a -> b -> r -> e
+";
+
+/// The codes of the diagnostics of `text` (file `model.statur`), checked together with `RECEIVER`.
+fn codes_with_receiver(text: &str) -> Vec<Code> {
+    diagnostics(&[("model.statur", text), ("q.statur", RECEIVER)])
+        .iter()
+        .filter(|d| d.file == "model.statur")
+        .map(|d| d.code)
+        .collect()
+}
+
 // LANG-011, LANG-016, LANG-017, LANG-018
 #[test]
 fn not_yet() {
@@ -515,15 +538,19 @@ fn not_yet() {
         "process p\nstart s\nend e terminate\ns -> e\n",
         "process p\nstart s\nend e error \"failed\"\ns -> e\n",
         "process p\ndata k: text\nstart s\nend e message \"done\" [to=q key=k]\ns -> e\n",
-        "process p\ndata k: text\nstart s\nthrow t message \"invoice\" [to=q key=k in=k]\nend e\ns -> t -> e\n",
+        "process p\ndata k: text\ndata v: int\nstart s\nthrow t message \"invoice\" [to=q key=k in=v]\nend e\ns -> t -> e\n",
         "process p\ndata k: text\nstart s\nsend t message \"invoice\" [to=q key=k attempts=2 retry=PT5S]\nend e\ns -> t -> e\n",
         "process p\ndata k: text correlation\nstart s\nend e\ns -> e\n",
-        "process p\nstart s message \"order\"\nend e\ns -> e\n",
         "process p\ndata items: list(int)\nstart s\nend e\ns -> e\n",
     ];
     for text in cases {
-        assert_eq!(codes(text), [Code::NotYet], "{text}");
+        assert_eq!(codes_with_receiver(text), [Code::NotYet], "{text}");
     }
+    // a message start needs a correlation variable, which is not translated yet either
+    assert_eq!(
+        codes("process p\ndata k: text correlation\nstart s message \"order\"\nend e\ns -> e\n"),
+        [Code::NotYet, Code::NotYet]
+    );
     // the diagnostic names the construct
     let found = diagnostics(&[("m.statur", cases[0])]);
     assert!(
@@ -541,12 +568,291 @@ fn message_attributes() {
             "process p\ndata k: text\nstart s\nthrow t message \"m\" {attrs}\nend e\ns -> t -> e\n"
         )
     };
-    assert_eq!(codes(&text("[to=q key=k]")), [Code::NotYet]);
-    assert_eq!(codes(&text("")), [Code::NotYet, Code::Attr, Code::Attr]);
-    assert_eq!(codes(&text("[to=q]")), [Code::NotYet, Code::Attr]);
+    assert_eq!(codes_with_receiver(&text("[to=q key=k]")), [Code::NotYet]);
     assert_eq!(
-        codes(&text("[to=q key=nope]")),
+        codes_with_receiver(&text("")),
+        [Code::NotYet, Code::Attr, Code::Attr]
+    );
+    assert_eq!(
+        codes_with_receiver(&text("[to=q]")),
+        [Code::NotYet, Code::Attr]
+    );
+    assert_eq!(
+        codes_with_receiver(&text("[to=q key=nope]")),
         [Code::NotYet, Code::DataUnknown]
+    );
+}
+
+// LANG-016: the key is text or int, and not control.
+#[test]
+fn corr_type() {
+    let decl = |ty: &str| format!("process p\ndata k: {ty} correlation\nstart s\nend e\ns -> e\n");
+    for ty in ["text", "int", "int[1..9]"] {
+        assert_eq!(codes(&decl(ty)), [Code::NotYet], "{ty}");
+    }
+    for ty in ["bool", "bytes", "enum(a, b)"] {
+        assert_eq!(codes(&decl(ty)), [Code::NotYet, Code::CorrType], "{ty}");
+    }
+    // the notation cannot say `control correlation`; another reader can
+    let mut p = parse("p.statur", &decl("int[1..9]")).unwrap();
+    p.data[0].control = true;
+    let found: Vec<Code> = check_graphs(&[p]).iter().map(|d| d.code).collect();
+    assert_eq!(found, [Code::NotYet, Code::CorrType]);
+}
+
+// LANG-016
+#[test]
+fn corr_many() {
+    let text =
+        "process p\ndata k: text correlation\ndata j: int correlation\nstart s\nend e\ns -> e\n";
+    assert_eq!(codes(text), [Code::NotYet, Code::NotYet, Code::CorrMany]);
+}
+
+// LANG-016, LANG-018: no `out` list names the correlation variable, also not that of a message start or a call; `in`
+// may read it.
+#[test]
+fn corr_write() {
+    let with = |nodes: &str, flow: &str| {
+        format!(
+            "process p\ndata k: text correlation\ndata v: int\nstart s\n{nodes}\nend e\ns -> {flow} -> e\n"
+        )
+    };
+    assert_eq!(
+        codes(&with("receive r message \"m\" [out=k]", "r")),
+        [Code::NotYet, Code::CorrWrite]
+    );
+    assert_eq!(
+        codes(&with("service a [out=v,k]", "a")),
+        [Code::NotYet, Code::CorrWrite]
+    );
+    assert_eq!(codes(&with("service a [in=k out=v]", "a")), [Code::NotYet]);
+    let start =
+        "process p\ndata k: text correlation\nstart s message \"order\" [out=k]\nend e\ns -> e\n";
+    assert_eq!(codes(start), [Code::NotYet, Code::NotYet, Code::CorrWrite]);
+    // a call may set the key of the called process with `in`, but not copy a value back into its own key
+    let caller = |attrs: &str| {
+        format!(
+            "process p\ndata k: text correlation\nstart s\ncall c [process=b {attrs}]\nend e\ns -> c -> e\n"
+        )
+    };
+    let callee = "process b\ndata k: text correlation\nstart s\nend e\ns -> e\n";
+    let found = |attrs: &str| {
+        diagnostics(&[("p.statur", &caller(attrs)), ("b.statur", callee)])
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found("in=k"), [Code::NotYet, Code::NotYet]);
+    assert_eq!(
+        found("out=k"),
+        [Code::NotYet, Code::NotYet, Code::CorrWrite]
+    );
+}
+
+// LANG-018: a process with a message start declares a correlation variable.
+#[test]
+fn corr_missing() {
+    let text = "process p\ndata v: int\nstart s message \"order\" [out=v]\nend e\ns -> e\n";
+    assert_eq!(codes(text), [Code::NotYet, Code::CorrMissing]);
+    // the message start of an event sub-process is the trigger of its handler, no message start of the process
+    let handler = "process p\nstart s\nsubprocess b\n  start bs\n  service x\n  end be\n  bs -> x -> be\n  subprocess h event\n    start hs message \"stop\"\n    end he\n    hs -> he\nend e\ns -> b -> e\n";
+    assert_eq!(codes(handler), [Code::NotYet]);
+}
+
+// LANG-018: no other node of the process receives the name of its message start, also not a called process under the
+// name of its call node (TRANS-016).
+#[test]
+fn message_start_name() {
+    let with = |nodes: &str, flow: &str| {
+        format!(
+            "process p\ndata k: text correlation\nstart s message \"order\"\n{nodes}\nend e\ns -> {flow} -> e\n"
+        )
+    };
+    let start = [Code::NotYet, Code::NotYet];
+    assert_eq!(codes(&with("receive r message \"other\"", "r")), start);
+    for nodes in ["receive r message \"order\"", "catch r message \"order\""] {
+        assert_eq!(
+            codes(&with(nodes, "r")),
+            [Code::NotYet, Code::NotYet, Code::Attr],
+            "{nodes}"
+        );
+    }
+    let boundary = "service r\nboundary x message \"order\" on r\nend f\nx -> f";
+    assert_eq!(
+        codes(&with(boundary, "r")),
+        [Code::NotYet, Code::NotYet, Code::Attr, Code::NotYet]
+    );
+    let callee = "process b\nstart s\ncatch w message \"order\"\nend e\ns -> w -> e\n";
+    let caller = |name: &str| {
+        format!(
+            "process p\ndata k: text correlation\nstart s message \"{name}\"\ncall c [process=b]\nend e\ns -> c -> e\n"
+        )
+    };
+    let found = |name: &str| {
+        diagnostics(&[("p.statur", &caller(name)), ("b.statur", callee)])
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    };
+    // the called process receives `order` as `c.order`
+    assert_eq!(found("order"), start);
+    assert_eq!(found("c.order"), [Code::NotYet, Code::NotYet, Code::Attr]);
+}
+
+/// A process `p` that sends message `name` to `to` with key `k` and the values `in`.
+fn sender(to: &str, name: &str, key: &str, vars: &str) -> String {
+    let vars = if vars.is_empty() {
+        String::new()
+    } else {
+        format!(" in={vars}")
+    };
+    format!(
+        "process p\ndata k: {key}\ndata v: int\ndata w: text\nstart s\nthrow t message \"{name}\" [to={to} key=k{vars}]\n\
+         end e\ns -> t -> e\n"
+    )
+}
+
+/// The codes of the diagnostics of the sender (file `p.statur`), checked together with `others`.
+fn sender_codes(sender: &str, others: &[(&str, &str)]) -> Vec<Code> {
+    let mut files = vec![("p.statur", sender)];
+    files.extend_from_slice(others);
+    diagnostics(&files)
+        .iter()
+        .filter(|d| d.file == "p.statur")
+        .map(|d| d.code)
+        .collect()
+}
+
+// LANG-017: the target is a process of the deployment that receives the name, in any of the ways it can.
+#[test]
+fn msg_target() {
+    let q = [("q.statur", RECEIVER)];
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", "v"), &q),
+        [Code::NotYet]
+    );
+    assert_eq!(
+        sender_codes(&sender("nobody", "m", "text", "v"), &q),
+        [Code::NotYet, Code::MsgTarget]
+    );
+    assert_eq!(
+        sender_codes(&sender("q", "unknown", "text", "v"), &q),
+        [Code::NotYet, Code::MsgTarget]
+    );
+    // a missing target is not reported if a file of the bundle could not be read
+    assert_eq!(
+        sender_codes(
+            &sender("nobody", "m", "text", "v"),
+            &[("x.statur", "foo\n")]
+        ),
+        [Code::NotYet]
+    );
+    // receivers: message start, boundary event, start of an event sub-process, a call under the id of its node
+    let target =
+        |nodes: &str| format!("process q\ndata k: text correlation\ndata v: int\nstart s{nodes}\n");
+    let receivers = [
+        " message \"m\" [out=v]\nend e\ns -> e",
+        "\nservice a\nboundary x message \"m\" on a [out=v]\nend e\nend f\ns -> a -> e\nx -> f",
+        "\nsubprocess b\n  start bs\n  service x\n  end be\n  bs -> x -> be\n  subprocess h event\n    start hs message \"m\" [out=v]\n    end he\n    hs -> he\nend e\ns -> b -> e",
+    ];
+    for nodes in receivers {
+        let q = target(nodes);
+        assert_eq!(
+            sender_codes(&sender("q", "m", "text", "v"), &[("q.statur", &q)]),
+            [Code::NotYet],
+            "{q}"
+        );
+    }
+    let calling = target("\ncall c [process=b]\nend e\ns -> c -> e");
+    let callee = "process b\nstart s\ncatch w message \"m\"\nend e\ns -> w -> e\n";
+    let bundle = [("q.statur", calling.as_str()), ("b.statur", callee)];
+    assert_eq!(
+        sender_codes(&sender("q", "c.m", "text", ""), &bundle),
+        [Code::NotYet]
+    );
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", ""), &bundle),
+        [Code::NotYet, Code::MsgTarget]
+    );
+    // inside a call, the message start of the called process does not receive (TRANS-024)
+    let starting = "process b\ndata k: text correlation\nstart s message \"m\"\nend e\ns -> e\n";
+    let bundle = [("q.statur", calling.as_str()), ("b.statur", starting)];
+    assert_eq!(
+        sender_codes(&sender("q", "c.m", "text", ""), &bundle),
+        [Code::NotYet, Code::MsgTarget]
+    );
+    // a called process sends under the names of the receiver
+    let sending = "process b\ndata k: text\nstart s\nthrow t message \"m\" [to=q key=k]\nend e\ns -> t -> e\n";
+    let caller = "process a\ndata k: text\nstart s\ncall c [process=b in=k]\nend e\ns -> c -> e\n";
+    let codes: Vec<Code> = diagnostics(&[
+        ("a.statur", caller),
+        ("b.statur", sending),
+        ("q.statur", RECEIVER),
+    ])
+    .iter()
+    .map(|d| d.code)
+    .collect();
+    assert_eq!(codes, [Code::NotYet, Code::NotYet]);
+}
+
+// LANG-017: the key is text or int, and the target has a correlation variable of its type.
+#[test]
+fn msg_key() {
+    let q = [("q.statur", RECEIVER)];
+    assert_eq!(
+        sender_codes(&sender("q", "m", "bool", "v"), &q),
+        [Code::NotYet, Code::MsgKey]
+    );
+    assert_eq!(
+        sender_codes(&sender("q", "m", "int", "v"), &q),
+        [Code::NotYet, Code::MsgKey]
+    );
+    assert_eq!(
+        sender_codes(&sender("q", "m", "int[0..9]", "v"), &q),
+        [Code::NotYet, Code::MsgKey]
+    );
+    let plain = RECEIVER.replace(" correlation", "");
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", "v"), &[("q.statur", &plain)]),
+        [Code::NotYet, Code::MsgKey]
+    );
+}
+
+// LANG-017, DATA-007: every variable of `in` is declared in the target with its type and written by the message.
+#[test]
+fn msg_data() {
+    let q = [("q.statur", RECEIVER)];
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", "v"), &q),
+        [Code::NotYet]
+    );
+    // `w` is not declared in q, `done` writes nothing, `k` is the key, not a value of `m`
+    for (name, vars) in [("m", "w"), ("done", "v"), ("m", "v,k")] {
+        assert_eq!(
+            sender_codes(&sender("q", name, "text", vars), &q),
+            [Code::NotYet, Code::MsgData],
+            "{name} {vars}"
+        );
+    }
+    let other_type = RECEIVER.replace("data v: int", "data v: text");
+    assert_eq!(
+        sender_codes(&sender("q", "m", "text", "v"), &[("q.statur", &other_type)]),
+        [Code::NotYet, Code::MsgData]
+    );
+    // a message that a called process receives writes its variables under the id of the call node, which no `in`
+    // list can name
+    let calling = "process q\ndata k: text correlation\ndata v: int\nstart s\ncall c [process=b]\nend e\n\
+                   s -> c -> e\n";
+    let callee =
+        "process b\ndata v: int\nstart s\ncatch w message \"m\" [out=v]\nend e\ns -> w -> e\n";
+    let bundle = [("q.statur", calling), ("b.statur", callee)];
+    assert_eq!(
+        sender_codes(&sender("q", "c.m", "text", ""), &bundle),
+        [Code::NotYet]
+    );
+    assert_eq!(
+        sender_codes(&sender("q", "c.m", "text", "v"), &bundle),
+        [Code::NotYet, Code::MsgData]
     );
 }
 

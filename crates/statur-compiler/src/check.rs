@@ -1,7 +1,7 @@
 //! The checks on the process graph of a bundle: data declarations, attributes, events, edges, gateways, types of the
 //! conditions (LANG-002), exhaustiveness over control data (LANG-005), the approximation of LANG-012, calls between
-//! the processes of the bundle (LANG-008) and the constructs of later milestones (LANG-011). Every check reads only
-//! the graph, never the text.
+//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`) and the
+//! constructs of later milestones (LANG-011). Every check reads only the graph, never the text.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +11,8 @@ use crate::graph::{
     Attr, Block, Cond, DataDecl, Edge, Event, Kind, Node, Process, Type, Value, duration_millis,
 };
 use crate::parse::is_id;
+
+mod messages;
 
 /// Above this number of value combinations, a split with conditions needs a default edge (LANG-005).
 pub const MAX_COMBINATIONS: u128 = 4096;
@@ -163,6 +165,7 @@ pub fn check(processes: &[Process], complete: bool) -> Vec<Diagnostic> {
         ck.process(p);
     }
     ck.calls(processes, complete);
+    ck.sends(processes, complete);
     ck.diagnostics
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     ck.diagnostics
@@ -243,6 +246,7 @@ impl<'a> Checker<'a> {
             self.block(p, b, owner, &owner_of);
         }
         self.messages(p, &blocks);
+        self.correlation(p);
     }
 
     fn data_decl(&mut self, p: &Process, d: &DataDecl) {

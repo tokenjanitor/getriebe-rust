@@ -209,13 +209,17 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   sub-process (`E-MSG-TARGET`); it declares a correlation variable of the type of `key` (`E-MSG-KEY`); and every
   variable of `in` is declared in the target with the same type and is written by the message there, that is, named in
   the `out` lists of the nodes of that name (`E-MSG-DATA`). A variable of that `out` list that `in` leaves out keeps
-  its value. The names a called process sends are those of the receiver; the names it receives follow TRANS-016.
+  its value. The names a called process sends are those of the receiver; the names it receives follow TRANS-016: in the
+  calling process they are named under the id of the call node (`c.reminder`), and so are the variables their messages
+  write (`c.amount`). No `in` list can name such a variable, so a message to a name of a called process carries no
+  values (`E-MSG-DATA` otherwise). Inside a call the message start of the called process receives nothing (TRANS-024).
 - **LANG-018** A `start` node at the top level of a process with a message trigger is its message start: one per
   process (LANG-012), with `out` naming the variables that the message writes, and not the correlation variable, which
   the key of the message sets (`E-CORR-WRITE`). A process with a message start declares a correlation variable
-  (`E-CORR-MISSING`), and no catch, receive task or message boundary event of the process has the name of the start
-  (`E-ATTR`). In the block of an event sub-process a start with a message is the trigger of the handler (LANG-014),
-  not a message start.
+  (`E-CORR-MISSING`), and no other node of the process receives the name of the start (`E-ATTR`): no catch, receive
+  task, message boundary event or message start of an event sub-process, and no such node of a called process under
+  the name of TRANS-016. In the block of an event sub-process a start with a message is the trigger of the handler
+  (LANG-014), not a message start.
 
 - **LANG-019** A node with `multi` (`parallel` or `sequential`) and `count` runs its body once per copy. The body is a
   handler task, a call activity or an embedded sub-process (`E-ATTR` for any other kind, for `multi` without `count`
@@ -316,7 +320,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary
 events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to
 messages between instances. They are reported once those constructs are translated; until then the construct itself
-gives `E-NOT-YET`. A model may produce several diagnostics in one run.
+gives `E-NOT-YET`, except for messages between instances, whose codes are reported already, next to the `E-NOT-YET` of
+the correlation variable, of the nodes that send and of the message start. A model may produce several diagnostics in
+one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or
