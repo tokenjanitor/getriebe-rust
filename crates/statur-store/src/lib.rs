@@ -1,6 +1,7 @@
 //! Store of Statur: the embedded SQLite store (see `docs/adr/0006-embedded-store-sqlite.md`), the store thread that
 //! owns its writing connection, an in-memory model store that serves as the oracle in differential tests, a wrapper
-//! that injects commit and sync errors, and the description of a net with a firing step for tests.
+//! that injects commit and sync errors, the description of a net with a firing step for tests, and the reference
+//! stepper of the execution semantics.
 //!
 //! The store is part of the shell: it is tested, not proven. Both stores implement [`Store`]; every write is one call
 //! and, in the SQLite store, one transaction: a firing with its instance data, its outbox entries and a version check
@@ -11,16 +12,18 @@
 //!
 //! - `data`: instance data, their schema with domains, the writes of a firing and the errors of their check;
 //! - `expr`: expressions over instance data, guards and data functions as lists of assignments;
+//! - `exec`: the reference stepper, the execution of a deployed process as one transition system;
 //! - `store`: the store interface and its types;
 //! - `sqlite`: the SQLite store, its reading connections and its rules for outbox entries;
 //! - `thread`: the store thread with its bounded queue and group commit;
 //! - `profile`: the durability profiles and the one place that opens connections;
-//! - `model`: the model store;
+//! - `model`: the model store, whose instances are states of the reference stepper;
 //! - `fault`: fault injection at the store interface;
 //! - `driver`: the description of a net, a firing step for tests and the consistency check of an instance.
 
 pub mod data;
 pub mod driver;
+pub mod exec;
 pub mod expr;
 pub mod fault;
 pub mod model;

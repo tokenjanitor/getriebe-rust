@@ -7,13 +7,14 @@
 //! DATA-005); the shell (`statur-shell`) runs instances with a fair choice instead. The step leaves the check of the
 //! writes to the store.
 
-use crate::data::{Data, DataSchema, Value, Writes, apply_writes};
+use crate::data::{Data, DataSchema, Writes};
+use crate::exec::{self, Kind, Reply, State};
 use crate::expr::{self, Assignment, EvalError, Expr};
 use crate::store::{
-    Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxId, Outcome,
-    Record, Store, StoreError, is_complete,
+    Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxEntry,
+    OutboxId, Outcome, Record, Store, StoreError, is_complete,
 };
-use statur_core::net::{Binding, Id, Marking, Net, Output};
+use statur_core::net::{Binding, Id, Marking, Net};
 use std::collections::BTreeMap;
 
 /// What the shell adds to a transition of the net core: one effect spec per effect request, in request order, the
@@ -137,26 +138,28 @@ pub fn fire_next<S: Store + ?Sized>(
     }
 }
 
-/// Checks the stored instance `id` and returns it:
+/// Checks the stored instance `id` and returns it. The check replays the journal through the reference stepper
+/// (`exec`), from the initial counts, and compares the state it reaches with the stored instance:
 ///
-/// - the journal has one record per version, and its replay from the initial counts, firing by firing and token by
-///   token through the net core, yields the stored marking (FIRE-004);
-/// - the instance is marked complete exactly when its journal ends with the completion record, which is its only
-///   completion record, and exactly when it is complete: no token, no open outbox entry and no enabled transition
-///   (FIRE-008, STORE-011);
-/// - the outbox entries of the instance are exactly those that the firings of the journal requested, with the ids of
-///   FIRE-009 and the places and deadlines of the outputs;
-/// - every inbox record answers an entry created earlier, and every entry is answered at most once: exactly the closed
-///   entries are answered (FIRE-007, STORE-010), each into the place that fits its outcome, a timer with its deadline
-///   as the timestamp (TIME-002), a result after at least one attempt and a failure at the attempt limit (CONC-008);
+/// - the journal has one record per version, and the stepper takes every record: each firing is enabled in the net
+///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open
+///   entry that an earlier firing created, into the place that fits it, a timer with its deadline as the timestamp
+///   (TIME-002), and writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010,
+///   DATA-003, EXEC-005);
+/// - the stored marking, instance data and version are those of the stepper (FIRE-004, DATA-004), and the proven
+///   replay of the net core yields the same marking;
+/// - the instance is complete exactly when the stepper completed it, with the completion as the last record, right
+///   after the step that left the instance complete (FIRE-008, STORE-011, EXEC-007); like a store, the replay decides
+///   that without guards and data functions, and the marking alone agrees (`store::is_complete`);
+/// - the outbox entries of the instance are exactly those of the stepper, with the ids of FIRE-009, the places and
+///   deadlines of the outputs, the handler, attempt limit, lease duration and result variables of the effect specs in
+///   `description`, the inputs copied after the writes (FIRE-010), and the same state; an effect has an attempt at
+///   most its attempt limit and a lease exactly from its first attempt, a result after at least one attempt and a
+///   failure at the attempt limit (CONC-008);
 /// - the live inbox tokens name the entries their records answered;
-/// - replaying the recorded values, without data functions, yields the stored instance data (DATA-004), every
-///   recorded write passes the check of `schema` (DATA-002), and only firings and results write (DATA-003, FIRE-011);
 /// - every firing was enabled when it fired (EXEC-003): on the replayed instance data before it, the guard of its
-///   transition holds (DATA-005) and its data function evaluates to exactly the recorded writes (DATA-003);
-/// - every effect entry carries the handler, attempt limit, lease duration, input variables and result variables of
-///   its spec in `description`, its inputs are the values of its input variables after the firing that created it
-///   (FIRE-010), and a result writes only result variables of its entry (FIRE-011).
+///   transition holds (DATA-005) and its data function evaluates to exactly the recorded writes (DATA-003), as the
+///   stepper's firing step computes them.
 ///
 /// The check needs the description that the instance was fired with; a store does not keep it.
 pub fn check<S: Store + ?Sized>(
@@ -187,7 +190,6 @@ fn check_with<S: Store + ?Sized>(
     id: InstanceId,
     described: bool,
 ) -> Result<Instance, StoreError> {
-    let schema = &description.schema;
     let corrupt = |what: String| StoreError::Corrupt(format!("instance {id}: {what}"));
     let instance = store.load(net, id)?;
     let journal = store.journal(id)?;
@@ -199,70 +201,56 @@ fn check_with<S: Store + ?Sized>(
             journal.len()
         )));
     }
-    let mut m = Marking::initial(net, &instance.counts, instance.marking.start_time())?;
-    let mut requested: BTreeMap<OutboxId, Output> = BTreeMap::new();
-    let mut answered: BTreeMap<OutboxId, (usize, u64)> = BTreeMap::new();
+    // The stores decide completion without guards and data functions, so the replay does too.
+    let unguarded = Description {
+        schema: description.schema.clone(),
+        transitions: Vec::new(),
+    };
+    let start = instance.marking.start_time();
+    let mut state = State::create(net, &unguarded, id, &instance.counts, start, &Data::new())
+        .map_err(|r| corrupt(format!("the instance does not start: {r}")))?;
     let mut live: BTreeMap<Id, OutboxId> = BTreeMap::new();
-    let stored: BTreeMap<OutboxId, _> = outbox.iter().map(|e| (e.id, e)).collect();
-    let mut data = Data::new();
     for (i, record) in journal.iter().enumerate() {
         let position = i as u64 + 1;
+        // FIRE-008: the step before left the instance complete; this record must be its completion.
+        if state.position >= position {
+            if *record != Record::Complete {
+                return Err(corrupt(format!(
+                    "record {position} is not the completion that the step before it requires"
+                )));
+            }
+            continue;
+        }
         match record {
             Record::Fire {
                 transition,
                 binding,
                 writes,
             } => {
-                let firing = m
-                    .fire(net, *transition, binding.clone())
-                    .map_err(|e| corrupt(format!("record {position} does not fire: {e:?}")))?;
-                for k in binding.consumed.iter().flatten() {
-                    live.remove(k);
-                }
                 // EXEC-003, DATA-003, DATA-005: the guard held and the data function computed the writes, on the data
                 // at the version the firing checked.
-                match description.evaluate(*transition, &data) {
-                    _ if !described => {}
-                    Ok(Some(w)) if w == *writes => {}
-                    other => {
-                        return Err(corrupt(format!(
-                            "record {position} is no firing of the description: {other:?}"
-                        )));
-                    }
-                }
-                apply(schema, &mut data, writes)
-                    .map_err(|what| corrupt(format!("record {position}: {what}")))?;
-                let mut specs = description.effects(*transition).iter();
-                for o in firing.outputs {
-                    let index = match o {
-                        Output::Effect { index, .. } | Output::Timer { index, .. } => index,
-                    };
-                    let eid = OutboxId {
-                        instance: id,
-                        position,
-                        index,
-                    };
-                    // The entry follows its spec, and its inputs are copied after the writes of the firing (FIRE-010).
-                    let spec = match o {
-                        Output::Effect { .. } => specs.next(),
-                        Output::Timer { .. } => None,
-                    };
-                    if let (Some(EntryKind::Effect(e)), Some(spec)) =
-                        (stored.get(&eid).map(|e| &e.kind), spec)
-                    {
-                        let follows = e.handler == spec.handler
-                            && e.attempt_limit == spec.attempt_limit
-                            && e.lease_duration == spec.lease_duration
-                            && e.inputs.keys().eq(spec.inputs.iter())
-                            && e.results == spec.results;
-                        let copied = e.inputs.iter().all(|(n, v)| data.get(n) == v.as_ref());
-                        if !follows || !copied {
+                if described {
+                    match exec::evaluate(description, &state.data, *transition) {
+                        Ok(w) if w == *writes => {}
+                        other => {
                             return Err(corrupt(format!(
-                                "entry {eid} does not fit its spec or the data after record {position}"
+                                "record {position} is no firing of the description: {other:?}"
                             )));
                         }
                     }
-                    requested.insert(eid, o);
+                }
+                state
+                    .fire(
+                        net,
+                        &unguarded,
+                        *transition,
+                        binding.clone(),
+                        description.effects(*transition),
+                        writes,
+                    )
+                    .map_err(|r| corrupt(format!("record {position} does not fire: {r}")))?;
+                for k in binding.consumed.iter().flatten() {
+                    live.remove(k);
                 }
             }
             Record::Inbox {
@@ -271,62 +259,69 @@ fn check_with<S: Store + ?Sized>(
                 answers,
                 values,
             } => {
-                let write = m.write_inbox(net, *place, *time).map_err(|e| {
-                    corrupt(format!("record {position} writes no inbox token: {e:?}"))
-                })?;
-                if !requested.contains_key(answers) {
-                    return Err(corrupt(format!(
-                        "record {position} answers {answers}, which no earlier firing requested"
-                    )));
-                }
-                if answered.insert(*answers, (*place, *time)).is_some() {
-                    return Err(corrupt(format!("entry {answers} is answered twice")));
-                }
-                // FIRE-011: only a result token writes, and only into result variables of its entry.
-                let results = match (requested.get(answers), stored.get(answers).map(|e| &e.kind)) {
-                    (Some(Output::Effect { result, .. }), Some(EntryKind::Effect(e)))
-                        if result == place =>
-                    {
-                        Some(&e.results)
+                // The token that the record stands for: a timer's, or an effect's result or failure by its place.
+                let reply = match state.entries.get(answers).map(|e| &e.kind) {
+                    Some(Kind::Timer { .. }) if values.is_empty() => Some(Reply::Timer),
+                    Some(Kind::Effect(e)) if e.result_place == *place => Some(Reply::Result {
+                        time: *time,
+                        values: values.clone(),
+                    }),
+                    Some(Kind::Effect(e)) if e.failure_place == *place && values.is_empty() => {
+                        Some(Reply::Failure { time: *time })
                     }
                     _ => None,
                 };
-                let fits = match results {
-                    Some(results) => values.keys().all(|n| results.contains(n)),
-                    None => values.is_empty(),
-                };
-                if !fits {
+                let answered = reply
+                    .ok_or_else(|| format!("no token of entry {answers} fits it"))
+                    .and_then(|reply| {
+                        state
+                            .answer(net, &unguarded, *answers, &reply)
+                            .map_err(|r| r.to_string())
+                    })
+                    .map_err(|what| corrupt(format!("record {position} is refused: {what}")))?;
+                if answered.place != *place || answered.time != *time {
                     return Err(corrupt(format!(
-                        "record {position} writes values its answer may not write"
+                        "record {position} writes into place {place} at {time}, entry {answers} into {} at {}",
+                        answered.place, answered.time
                     )));
                 }
-                apply(schema, &mut data, &values_as_writes(values))
-                    .map_err(|what| corrupt(format!("record {position}: {what}")))?;
-                live.insert(write.token.id, *answers);
+                live.insert(answered.token.id, *answers);
             }
-            Record::Complete if position == journal.len() as u64 => {}
             Record::Complete => {
                 return Err(corrupt(format!(
-                    "the completion is record {position}, not the last one"
+                    "record {position} is a completion that the replay does not reach"
                 )));
             }
         }
     }
-    // FIRE-008, STORE-011: marked complete exactly when the journal ends with the completion, and that exactly when the
-    // instance is complete.
-    let recorded = matches!(journal.last(), Some(Record::Complete));
-    let open = outbox.iter().any(|e| e.state == EntryState::Open);
-    let complete = is_complete(net, &m, open);
-    if instance.completed != recorded || recorded != complete {
+    if state.position != instance.version {
         return Err(corrupt(format!(
-            "marked complete: {}, completion recorded: {recorded}, complete: {complete}",
-            instance.completed
+            "the journal ends at {}, the replay at {} (a missing completion)",
+            instance.version, state.position
+        )));
+    }
+    // FIRE-008, STORE-011: marked complete exactly when the replay completed the instance.
+    if instance.completed != state.complete {
+        return Err(corrupt(format!(
+            "marked complete: {}, completed by the replay: {}",
+            instance.completed, state.complete
+        )));
+    }
+    let m = state
+        .marking(net)
+        .map_err(|r| corrupt(format!("the replayed marking: {r}")))?;
+    // The same, read from the replayed marking alone, independently of the stepper.
+    let open = outbox.iter().any(|e| e.state == EntryState::Open);
+    if instance.completed != is_complete(net, &m, open) {
+        return Err(corrupt(format!(
+            "marked complete: {}, but complete in the net: {}",
+            instance.completed, !instance.completed
         )));
     }
     if m != instance.marking {
         return Err(corrupt("the replay differs from the marking".to_string()));
     }
-    if data != instance.data {
+    if state.data != instance.data {
         return Err(corrupt(
             "the replay differs from the instance data".to_string(),
         ));
@@ -337,56 +332,19 @@ fn check_with<S: Store + ?Sized>(
         Ok(replayed) if replayed == m => {}
         other => return Err(corrupt(format!("the journal does not replay: {other:?}"))),
     }
-    if requested.keys().ne(stored.keys()) {
+    if !outbox
+        .iter()
+        .map(|e| e.id)
+        .eq(state.entries.keys().copied())
+    {
         return Err(corrupt(
             "the outbox entries differ from the requests of the journal".to_string(),
         ));
     }
-    for (eid, output) in &requested {
-        let entry = stored[eid];
-        let fits = match (output, &entry.kind) {
-            (
-                Output::Effect {
-                    result, failure, ..
-                },
-                EntryKind::Effect(e),
-            ) if e.result_place == *result
-                && e.failure_place == *failure
-                && e.attempt <= e.attempt_limit =>
-            {
-                match (entry.state, answered.get(eid)) {
-                    (EntryState::Open, None) => true,
-                    (EntryState::Closed(Outcome::Result), Some(&(p, _))) => {
-                        p == *result && e.attempt >= 1
-                    }
-                    (EntryState::Closed(Outcome::Failed), Some(&(p, _))) => {
-                        p == *failure && e.attempt == e.attempt_limit
-                    }
-                    _ => false,
-                }
-            }
-            (
-                Output::Timer {
-                    place, deadline, ..
-                },
-                EntryKind::Timer {
-                    place: p,
-                    deadline: d,
-                },
-            ) if p == place && d == deadline => match (entry.state, answered.get(eid)) {
-                (EntryState::Open, None) => true,
-                (EntryState::Closed(Outcome::Fired), Some(&(p, t))) => {
-                    p == *place && t == *deadline
-                }
-                _ => false,
-            },
-            _ => return Err(corrupt(format!("entry {eid} differs from its request"))),
-        };
-        if !fits {
+    for (stored, (eid, entry)) in outbox.iter().zip(&state.entries) {
+        if !fits_entry(stored, entry) {
             return Err(corrupt(format!(
-                "entry {eid} is {:?}, answered by {:?}",
-                entry.state,
-                answered.get(eid)
+                "entry {eid} is {stored:?}, the replay has {entry:?}"
             )));
         }
     }
@@ -398,33 +356,38 @@ fn check_with<S: Store + ?Sized>(
     Ok(instance)
 }
 
-/// The values of an effect result as writes.
-fn values_as_writes(values: &Data) -> Writes {
-    values
-        .iter()
-        .map(|(n, v)| (n.clone(), Some(v.clone())))
-        .collect()
-}
-
-/// Applies the recorded `writes` to `data`, after checking them against `schema` as DATA-002 requires: a value is
-/// declared, of its type, in its domain and within the limit of a value; an unset write is declared.
-fn apply(schema: &DataSchema, data: &mut Data, writes: &Writes) -> Result<(), String> {
-    for (name, value) in writes {
-        let fits = match (schema.variable(name), value) {
-            (Some(v), Some(value)) => {
-                v.ty == value.ty() && v.contains(value) && value.size() <= schema.limits.value
-            }
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if !fits {
-            return Err(format!("the write of {name:?} fails the check"));
+/// Whether the stored outbox entry `stored` is the stepper's entry `entry` with a lease that fits it (CONC-008): an
+/// attempt at most the attempt limit, a lease expiry exactly from the first attempt, a result after at least one
+/// attempt and a failure at the attempt limit.
+fn fits_entry(stored: &OutboxEntry, entry: &exec::Entry) -> bool {
+    if stored.state != entry.state {
+        return false;
+    }
+    match (&stored.kind, &entry.kind) {
+        (
+            EntryKind::Timer { place, deadline },
+            Kind::Timer {
+                place: p,
+                deadline: d,
+            },
+        ) => place == p && deadline == d,
+        (EntryKind::Effect(s), Kind::Effect(e)) => {
+            let same = s.handler == e.handler
+                && s.result_place == e.result_place
+                && s.failure_place == e.failure_place
+                && s.attempt_limit == e.attempt_limit
+                && s.lease_duration == e.lease_duration
+                && s.inputs == e.inputs
+                && s.results == e.results;
+            let lease = s.attempt <= s.attempt_limit && s.expiry.is_some() == (s.attempt > 0);
+            let outcome = match stored.state {
+                EntryState::Closed(Outcome::Result) => s.attempt >= 1,
+                EntryState::Closed(Outcome::Failed) => s.attempt == s.attempt_limit,
+                EntryState::Closed(Outcome::Fired) => false,
+                EntryState::Open => true,
+            };
+            same && lease && outcome
         }
+        _ => false,
     }
-    apply_writes(data, writes);
-    if !writes.is_empty() && data.values().map(Value::size).sum::<usize>() > schema.limits.instance
-    {
-        return Err("the instance data exceed the limit".to_string());
-    }
-    Ok(())
 }

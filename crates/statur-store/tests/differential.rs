@@ -1064,7 +1064,8 @@ fn differential(
 }
 
 // FIRE-001, FIRE-002, FIRE-004, FIRE-007, FIRE-008, FIRE-009, FIRE-010, FIRE-011, STORE-001, STORE-003, STORE-009,
-// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004, DATA-005, DATA-006, EXEC-003: on random nets
+// STORE-010, STORE-011, NET-003, DATA-001, DATA-002, DATA-003, DATA-004, DATA-005, DATA-006, EXEC-003, EXEC-004,
+// EXEC-005, EXEC-007: on random nets
 // with effects, timers and random schemas with domains the SQLite store behaves exactly like the model store: firings
 // with their writes (unset writes included) and outbox entries with their inputs, completions, leases, answers with
 // their values and the outbox scan, including failed writes (also those to complete instances), which change nothing.

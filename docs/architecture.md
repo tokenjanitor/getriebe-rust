@@ -23,8 +23,9 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 - **Store** (crate `statur-store`): satisfies the store contract (see [spec](spec/firing.md)). The embedded
   implementation is SQLite in WAL mode behind the store thread, which owns the only writing connection, commits the
   writes waiting in its bounded queue together (group commit) and replies only after the commit
-  ([ADR 0006](adr/0006-embedded-store-sqlite.md)); readers serve scans and tools. An in-memory model store serves as
-  test oracle.
+  ([ADR 0006](adr/0006-embedded-store-sqlite.md)); readers serve scans and tools. The reference stepper is the
+  execution of a deployed process ([spec](spec/execution.md)) as a pure function; an in-memory model store built on it
+  serves as test oracle.
 - **Shell** (crate `statur-shell`): input and output around the net core (scheduler, firing workers, effect handlers
   with leases, timer service, later delivery of messages between instances). Its logic is a state machine without
   input and output of its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)): instances
