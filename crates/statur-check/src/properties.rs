@@ -1,7 +1,7 @@
 //! The properties as evaluations on the explored graph (SOUND-005 to SOUND-008, SOUND-014).
 //!
 //! A verdict never reads `Holds` unless the search ended with every reachable state explored and none left out under
-//! `P-SAFE`. A violation that is certain without the rest of the graph stands: a state over the bound, and a state
+//! `P-SAFE`. A violation that is certain without the rest of the graph stands: a state over its capacity, and a state
 //! without any move that is not complete.
 
 use crate::config::{Configuration, Policy, Property};
@@ -106,8 +106,8 @@ fn reaches_completion(graph: &Graph) -> Vec<bool> {
 /// `P-COMPLETE` (SOUND-005): from every reachable state a complete state is reachable.
 ///
 /// With the whole graph, the stuck states are those the backward search does not reach. The counterexample is the
-/// shortest run to a stuck state without a move, where the instance hangs; if there is none (a loop that cannot be
-/// left), the shortest run to a stuck state. Without the whole graph only the states without a move are certain.
+/// shortest run to a stuck state in which nothing but a message can move the instance, where it hangs; if there is
+/// none (a loop that cannot be left), the shortest run to a stuck state. Without the whole graph only the states without a move are certain.
 fn complete(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>), CheckError> {
     let is_dead_end = |i: usize| graph.nodes[i].kind == NodeKind::DeadEnd;
     let stuck: Vec<usize> = if graph.exhaustive() {
@@ -127,7 +127,7 @@ fn complete(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>
     let target = stuck
         .iter()
         .copied()
-        .find(|&i| is_dead_end(i))
+        .find(|&i| graph.nodes[i].quiet)
         .unwrap_or(first);
     let finding = Finding::Stuck {
         counterexample: counterexample(explorer, graph, target as u32)?,
@@ -139,7 +139,7 @@ fn complete(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>
     Ok((Verdict::Violated, vec![finding]))
 }
 
-/// `P-SAFE` (SOUND-006): no place holds more tokens than the bound.
+/// `P-SAFE` (SOUND-006): no place holds more tokens than its capacity.
 fn safe(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>), CheckError> {
     if let Some((node, place, tokens)) = graph.first_unsafe {
         let finding = Finding::Unsafe {

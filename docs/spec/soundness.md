@@ -88,8 +88,8 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 
 - **SOUND-005** `P-COMPLETE` (option to complete): from every reachable state a complete state (EXEC-007, in which no
   transition is possibly enabled) is reachable. A reachable state from which none is reachable is a *stuck state*; the
-  counterexample is the shortest run to a stuck state in which the instance hangs, one without a move, and the diagnosis
-  names the node at which it waits (`E-SOUND-STUCK`). The report also gives the length of the shortest run to any stuck
+  counterexample is the shortest run to a stuck state in which the instance hangs, one that no step but the arrival of
+  a message can move, and the diagnosis names the node at which it waits (`E-SOUND-STUCK`). The report also gives the length of the shortest run to any stuck
   state, the point from which completion is lost; where the whole model is doomed that is the creation, and a run to
   it would show nothing. Where no state hangs, because steps remain possible but none leads to completion (a loop
   without an exit), the counterexample is the shortest run to a stuck state, the diagnosis names the nodes that take

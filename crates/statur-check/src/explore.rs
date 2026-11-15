@@ -14,10 +14,11 @@
 
 use crate::config::Configuration;
 use crate::guard::{Abstract, Tri, Write};
-use crate::process::Process;
 use crate::report::{EndState, OpenRequest, Step, StepKind, Waiting};
 use statur_core::net::{Net, NetError, Request};
-use statur_store::exec::{Inbox, Kind, Refusal, Reply, State};
+use statur_store::deploy::{InboxKind, Process};
+use statur_store::exec::{Kind, Refusal, Reply, State};
+use statur_store::store::Message;
 use statur_store::{Data, Domain, EntryState, Type, Value, Variable, Writes};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -108,7 +109,7 @@ fn domain_of(name: &str, v: &Variable) -> Result<Vec<Value>, CheckError> {
 }
 
 /// The writes of one choice of the environment, and the choices in it that the model leaves open.
-type Alternative = (Writes, Vec<(String, Option<Value>)>);
+type Alternative = (Writes, Vec<Chosen>);
 
 /// What the environment chooses for a control variable that a move writes.
 enum Choice {
@@ -120,6 +121,21 @@ enum Choice {
     ValuesOrUnset,
     /// Any value of the domain, or none: an effect result may leave a result variable as it is (FIRE-011).
     ValuesOrLeave,
+}
+
+/// A choice the model leaves open: a variable and its value, or none.
+type Chosen = (String, Option<Value>);
+
+/// A move of the environment on an outbox entry: its kind, the reply and the choices it leaves open.
+type Answer = (StepKind, Reply, Vec<Chosen>);
+
+/// The moves from a state, and whether the instance is complete there (EXEC-007).
+pub(crate) struct Expansion {
+    pub moves: Vec<Move>,
+    pub complete: bool,
+    /// Whether nothing but the arrival of a message can move the instance, and it is not complete: it hangs unless a
+    /// message helps.
+    pub quiet: bool,
 }
 
 /// A move from a state: its step in the terms of a counterexample, and the state it leads to.
@@ -152,6 +168,8 @@ pub(crate) struct Node {
     pub slot: u32,
     pub depth: u32,
     pub kind: NodeKind,
+    /// Whether the state hangs unless a message arrives (see `Expansion::quiet`); set when it is explored.
+    pub quiet: bool,
 }
 
 /// The explored graph (SOUND-002): nodes in the order of their creation, which is breadth-first order, and edges with
@@ -188,7 +206,10 @@ pub(crate) struct Explorer<'a> {
     net: Net,
     controls: Vec<Control>,
     budget: usize,
-    bound: usize,
+    /// Whether a place is a message place.
+    message_places: Vec<bool>,
+    /// For every place, the first transition that takes a token from it.
+    consumers: Vec<Option<usize>>,
     /// For an effect request: its transition and the index of the request, by result and failure place.
     effects: BTreeMap<(usize, usize), (usize, usize)>,
     /// For a timer request: its transition and the index of the request, by place.
@@ -202,17 +223,21 @@ impl<'a> Explorer<'a> {
     ) -> Result<Explorer<'a>, CheckError> {
         let description = &process.description;
         description.validate().map_err(CheckError::Description)?;
-        if process.transitions.iter().any(|t| !t.withdraw.is_empty()) {
-            return Err(CheckError::Unsupported(
-                "reset places (the event-based gateway, the cancel of a scope)",
+        let net = process.net.build().map_err(CheckError::Net)?;
+        let places = process.net.places;
+        if !process
+            .inbox
+            .keys()
+            .copied()
+            .eq(process.net.inbox.iter().copied())
+        {
+            return Err(CheckError::Description(
+                "the inbox kinds are not those of the inbox places".to_string(),
             ));
         }
-        let net = process.net()?;
-        // Every inbox place is answered by exactly one request: a place that no request answers into would be a
-        // message place, which the explorer does not cover yet, and two requests that share a place would not be told
-        // apart by the abstract state.
-        let mut answers = vec![0usize; process.places];
-        for request in process.transitions.iter().flat_map(|t| &t.requests) {
+        // Two requests that share an inbox place would not be told apart by the abstract state.
+        let mut answers = vec![0usize; places];
+        for request in process.net.transitions.iter().flat_map(|t| &t.requests) {
             match *request {
                 Request::Effect { result, failure } => {
                     answers[result] += 1;
@@ -221,16 +246,21 @@ impl<'a> Explorer<'a> {
                 Request::Timer { place, .. } => answers[place] += 1,
             }
         }
-        for &p in &process.inbox {
-            if answers[p] == 0 {
-                return Err(CheckError::Unsupported(
-                    "an inbox place that no request answers into (a message place)",
-                ));
-            }
-            if answers[p] > 1 {
-                return Err(CheckError::Unsupported(
-                    "an inbox place that several requests answer into",
-                ));
+        if answers.iter().any(|n| *n > 1) {
+            return Err(CheckError::Unsupported(
+                "an inbox place that several requests answer into",
+            ));
+        }
+        let mut message_places = vec![false; places];
+        for (&p, kind) in &process.inbox {
+            message_places[p] = matches!(kind, InboxKind::Message { .. });
+        }
+        let mut consumers = vec![None; places];
+        for (t, transition) in process.net.transitions.iter().enumerate() {
+            for (p, weight) in transition.pre.iter().enumerate() {
+                if *weight > 0 && consumers[p].is_none() {
+                    consumers[p] = Some(t);
+                }
             }
         }
         let mut controls = Vec::new();
@@ -244,7 +274,7 @@ impl<'a> Explorer<'a> {
         }
         let mut effects = BTreeMap::new();
         let mut timers = BTreeMap::new();
-        for (t, transition) in process.transitions.iter().enumerate() {
+        for (t, transition) in process.net.transitions.iter().enumerate() {
             for (i, request) in transition.requests.iter().enumerate() {
                 match *request {
                     Request::Effect { result, failure } => {
@@ -261,7 +291,8 @@ impl<'a> Explorer<'a> {
             net,
             controls,
             budget: configuration.budget(),
-            bound: configuration.bound,
+            message_places,
+            consumers,
             effects,
             timers,
         };
@@ -293,13 +324,12 @@ impl<'a> Explorer<'a> {
             }
         }
         let data: Data = values.into_iter().collect();
-        // The check takes no process with message places, so no token lies in one.
         let mut state = State::create(
             &self.net,
             &self.process.description,
-            &Inbox::new(),
+            &self.process.inbox,
             0,
-            &self.process.initial,
+            &self.process.counts,
             START,
             &data,
         )
@@ -311,6 +341,8 @@ impl<'a> Explorer<'a> {
     /// Drops what the abstraction forgets and clears the completion flag of the stepper.
     fn normalize(&self, s: &mut State) {
         s.complete = false;
+        // The check keeps no message ids: a message of a name may arrive again (SOUND-003).
+        s.messages.clear();
         s.entries.retain(|_, e| e.state == EntryState::Open);
         for token in &mut s.tokens {
             token.time = s.start;
@@ -319,7 +351,7 @@ impl<'a> Explorer<'a> {
 
     /// The number of tokens in every place.
     fn counts(&self, s: &State) -> Vec<usize> {
-        let mut counts = vec![0; self.process.places];
+        let mut counts = vec![0; self.process.net.places];
         for t in &s.tokens {
             counts[t.place] += 1;
         }
@@ -353,13 +385,18 @@ impl<'a> Explorer<'a> {
         key
     }
 
-    /// The first place that holds more tokens than the bound, with its token count; message places are exempt
-    /// (SOUND-006).
-    fn over_bound(&self, s: &State) -> Option<(usize, usize)> {
+    /// The most tokens place `p` holds (EXEC-010): one. The description does not carry capacities yet; where it does,
+    /// a counter of a join gets the number of its branches here. A message place is exempt (EXEC-006).
+    fn capacity(&self, p: usize) -> Option<usize> {
+        (!self.message_places[p]).then_some(1)
+    }
+
+    /// The first place that holds more tokens than its capacity, with its token count (SOUND-006).
+    fn over_capacity(&self, s: &State) -> Option<(usize, usize)> {
         self.counts(s)
             .into_iter()
             .enumerate()
-            .find(|(_, n)| *n > self.bound)
+            .find(|(p, n)| self.capacity(*p).is_some_and(|c| *n > c))
     }
 
     /// What the environment may choose for the control variables `targets`: the product of the options of every
@@ -404,11 +441,14 @@ impl<'a> Explorer<'a> {
         Ok(out)
     }
 
-    /// Every move from `s`, in a fixed order: the firings by transition, then the moves of the environment by outbox
-    /// entry (SOUND-003, SOUND-004). A move that leads to the same state as an earlier one stays in the list; the
-    /// graph merges them.
-    pub fn moves(&self, s: &State) -> Result<Vec<Move>, CheckError> {
+    /// Every move from `s`, in a fixed order: the firings by transition, the moves of the environment on outbox
+    /// entries (answers, failures, timers) by entry, then the arrivals of messages by place (SOUND-003, SOUND-004). A
+    /// move that leads to the same state as an earlier one stays in the list; the graph merges them. The instance is
+    /// complete when it has no token outside the message places and no move but messages (EXEC-007); a complete
+    /// instance has no move at all.
+    pub fn expand(&self, s: &State) -> Result<Expansion, CheckError> {
         let description = &self.process.description;
+        let inbox = &self.process.inbox;
         let marking = s
             .marking(&self.net)
             .map_err(|refusal| CheckError::Refused {
@@ -455,7 +495,7 @@ impl<'a> Explorer<'a> {
                 match next.fire(
                     &self.net,
                     description,
-                    &Inbox::new(),
+                    inbox,
                     t,
                     binding.clone(),
                     description.effects(t),
@@ -477,6 +517,7 @@ impl<'a> Explorer<'a> {
                         kind: StepKind::Fire,
                         transition: t,
                         request: None,
+                        message: None,
                         open_guard: tri == Tri::Unknown,
                         choices: chosen,
                     },
@@ -488,11 +529,11 @@ impl<'a> Explorer<'a> {
             if entry.state != EntryState::Open {
                 continue;
             }
-            let (kind, (transition, request), replies) = match &entry.kind {
+            // The kind of every move on this entry, with its reply and the choices it leaves open.
+            let (origin, replies): ((usize, usize), Vec<Answer>) = match &entry.kind {
                 Kind::Timer { place, .. } => (
-                    StepKind::Expire,
                     self.timers.get(place).copied().unwrap_or_default(),
-                    vec![(Reply::Timer, Vec::new())],
+                    vec![(StepKind::Expire, Reply::Timer, Vec::new())],
                 ),
                 Kind::Effect(e) => {
                     let names: Vec<&str> = e
@@ -505,7 +546,7 @@ impl<'a> Explorer<'a> {
                         .into_iter()
                         .map(|n| (n, Choice::ValuesOrLeave))
                         .collect();
-                    let replies = self
+                    let mut replies: Vec<Answer> = self
                         .choices(&targets)?
                         .into_iter()
                         .map(|(writes, chosen)| {
@@ -513,17 +554,19 @@ impl<'a> Explorer<'a> {
                                 .into_iter()
                                 .filter_map(|(n, v)| v.map(|v| (n, v)))
                                 .collect();
-                            (
-                                Reply::Result {
-                                    time: s.start,
-                                    values,
-                                },
-                                chosen,
-                            )
+                            let reply = Reply::Result {
+                                time: s.start,
+                                values,
+                            };
+                            (StepKind::Answer, reply, chosen)
                         })
                         .collect();
+                    // The failure of a task with a catcher is a move too (SOUND-003).
+                    if self.consumers[e.failure_place].is_some() {
+                        let failure = Reply::Failure { time: s.start };
+                        replies.push((StepKind::Fail, failure, Vec::new()));
+                    }
                     (
-                        StepKind::Answer,
                         self.effects
                             .get(&(e.result_place, e.failure_place))
                             .copied()
@@ -532,7 +575,7 @@ impl<'a> Explorer<'a> {
                     )
                 }
             };
-            for (reply, chosen) in replies {
+            for (kind, reply, chosen) in replies {
                 let mut next = s.clone();
                 next.answer(&self.net, description, *id, &reply)
                     .map_err(|refusal| CheckError::Refused {
@@ -543,8 +586,9 @@ impl<'a> Explorer<'a> {
                 moves.push(Move {
                     step: Step {
                         kind,
-                        transition,
-                        request: Some(request),
+                        transition: origin.0,
+                        request: Some(origin.1),
+                        message: None,
                         open_guard: false,
                         choices: chosen,
                     },
@@ -552,7 +596,67 @@ impl<'a> Explorer<'a> {
                 });
             }
         }
-        Ok(moves)
+        let outside = s.tokens.iter().any(|t| !self.message_places[t.place]);
+        let complete = moves.is_empty() && !outside;
+        let quiet = moves.is_empty() && !complete;
+        if !complete {
+            self.messages(s, &mut moves)?;
+        }
+        Ok(Expansion {
+            moves,
+            complete,
+            quiet,
+        })
+    }
+
+    /// The arrivals of messages: one for every message place that holds no token (EXEC-006), with the values the
+    /// environment chooses for the control variables the message may write (SOUND-003, SOUND-004).
+    fn messages(&self, s: &State, moves: &mut Vec<Move>) -> Result<(), CheckError> {
+        let description = &self.process.description;
+        for (&place, kind) in &self.process.inbox {
+            let InboxKind::Message { name, writes } = kind else {
+                continue;
+            };
+            if s.tokens.iter().any(|t| t.place == place) {
+                continue;
+            }
+            let targets: Vec<(&str, Choice)> = writes
+                .iter()
+                .filter(|n| self.controls.iter().any(|c| &c.name == *n))
+                .map(|n| (n.as_str(), Choice::ValuesOrLeave))
+                .collect();
+            for (writes, chosen) in self.choices(&targets)? {
+                let values: Data = writes
+                    .into_iter()
+                    .filter_map(|(n, v)| v.map(|v| (n, v)))
+                    .collect();
+                let message = Message {
+                    name: name.clone(),
+                    id: "message".to_string(),
+                    time: s.start,
+                    values,
+                };
+                let mut next = s.clone();
+                next.message(&self.net, description, &self.process.inbox, &message)
+                    .map_err(|refusal| CheckError::Refused {
+                        what: format!("the arrival of message {name:?}"),
+                        refusal,
+                    })?;
+                self.normalize(&mut next);
+                moves.push(Move {
+                    step: Step {
+                        kind: StepKind::Message,
+                        transition: self.consumers[place].unwrap_or_default(),
+                        request: None,
+                        message: Some(name.clone()),
+                        open_guard: false,
+                        choices: chosen,
+                    },
+                    next,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The breadth-first search from the initial states with the budget (SOUND-008): at most `budget` states are
@@ -578,7 +682,7 @@ impl<'a> Explorer<'a> {
             let j = graph.nodes.len() as u32;
             visited.insert(self.key(&state), j);
             let mut kind = NodeKind::Pending;
-            if let Some((place, tokens)) = self.over_bound(&state) {
+            if let Some((place, tokens)) = self.over_capacity(&state) {
                 kind = NodeKind::Unsafe;
                 graph.unsafe_nodes += 1;
                 graph.first_unsafe.get_or_insert((j, place, tokens));
@@ -590,11 +694,16 @@ impl<'a> Explorer<'a> {
                 slot: 0,
                 depth: 0,
                 kind,
+                quiet: false,
             });
             graph.roots += 1;
         }
         'search: while let Some((i, s)) = queue.pop_front() {
-            let moves = self.moves(&s)?;
+            let Expansion {
+                moves,
+                complete,
+                quiet,
+            } = self.expand(&s)?;
             let count = moves.len();
             let mut targets = Vec::with_capacity(count);
             for (slot, m) in moves.into_iter().enumerate() {
@@ -612,7 +721,7 @@ impl<'a> Explorer<'a> {
                         let j = graph.nodes.len() as u32;
                         let depth = graph.nodes[i as usize].depth + 1;
                         let mut kind = NodeKind::Pending;
-                        if let Some((place, tokens)) = self.over_bound(&m.next) {
+                        if let Some((place, tokens)) = self.over_capacity(&m.next) {
                             kind = NodeKind::Unsafe;
                             graph.unsafe_nodes += 1;
                             graph.first_unsafe.get_or_insert((j, place, tokens));
@@ -624,6 +733,7 @@ impl<'a> Explorer<'a> {
                             slot: slot as u32,
                             depth,
                             kind,
+                            quiet: false,
                         });
                         visited.insert(key, j);
                         j
@@ -634,10 +744,11 @@ impl<'a> Explorer<'a> {
             targets.sort_unstable();
             targets.dedup();
             graph.edges.extend(targets.into_iter().map(|j| (i, j)));
-            graph.nodes[i as usize].kind = if count > 0 {
-                NodeKind::Expanded
-            } else if s.tokens.is_empty() {
+            graph.nodes[i as usize].quiet = quiet;
+            graph.nodes[i as usize].kind = if complete {
                 NodeKind::Complete
+            } else if count > 0 {
+                NodeKind::Expanded
             } else {
                 NodeKind::DeadEnd
             };
@@ -665,7 +776,8 @@ impl<'a> Explorer<'a> {
         let mut steps = Vec::with_capacity(slots.len());
         for slot in slots {
             let m = self
-                .moves(&state)?
+                .expand(&state)?
+                .moves
                 .into_iter()
                 .nth(slot)
                 .ok_or_else(|| CheckError::Internal("a path does not replay".to_string()))?;
@@ -678,9 +790,12 @@ impl<'a> Explorer<'a> {
             ));
         }
         let consistent = match graph.nodes[node as usize].kind {
-            NodeKind::DeadEnd => self.moves(&state)?.is_empty() && !state.tokens.is_empty(),
-            NodeKind::Complete => self.moves(&state)?.is_empty() && state.tokens.is_empty(),
-            NodeKind::Unsafe => self.over_bound(&state).is_some(),
+            NodeKind::DeadEnd => {
+                let e = self.expand(&state)?;
+                e.moves.is_empty() && !e.complete
+            }
+            NodeKind::Complete => self.expand(&state)?.complete,
+            NodeKind::Unsafe => self.over_capacity(&state).is_some(),
             NodeKind::Pending | NodeKind::Expanded => true,
         };
         if !consistent {
@@ -738,6 +853,7 @@ impl<'a> Explorer<'a> {
             .collect();
         let waiting = self
             .process
+            .net
             .transitions
             .iter()
             .enumerate()

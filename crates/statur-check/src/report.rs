@@ -34,8 +34,13 @@ pub enum Assumption {
     EffectsAnswer,
     /// Every open timer entry may expire, in any order of the open timers; the check computes with no durations.
     TimersExpireInAnyOrder,
-    /// A failure of an effect is not a move of the environment (TRANS-010).
-    FailuresAreNotMoves,
+    /// A message may arrive for every message place that holds no token, as long as the instance is not complete, also
+    /// again after it was consumed.
+    MessagesMayArrive,
+    /// An effect of a task whose failure some transition consumes (a task with a catcher) may also fail.
+    CaughtTasksMayFail,
+    /// The failure of any other task is not a move; it leaves the instance stuck (TRANS-010).
+    UncaughtFailuresAreNotMoves,
     /// Control variables are exact in the abstract state, including that they are unset; at the creation of an
     /// instance each is unset or holds any value of its domain.
     ControlDataAreExact,
@@ -47,10 +52,12 @@ pub enum Assumption {
 
 impl Assumption {
     /// Every assumption of the exhaustive search, in the order of the report.
-    pub const ALL: [Assumption; 6] = [
+    pub const ALL: [Assumption; 8] = [
         Assumption::EffectsAnswer,
         Assumption::TimersExpireInAnyOrder,
-        Assumption::FailuresAreNotMoves,
+        Assumption::MessagesMayArrive,
+        Assumption::CaughtTasksMayFail,
+        Assumption::UncaughtFailuresAreNotMoves,
         Assumption::ControlDataAreExact,
         Assumption::OtherDataAreFree,
         Assumption::UnknownControlWritesChooseAnyValue,
@@ -62,8 +69,12 @@ impl Assumption {
             Assumption::TimersExpireInAnyOrder => {
                 "every open timer expires, in any order, with no durations"
             }
-            Assumption::FailuresAreNotMoves => {
-                "a failure of an effect is not a move (it leaves the instance stuck)"
+            Assumption::MessagesMayArrive => {
+                "a message may arrive for every empty message place, also again after it was consumed"
+            }
+            Assumption::CaughtTasksMayFail => "an effect of a task with a catcher may also fail",
+            Assumption::UncaughtFailuresAreNotMoves => {
+                "the failure of a task without a catcher is not a move (it leaves the instance stuck)"
             }
             Assumption::ControlDataAreExact => {
                 "control variables are exact; at the start each is unset or has any value; a guard that reads an unset one is not enabled"
@@ -90,7 +101,7 @@ pub struct Exploration {
     pub exhaustive: bool,
     /// Whether the budget cut the search off.
     pub budget_reached: bool,
-    /// The number of states that hold more tokens in a place than the bound, and were not explored further.
+    /// The number of states that hold more tokens in a place than its capacity, and were not explored further.
     pub unsafe_states: usize,
 }
 
@@ -101,6 +112,10 @@ pub enum StepKind {
     Fire,
     /// An effect answers with a result.
     Answer,
+    /// An effect fails, after its last attempt (EXEC-005).
+    Fail,
+    /// A message arrives (EXEC-006); `Step::message` names it.
+    Message,
     /// A timer expires.
     Expire,
 }
@@ -109,8 +124,11 @@ pub enum StepKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub kind: StepKind,
-    /// The transition the step belongs to: the one that fires, or the one that requested the effect or timer.
+    /// The transition the step belongs to: the one that fires, the one that requested the effect or timer, or for a
+    /// message the first one that takes a token from its place (0 if there is none).
     pub transition: usize,
+    /// The name of the message that arrives, for a `Message` step.
+    pub message: Option<String>,
     /// For an answer or an expiry, the request of that transition.
     pub request: Option<usize>,
     /// Whether the transition fired on a guard that is unknown: the model leaves the branch open.
@@ -161,7 +179,7 @@ pub struct Counterexample {
 pub enum Reason {
     /// The budget was reached before the property was decided.
     Budget,
-    /// A state was left out because a place holds more tokens than the bound (SOUND-006).
+    /// A state was left out because a place holds more tokens than its capacity (SOUND-006).
     Unsafe,
 }
 
@@ -170,7 +188,7 @@ pub enum Reason {
 pub enum Finding {
     /// `E-SOUND-STUCK` (`P-COMPLETE`): a reachable state from which completion is not reachable.
     ///
-    /// The counterexample is the shortest run to a stuck state in which the instance hangs, a state with no move; if
+    /// The counterexample is the shortest run to a stuck state in which the instance hangs, one that only the arrival of a message can still move; if
     /// there is none, the shortest run to a stuck state. `first_stuck` is the length of the shortest run to any stuck
     /// state: the first point from which completion is no longer possible; it is known only when the search was
     /// exhaustive.
@@ -182,7 +200,7 @@ pub enum Finding {
         /// The length of the shortest run to any stuck state, if the whole graph was explored.
         first_stuck: Option<usize>,
     },
-    /// `E-SOUND-UNSAFE` (`P-SAFE`): a reachable state in which a place holds more tokens than the bound.
+    /// `E-SOUND-UNSAFE` (`P-SAFE`): a reachable state in which a place holds more tokens than its capacity.
     Unsafe {
         place: usize,
         tokens: usize,
@@ -271,10 +289,9 @@ impl Report {
         let c = &self.configuration;
         writeln!(
             f,
-            "model check: profile {}, budget {}, bound {}",
+            "model check: profile {}, budget {}",
             c.profile.name(),
-            c.budget(),
-            c.bound
+            c.budget()
         )?;
         writeln!(
             f,
@@ -286,7 +303,7 @@ impl Report {
             } else if e.budget_reached {
                 "stopped at the budget"
             } else {
-                "states over the bound left out"
+                "states over the capacity left out"
             }
         )?;
         writeln!(f, "assumptions:")?;
@@ -329,7 +346,7 @@ impl Report {
                     Finding::Unknown { reason, states } => {
                         let why = match reason {
                             Reason::Budget => "the budget was reached",
-                            Reason::Unsafe => "states over the bound were left out",
+                            Reason::Unsafe => "states over the capacity were left out",
                         };
                         writeln!(f, ": {why} after {states} states")?;
                     }
@@ -365,14 +382,19 @@ fn write_run(f: &mut impl fmt::Write, run: &Counterexample, names: &Names) -> fm
         let what = match s.kind {
             StepKind::Fire => "fire",
             StepKind::Answer => "answer of",
+            StepKind::Fail => "failure of",
+            StepKind::Message => "message for",
             StepKind::Expire => "expiry of a timer of",
         };
-        write!(
-            f,
-            "    {}. {what} {}",
-            i + 1,
-            names.transition(s.transition)
-        )?;
+        match &s.message {
+            Some(name) => write!(f, "    {}. {what} {name:?}", i + 1)?,
+            None => write!(
+                f,
+                "    {}. {what} {}",
+                i + 1,
+                names.transition(s.transition)
+            )?,
+        }
         if s.open_guard {
             write!(f, " (guard open)")?;
         }
