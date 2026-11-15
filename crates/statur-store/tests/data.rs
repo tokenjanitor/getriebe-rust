@@ -23,6 +23,7 @@ fn loops(n: usize) -> Net {
                 pre: vec![1],
                 post: vec![1],
                 requests: vec![],
+                withdraw: vec![],
             })
             .collect(),
     )
@@ -172,6 +173,7 @@ fn a_result_outside_the_domain_is_refused() {
                 result: 1,
                 failure: 2,
             }],
+            withdraw: vec![],
         }],
     )
     .unwrap();
@@ -243,6 +245,7 @@ fn an_unset_write_unsets_and_is_journaled() {
                 pre: vec![1, 0, 0],
                 post: vec![1, 0, 0],
                 requests: vec![],
+                withdraw: vec![],
             },
             Transition {
                 pre: vec![1, 0, 0],
@@ -251,6 +254,7 @@ fn an_unset_write_unsets_and_is_journaled() {
                     result: 1,
                     failure: 2,
                 }],
+                withdraw: vec![],
             },
         ],
     )
