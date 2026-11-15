@@ -50,6 +50,10 @@ module protocol {
   /// Inbox places that a firing may withdraw (NET-010): "results" for effects,
   /// "timers" for timers. Empty in the configurations without withdraw.
   const WITHDRAW_PLACES: Set[str]
+  /// The inbox places that the cancel of a scope resets (NET-010, TRANS-005),
+  /// besides its ordinary tokens, here the catches that wait. Empty in the
+  /// configurations without cancel.
+  const CANCEL_PLACES: Set[str]
   /// Message places for messages from outside, one per message name
   /// (EXEC-006). Empty in the configurations without them.
   const MESSAGE_NAMES: Set[str]
@@ -85,8 +89,8 @@ module protocol {
   }
 
   /// A journal record. Every write to an instance appends one: a firing
-  /// ("effect", "send", "timer", "consume", "withdraw", "await", "catch",
-  /// "complete") or a token written into an inbox place ("inbox").
+  /// ("effect", "send", "timer", "consume", "withdraw", "cancel", "await",
+  /// "catch", "complete") or a token written into an inbox place ("inbox").
   type JournalRecord = {
     base: int,      // the instance version the write was computed on
     kind: str,
@@ -164,6 +168,7 @@ module protocol {
     errorSinceRestart: bool,
     visibleAfterError: bool,   // a reply or dispatch happened after a store error
     answered: Set[(str, str, int, str)], // answers to the sender of a message: instance, name, id, outcome
+    stale: Set[(Id, int, bool)], // attempts handed out for a closed (withdrawn) entry: entry, attempt, closing already seen
   }
 
   // ---------------------------------------------------------------------------
@@ -206,6 +211,20 @@ module protocol {
     nCatches: 0,
   }
 
+  /// The inbox places after the cancel of a scope: the places of the scope are
+  /// empty (NET-010), the others are as before.
+  pure def cancelInbox(ib: str -> List[Token]): str -> List[Token] = {
+    val reset = if (bug("cancel_keeps_tokens")) ib else CANCEL_PLACES.fold(ib, (x, p) => x.set(p, List()))
+    if (bug("cancel_drops_messages")) MESSAGE_NAMES.fold(reset, (x, p) => x.set(p, List())) else reset
+  }
+
+  /// The inbox places that a firing record resets: the withdrawn place, or the
+  /// places of the cancelled scope (NET-010).
+  pure def resetPlaces(r: JournalRecord): Set[str] =
+    if (r.kind == "withdraw") Set(r.place) else if (r.kind == "cancel") CANCEL_PLACES else Set()
+
+  pure def isReset(r: JournalRecord): bool = r.kind == "withdraw" or r.kind == "cancel"
+
   /// The effect of one journal record on the marking. Used both when a write
   /// commits and when the journal is replayed (FIRE-004).
   pure def applyRec(m: Marking, r: JournalRecord): Marking =
@@ -215,6 +234,13 @@ module protocol {
     else if (r.kind == "consume") { ...m, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
     // NET-010: a withdraw empties the place, in the live marking and in replay.
     else if (r.kind == "withdraw") { ...m, inbox: m.inbox.set(r.place, List()) }
+    // NET-010, NET-011, TRANS-005: the cancel of a scope resets its inbox places and
+    // its ordinary tokens (the catches that wait), and nothing else. Message
+    // places stay (TRANS-023). Defects: cancel_keeps_tokens leaves the inbox
+    // places, cancel_keeps_waiting the waiting catches, cancel_drops_messages
+    // also empties the message places.
+    else if (r.kind == "cancel")
+      { ...m, waiting: if (bug("cancel_keeps_waiting")) m.waiting else 0, inbox: cancelInbox(m.inbox) }
     else if (r.kind == "await") { ...m, waiting: m.waiting + 1, nCatches: m.nCatches + 1 }
     else if (r.kind == "catch")
       { ...m, waiting: m.waiting - 1, inbox: m.inbox.setBy(r.place, l => l.select(t => t.tid != r.token.tid)) }
@@ -294,6 +320,15 @@ module protocol {
     val withdraws = WITHDRAW_PLACES
       .filter(p => s.m.inbox.get(p).length() > 0 or openEntries(i).exists(id => answerPlace(db.outbox.get(id)) == p))
       .map(p => mkRec(v, "withdraw", p, noToken, "", -1, noId))
+    // TRANS-005: the cancel of a scope resets its inbox places and its waiting
+    // catches. Cancelling nothing is a firing without effect on the protocol.
+    val cancels =
+      if (CANCEL_PLACES != Set()
+          and (CANCEL_PLACES.exists(p => s.m.inbox.get(p).length() > 0)
+               or openEntries(i).exists(id => CANCEL_PLACES.contains(answerPlace(db.outbox.get(id))))
+               or s.m.waiting > 0))
+        Set(mkRec(v, "cancel", "", noToken, "", -1, noId))
+      else Set()
     // A catch first waits (a token outside the inbox places), then consumes the
     // oldest token of a message place. A message may come before or after.
     val awaits =
@@ -312,7 +347,7 @@ module protocol {
       and (openEntries(i) == Set() or bug("complete_with_open_entry"))
     val complete = if (quiet) Set(mkRec(v, "complete", "", noToken, "", -1, noId)) else Set()
     if (s.m.done) Set()
-    else effects.union(sends).union(timers).union(consumes).union(withdraws).union(awaits).union(catches).union(complete)
+    else effects.union(sends).union(timers).union(consumes).union(withdraws).union(cancels).union(awaits).union(catches).union(complete)
   }
 
   /// Write token `t` into place `p` of instance `i` as one store transaction.
@@ -330,15 +365,18 @@ module protocol {
   def closeEntry(id: Id, outcome: str): Id -> Entry =
     db.outbox.setBy(id, e => { ...e, open: false, outcome: outcome })
 
-  /// FIRE-012: a firing of instance `i` that withdraws place `p` closes every
-  /// entry of `i` that is open and answers into `p`. The version check makes
+  /// FIRE-012: a firing of instance `i` that resets inbox places (a withdraw of
+  /// one place, the cancel of a scope) closes every entry of `i` that is open
+  /// and answers into one of them. The version check makes
   /// "open in the transaction" the same as "open before the firing": an entry
   /// that answers into the instance closes only with a write to it.
-  def withdrawEntries(i: str, p: str): Id -> Entry =
+  def resetEntries(i: str, r: JournalRecord): Id -> Entry =
     db.outbox.keys().mapBy(id => {
       val e = db.outbox.get(id)
-      // Defect withdraw_closes_all: every open entry of the instance is closed.
-      if (e.owner == i and e.open and (answerPlace(e) == p or bug("withdraw_closes_all")))
+      // Defects withdraw_closes_all and cancel_closes_all: every open entry of
+      // the instance is closed.
+      val closeAll = (r.kind == "withdraw" and bug("withdraw_closes_all")) or (r.kind == "cancel" and bug("cancel_closes_all"))
+      if (e.owner == i and e.open and (resetPlaces(r).contains(answerPlace(e)) or closeAll))
         { ...e, open: false, outcome: "withdrawn" }
       else e
     })
@@ -394,6 +432,7 @@ module protocol {
       errorSinceRestart: false,
       visibleAfterError: false,
       answered: Set(),
+      stale: Set(),
     },
   }
 
@@ -473,8 +512,9 @@ module protocol {
       db' = if (applied)
               { store: db.store.set(i, appendRec(s, r)),
                 outbox: if (createsEntry(r)) db.outbox.put(r.entry, entryFor(s, i, r))
-                        // FIRE-012. Defect withdraw_keeps_entries: the entries stay open.
-                        else if (r.kind == "withdraw" and not(bug("withdraw_keeps_entries"))) withdrawEntries(i, r.place)
+                        // FIRE-012. Defects withdraw_keeps_entries and cancel_keeps_entries: the entries stay open.
+                        else if (isReset(r) and not(bug("withdraw_keeps_entries") and r.kind == "withdraw")
+                                 and not(bug("cancel_keeps_entries") and r.kind == "cancel")) resetEntries(i, r)
                         else db.outbox }
             else db,
       env' = env,
@@ -502,11 +542,19 @@ module protocol {
   /// Worker `w` answers the firing request after the commit (STORE-004).
   action reply(w: int): bool = {
     val wk = shell.workers.get(w)
+    // CONC-010: once the shell has seen that a firing closed entries, it hands
+    // out no attempt for them. Defect keep_handouts_after_close: it still does.
+    val seesClosing = isReset(wk.firing) and not(bug("keep_handouts_after_close"))
     all {
       not(shell.halted),
       wk.phase == "replying",
       db' = db,
-      shell' = { ...shell, workers: shell.workers.set(w, idle) },
+      shell' = { ...shell,
+                 workers: shell.workers.set(w, idle),
+                 toDispatch: if (seesClosing)
+                               shell.toDispatch.filter(k =>
+                                 not(entryOf(k._1).owner == wk.inst and entryOf(k._1).outcome == "withdrawn"))
+                             else shell.toDispatch },
       env' = env,
       ghost' = markVisible({ ...ghost, replies: ghost.replies.union(Set((wk.inst, wk.version, wk.firing))) }),
     }
@@ -550,7 +598,12 @@ module protocol {
     db' = db,
     shell' = { ...shell, toDispatch: shell.toDispatch.exclude(Set((id, a))) },
     env' = { ...env, issued: env.issued.union(Set((id, a))) },
-    ghost' = markVisible(ghost),
+    // CONC-010, FIRE-012: an attempt for an entry that a reset has closed is
+    // stale; the shell may hand out one, and not after it has seen the closing.
+    ghost' = markVisible({ ...ghost,
+                           stale: if (entryOf(id).outcome == "withdrawn")
+                                    ghost.stale.union(Set((id, a, closingSeen(id))))
+                                  else ghost.stale }),
   }
 
   /// CONC-010: the shell holds attempt `a` back and lets its lease expire
@@ -579,7 +632,7 @@ module protocol {
     val written = writeInbox(o, "results", failure)
     all {
       not(shell.halted),
-      e.kind == "effect", e.open, e.attempt >= 1,
+      e.kind == "effect", e.open or (bug("lease_after_withdraw") and e.outcome == "withdrawn"), e.attempt >= 1,
       env.now > e.leaseUntil,
       shell.watched.contains(id),
       // The shell decides on the hand-out when it takes the reply to the
@@ -606,7 +659,7 @@ module protocol {
     val e = entryOf(id)
     val o = e.owner
     val accept = e.kind == "effect"
-      and (e.open or bug("accept_duplicate_result"))
+      and (e.open or bug("accept_duplicate_result") or (bug("accept_withdrawn_result") and e.outcome == "withdrawn"))
       and (e.attempt == a or bug("accept_stale_result"))
     val result = { ...noToken, kind: "result", src: id, attempt: a }
     val written = writeInbox(o, "results", result)
@@ -616,7 +669,8 @@ module protocol {
       nReports(k) < MAX_REPORTS,
       env' = { ...env, reports: env.reports.put(k, nReports(k) + 1) },
       if (accept) all {
-        db' = { store: written._1, outbox: closeEntry(id, "result") },
+        // Defect accept_withdrawn_result keeps the outcome: the entry is still withdrawn.
+        db' = { store: written._1, outbox: if (e.outcome == "withdrawn") db.outbox else closeEntry(id, "result") },
         shell' = { ...shell, watched: shell.watched.exclude(Set(id)), ready: shell.ready.union(Set(o)) },
         ghost' = { ...ghost, history: written._2 },
       } else all {
@@ -996,15 +1050,15 @@ module protocol {
 
   /// CONC-007: the tokens of each inbox place are consumed in commit order.
   /// Replaying the journal of a place as a queue of token ids, every firing
-  /// that consumes from it takes the head; a withdraw empties the queue
-  /// (NET-010).
+  /// that consumes from it takes the head; a withdraw or the cancel of a scope
+  /// that resets the place empties the queue (NET-010).
   val InboxConsumedInCommitOrder: bool = INSTANCES.forall(i => PLACES.forall(p => {
-    val res = journalOf(i).select(r => r.place == p).foldl((List(), true), (acc, r) => {
+    val res = journalOf(i).select(r => r.place == p or resetPlaces(r).contains(p)).foldl((List(), true), (acc, r) => {
       val q = acc._1
       if (r.kind == "inbox") (q.append(r.token.tid), acc._2)
       else if (r.kind == "consume" or r.kind == "catch")
         (if (q.length() > 0) q.tail() else q, acc._2 and q.length() > 0 and q.head() == r.token.tid)
-      else if (r.kind == "withdraw") (List(), acc._2)
+      else if (isReset(r)) (List(), acc._2)
       else acc
     })
     res._2
@@ -1041,37 +1095,91 @@ module protocol {
   /// (i, n) was created before position `k` exactly when n is smaller.
   def entriesBefore(i: str, k: int): int = journalOf(i).slice(0, k).select(r => createsEntry(r)).length()
 
-  /// NET-010, FIRE-012, STORE-010: a withdraw takes back what it names. After
-  /// a firing of instance `i` withdraws an inbox place, every entry of `i`
-  /// created before it that answers into the place is closed (answered before,
-  /// or withdrawn), and no token that answers such an entry enters the place
-  /// later. An entry is closed as withdrawn only by a withdraw of the place
-  /// it answers into, after its creation, and then has no answer.
-  val WithdrawTakesBack: bool = and {
+  /// NET-010, FIRE-012, STORE-010: a reset takes back what it names. After a
+  /// firing of instance `i` resets inbox places (a withdraw of one place, the
+  /// cancel of a scope), every entry of `i` created before it that answers
+  /// into one of them is closed (answered before, or withdrawn), and no token
+  /// that answers such an entry enters one of the places later. An entry is
+  /// closed as withdrawn only by a reset of the place it answers into, after
+  /// its creation.
+  val ResetTakesBack: bool = and {
     INSTANCES.forall(i => {
       val j = journalOf(i)
-      j.indices().forall(k => j[k].kind == "withdraw" implies {
+      j.indices().forall(k => isReset(j[k]) implies {
         val before = entriesBefore(i, k)
         and {
           db.outbox.keys().forall(id => {
             val e = db.outbox.get(id)
-            (id._1 == i and id._2 < before and answerPlace(e) == j[k].place) implies not(e.open)
+            (id._1 == i and id._2 < before and resetPlaces(j[k]).contains(answerPlace(e))) implies not(e.open)
           }),
           j.indices().forall(x =>
-            (x > k and j[x].kind == "inbox" and j[x].place == j[k].place and j[x].token.src._1 == i)
+            (x > k and j[x].kind == "inbox" and resetPlaces(j[k]).contains(j[x].place) and j[x].token.src._1 == i)
               implies j[x].token.src._2 >= before),
         }
       })
     }),
-    // An entry closed as withdrawn has no answer.
-    db.outbox.keys().forall(id => db.outbox.get(id).outcome == "withdrawn" implies answers(id) == Set()),
-    // Only the entries that a withdraw names are closed as withdrawn.
+    // Only the entries that a reset names are closed as withdrawn.
     db.outbox.keys().forall(id => {
       val j = journalOf(id._1)
       db.outbox.get(id).outcome == "withdrawn" implies j.indices().exists(k =>
-        j[k].kind == "withdraw" and j[k].place == answerPlace(db.outbox.get(id)) and id._2 < entriesBefore(id._1, k))
+        isReset(j[k]) and resetPlaces(j[k]).contains(answerPlace(db.outbox.get(id))) and id._2 < entriesBefore(id._1, k))
     }),
   }
+
+  /// FIRE-012, STORE-010: no answer is accepted for an entry closed as
+  /// withdrawn: no result, failure or timer token of it is in any journal.
+  val NoAnswerAfterWithdrawn: bool =
+    db.outbox.keys().forall(id => db.outbox.get(id).outcome == "withdrawn" implies answers(id) == Set())
+
+  /// NET-010, NET-011: a reset only removes tokens. After a firing of a
+  /// withdraw or a cancel, the reset places are empty (for a cancel also its
+  /// ordinary tokens, the waiting catches), and everything else of the marking
+  /// is as before.
+  val ResetEmptiesPlaces: bool = INSTANCES.forall(i => {
+    val j = journalOf(i)
+    j.indices().forall(k => isReset(j[k]) implies {
+      val before = replay(i, j.slice(0, k))
+      val after = replay(i, j.slice(0, k + 1))
+      and {
+        resetPlaces(j[k]).forall(p => after.inbox.get(p).length() == 0),
+        PLACES.exclude(resetPlaces(j[k])).forall(p => after.inbox.get(p) == before.inbox.get(p)),
+        after.waiting == (if (j[k].kind == "cancel") 0 else before.waiting),
+        { ...after, inbox: before.inbox, waiting: before.waiting } == before,
+      }
+    })
+  })
+
+  /// TRANS-005: the instance completes after the cancel. What the cancel took
+  /// back no longer keeps the instance from completing: an instance that was
+  /// cancelled and has awaited nothing since has no catch that waits (a catch
+  /// that waits would count as "waits for a message" in a final state, and the
+  /// terminal check would pass). Together with `ResetTakesBack` (no entry of the
+  /// scope is left open) and the terminal check (every run reaches a final
+  /// state), the instance completes.
+  val CancelledScopeCompletes: bool = INSTANCES.forall(i => {
+    val j = journalOf(i)
+    val lastCancel = j.indices().filter(k => j[k].kind == "cancel").fold(-1, (a, b) => if (a > b) a else b)
+    (lastCancel >= 0 and j.slice(lastCancel + 1, j.length()).select(r => r.kind == "await").length() == 0)
+      implies db.store.get(i).m.waiting == 0
+  })
+
+  /// Whether the shell has seen the firing that closed entry `id`: it has
+  /// replied to a reset that names the entry's place, after the entry existed.
+  def closingSeen(id: Id): bool = {
+    val j = journalOf(id._1)
+    j.indices().exists(k =>
+      isReset(j[k]) and resetPlaces(j[k]).contains(answerPlace(entryOf(id)))
+        and id._2 < entriesBefore(id._1, k) and ghost.replies.contains((id._1, k + 1, j[k])))
+  }
+
+  /// CONC-010, FIRE-012: the handler gets at most one call for an entry that is
+  /// closed by then: the attempt whose lease had committed before the closing.
+  val AtMostOneStaleHandOut: bool =
+    db.outbox.keys().forall(id => ghost.stale.filter(t => t._1 == id).size() <= 1)
+
+  /// CONC-010: the shell hands out no attempt for an entry after it has seen
+  /// the firing that closed it.
+  val NoHandOutAfterClosingSeen: bool = ghost.stale.forall(t => not(t._3))
 
   def externalRecs(i: str): List[JournalRecord] = inboxRecs(i).select(r => r.token.kind == "external")
 
@@ -1127,7 +1235,12 @@ module protocol {
     MessagesOnceInSenderOrder,
     TimerNotEarly,
     CompleteMeansQuiet,
-    WithdrawTakesBack,
+    ResetTakesBack,
+    NoAnswerAfterWithdrawn,
+    ResetEmptiesPlaces,
+    CancelledScopeCompletes,
+    AtMostOneStaleHandOut,
+    NoHandOutAfterClosingSeen,
     MessageAcceptedOnce,
     OneMessageWaits,
     MessageKeptUntilConsumed,

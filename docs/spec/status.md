@@ -21,8 +21,8 @@ names is checked in review.
 | CONC-007 | concurrency.md | open | models/quint/protocol.qnt::InboxConsumedInCommitOrder, models/quint/protocol.qnt::MessagesOnceInSenderOrder |
 | CONC-008 | concurrency.md | tested | crates/statur-store/tests/driver.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::AttemptsBounded, models/quint/protocol.qnt::EffectIdStable, models/quint/protocol.qnt::EventuallyResolved, crates/statur-shell/tests/crash_recovery.rs, crates/statur-shell/tests/model_based.rs |
 | CONC-009 | concurrency.md | tested | crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/timers.rs, crates/statur-shell/tests/effects.rs, models/quint/protocol.qnt::quiescent, crates/statur-shell/tests/guards.rs, crates/statur-shell/tests/model_based.rs |
-| CONC-010 | concurrency.md | open | crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/scenarios.qnt::lateLastAttemptTest, models/quint/scenarios.qnt::heldBackThenCrashTest, models/quint/scenarios.qnt::lastAttemptNotHeldBackTest, crates/statur-shell/tests/model_based.rs |
-| CONC-011 | concurrency.md | open | - |
+| CONC-010 | concurrency.md | open | crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::EffectHandedOutBeforeFailure, models/quint/scenarios.qnt::lateLastAttemptTest, models/quint/scenarios.qnt::heldBackThenCrashTest, models/quint/scenarios.qnt::lastAttemptNotHeldBackTest, models/quint/protocol.qnt::AtMostOneStaleHandOut, models/quint/protocol.qnt::NoHandOutAfterClosingSeen, models/quint/scenarios.qnt::staleHandOutTest, models/quint/scenarios.qnt::noHandOutAfterSeenTest, crates/statur-shell/tests/model_based.rs |
+| CONC-011 | concurrency.md | open | models/quint/scenarios.qnt::resultWinsRaceTest, models/quint/scenarios.qnt::timerWinsCancelTest, models/quint/scenarios.qnt::cancelWinsTimerTest, models/quint/scenarios.qnt::cancelRunningEffectTest |
 | TIME-001 | concurrency.md | open | crates/statur-shell/tests/timers.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::TimerNotEarly, crates/statur-shell/tests/model_based.rs |
 | TIME-002 | concurrency.md | tested | crates/statur-shell/tests/timers.rs, crates/statur-store/tests/driver.rs, models/quint/protocol.qnt::TimerNotEarly |
 | TIME-003 | concurrency.md | open | crates/statur-shell/tests/timers.rs, crates/statur-store/tests/driver.rs, crates/statur-shell/tests/engine.rs |
@@ -37,7 +37,7 @@ names is checked in review.
 | FIRE-009 | firing.md | tested | crates/statur-store/src/store.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, models/quint/protocol.qnt::EffectIdStable |
 | FIRE-010 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, crates/statur-shell/tests/crash_recovery.rs, crates/statur-store/tests/data.rs |
 | FIRE-011 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/effects.rs, crates/statur-shell/tests/engine.rs, crates/statur-store/tests/data.rs, crates/statur-shell/tests/guards.rs |
-| FIRE-012 | firing.md | open | models/quint/protocol.qnt::WithdrawTakesBack, models/quint/scenarios.qnt::workflowScenarios |
+| FIRE-012 | firing.md | open | models/quint/protocol.qnt::ResetTakesBack, models/quint/protocol.qnt::NoAnswerAfterWithdrawn, models/quint/protocol.qnt::AtMostOneStaleHandOut, models/quint/scenarios.qnt::workflowScenarios, models/quint/scenarios.qnt::cancelScenarios |
 | STORE-001 | firing.md | assumed | crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs |
 | STORE-002 | firing.md | assumed | crates/statur-store/tests/crash.rs, crates/statur-store/tests/differential.rs |
 | STORE-003 | firing.md | tested | crates/statur-store/tests/differential.rs, crates/statur-store/tests/driver.rs, crates/statur-store/tests/thread.rs |
@@ -47,7 +47,7 @@ names is checked in review.
 | STORE-007 | firing.md | assumed | - |
 | STORE-008 | firing.md | assumed | crates/statur-store/tests/driver.rs |
 | STORE-009 | firing.md | tested | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs |
-| STORE-010 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::WithdrawTakesBack |
+| STORE-010 | firing.md | open | crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/tests/thread.rs, crates/statur-shell/tests/timers.rs, models/quint/protocol.qnt::AtMostOneResultPerEffect, models/quint/protocol.qnt::ResetTakesBack, models/quint/protocol.qnt::NoAnswerAfterWithdrawn |
 | STORE-011 | firing.md | open | crates/statur-store/tests/completion.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/machine.rs, crates/statur-shell/tests/engine.rs, models/quint/protocol.qnt::CompleteMeansQuiet |
 | STORE-012 | firing.md | open | models/quint/protocol.qnt::MessageAcceptedOnce, models/quint/protocol.qnt::OneMessageWaits, models/quint/protocol.qnt::MessageAnswersTrue, models/quint/protocol.qnt::CompleteMeansQuiet, models/quint/scenarios.qnt::workflowScenarios |
 | STORE-013 | firing.md | tested | crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-store/src/sqlite.rs, crates/statur-shell/tests/crash_recovery.rs |
@@ -67,13 +67,13 @@ names is checked in review.
 | NET-007 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_outputs, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs |
 | NET-008 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_fire_times, crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Marking::initial, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/tests/net.rs, crates/statur-shell/tests/timers.rs |
 | NET-009 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_write_inbox, crates/statur-core/src/proofs.rs::lemma_ids_never_reused, crates/statur-core/src/net.rs::Marking::write_inbox, crates/statur-core/tests/net.rs |
-| NET-010 | net.md | open | crates/statur-core/src/proofs.rs::lemma_fire_reset, crates/statur-core/src/proofs.rs::lemma_reset_marking, crates/statur-core/src/proofs.rs::lemma_reset_places, crates/statur-core/src/proofs.rs::lemma_fire_without_reset, crates/statur-core/src/proofs.rs::lemma_fire_spares_unfed, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs, models/quint/protocol.qnt::WithdrawTakesBack, models/quint/scenarios.qnt::workflowScenarios |
+| NET-010 | net.md | open | crates/statur-core/src/proofs.rs::lemma_fire_reset, crates/statur-core/src/proofs.rs::lemma_reset_marking, crates/statur-core/src/proofs.rs::lemma_reset_places, crates/statur-core/src/proofs.rs::lemma_fire_without_reset, crates/statur-core/src/proofs.rs::lemma_fire_spares_unfed, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/net.rs::Marking::fire, crates/statur-core/src/net.rs::Marking::replay, crates/statur-core/tests/net.rs, models/quint/protocol.qnt::ResetTakesBack, models/quint/protocol.qnt::ResetEmptiesPlaces, models/quint/scenarios.qnt::workflowScenarios, models/quint/scenarios.qnt::cancelScenarios |
 | NET-011 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_reset_places, crates/statur-core/src/proofs.rs::lemma_reset_shrinks, crates/statur-core/src/proofs.rs::lemma_reset_ids, crates/statur-core/src/proofs.rs::lemma_fire_without_reset, crates/statur-core/src/proofs.rs::lemma_replay_extends, crates/statur-core/tests/net.rs |
 | TRANS-001 | translation.md | open | crates/statur-store/tests/deploy.rs |
 | TRANS-002 | translation.md | open | crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs |
 | TRANS-003 | translation.md | open | - |
 | TRANS-004 | translation.md | open | - |
-| TRANS-005 | translation.md | open | - |
+| TRANS-005 | translation.md | open | models/quint/protocol.qnt::CancelledScopeCompletes, models/quint/scenarios.qnt::cancelScenarios |
 | TRANS-006 | translation.md | open | - |
 | TRANS-007 | translation.md | open | - |
 | TRANS-008 | translation.md | open | - |
@@ -91,7 +91,7 @@ names is checked in review.
 | TRANS-020 | translation.md | open | - |
 | TRANS-021 | translation.md | open | - |
 | TRANS-022 | translation.md | open | - |
-| TRANS-023 | translation.md | open | - |
+| TRANS-023 | translation.md | open | models/quint/protocol.qnt::MessageKeptUntilConsumed, models/quint/protocol.qnt::ResetEmptiesPlaces, models/quint/scenarios.qnt::cancelKeepsMessagesTest |
 | EXEC-001 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs |
 | EXEC-002 | execution.md | open | crates/statur-store/src/exec.rs |
 | EXEC-003 | execution.md | tested | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-shell/src/choice.rs, crates/statur-shell/tests/guards.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check, crates/statur-store/tests/completion.rs, crates/statur-store/tests/deploy.rs |

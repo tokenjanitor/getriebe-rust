@@ -24,6 +24,7 @@ module scenarios {
     MAX_CRASHES = 2,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set(),
     EXTERNAL = Set(),
     MAX_SENDS = 0,
@@ -354,6 +355,7 @@ module workflowScenarios {
     MAX_CRASHES = 2,
     MAX_STORE_ERRORS = 1,
     WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set("pay"),
     EXTERNAL = Set(("pay", 0), ("pay", 1)),
     MAX_SENDS = 2,
@@ -586,6 +588,7 @@ module messageScenarios {
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 0,
     WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set(),
     MESSAGE_NAMES = Set("pay"),
     EXTERNAL = Set(("pay", 0), ("pay", 1)),
     MAX_SENDS = 2,
@@ -612,4 +615,265 @@ module messageScenarios {
       .then(fire("a", "catch", "pay"))
       .expect(and { Safety, inbox("pay") == List() })
 
+}
+
+/**
+ * Scenarios of the cancel of a scope with running effects (NET-010, FIRE-012,
+ * CONC-010, TRANS-005, TRANS-023): the cancel against a result, a timer and an
+ * expiring lease, a crash around it, an attempt that is handed out after the
+ * entry was closed, and messages that the cancel leaves alone.
+ */
+module cancelScenarios {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 2,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(2),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 2,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    CANCEL_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  action beginKind(w: int, i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(w, i, f)
+  }
+
+  action fire(i: str, kind: str, place: str): bool =
+    beginKind(1, i, kind, place).then(commit(1, "none")).then(reply(1))
+
+  pure val a0: Id = ("a", 0)
+  pure val a1: Id = ("a", 1)
+
+  def inbox(p: str): List[Token] = db.store.get("a").m.inbox.get(p)
+  def outcome(id: Id): str = db.outbox.get(id).outcome
+
+  /// C1. An attempt that runs while the scope is cancelled: the entry is
+  ///     withdrawn, the late result is rejected (STORE-010), no further lease
+  ///     is written, and the instance completes.
+  run cancelRunningEffectTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(tick).then(tick)
+      .then(fire("a", "cancel", ""))
+      .expect(and { Safety, outcome(a0) == "withdrawn", ghost.stale == Set() })
+      .then(report(a0, 1))
+      .expect(and { Safety, inbox("results") == List(), answers(a0) == Set(), outcome(a0) == "withdrawn" })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done })
+      .then(expire(a0).fail())
+
+  /// C2. The last attempt runs when the scope is cancelled: neither its
+  ///     result nor a failure token of the expired lease reaches the instance.
+  run cancelLastAttemptTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(tick).then(tick)
+      .then(expire(a0))
+      .then(dispatch(a0, 2))
+      .then(tick).then(tick)
+      .then(fire("a", "cancel", ""))
+      .then(report(a0, 2))
+      .then(report(a0, 1))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        outcome(a0) == "withdrawn",
+        answers(a0) == Set(),
+        journalOf("a").select(r => r.kind == "inbox") == List(),
+      })
+      .then(expire(a0).fail())
+
+  /// C3. The result is there before the cancel: the entry stays closed with
+  ///     its result, and the cancel takes the token (NET-010).
+  run resultBeforeCancelTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(report(a0, 1))
+      .then(fire("a", "cancel", ""))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        outcome(a0) == "result",
+        answers(a0).size() == 1,
+        inbox("results") == List(),
+      })
+
+  /// C4. The result commits while the cancel is computed: the commit of the
+  ///     cancel fails the version check, and the retry takes the token.
+  run resultWinsRaceTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(beginKind(1, "a", "cancel", ""))
+      .then(report(a0, 1))
+      .then(commit(1, "none"))
+      .expect(and { Safety, shell.workers.get(1).phase == "idle", inbox("results").length() == 1 })
+      .then(fire("a", "cancel", ""))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("results") == List(), outcome(a0) == "result" })
+
+  /// C5. The timer is due, but the cancel commits first: the entry is closed
+  ///     as withdrawn, and the timer service writes nothing.
+  run cancelWinsTimerTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(fire("a", "cancel", ""))
+      .expect(and { Safety, outcome(a0) == "withdrawn" })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("timers") == List() })
+      .then(timerFire(a0).fail())
+
+  /// C6. The timer token commits while the cancel is computed: the retry of
+  ///     the cancel takes it.
+  run timerWinsCancelTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(beginKind(1, "a", "cancel", ""))
+      .then(timerFire(a0))
+      .then(commit(1, "none"))
+      .expect(and { Safety, inbox("timers").length() == 1 })
+      .then(fire("a", "cancel", ""))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("timers") == List(), outcome(a0) == "fired" })
+
+  /// C7. A lease commits and the scope is cancelled before the attempt is
+  ///     handed out: the shell may still hand it out once, before it has seen
+  ///     the closing (CONC-010, F5); its result is rejected.
+  run staleHandOutTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(beginKind(1, "a", "cancel", ""))
+      .then(commit(1, "none"))
+      .then(dispatch(a0, 1))
+      .expect(and { Safety, ghost.stale == Set((a0, 1, false)) })
+      .then(reply(1))
+      .then(report(a0, 1))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, answers(a0) == Set(), shell.toDispatch == Set() })
+
+  /// C8. After the shell has seen the closing, it hands out no attempt for the
+  ///     entry.
+  run noHandOutAfterSeenTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(fire("a", "cancel", ""))
+      .expect(and { Safety, shell.toDispatch == Set(), outcome(a0) == "withdrawn" })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, ghost.stale == Set(), env.issued == Set() })
+      .then(dispatch(a0, 1).fail())
+
+  /// C9. A crash after the cancel committed and before its reply: the closing
+  ///     is durable, the attempt that was waiting for its hand-out is gone, and
+  ///     the restart watches no lease for the entry.
+  run crashAfterCancelTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(beginKind(1, "a", "cancel", ""))
+      .then(commit(1, "none"))
+      .then(crash)
+      .expect(and { Safety, outcome(a0) == "withdrawn", shell.toDispatch == Set(), shell.watched == Set(),
+                    shell.ready.contains("a") })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, env.issued == Set() })
+      .then(dispatch(a0, 1).fail())
+
+  /// C10. A crash between the lease and the cancel: the restart watches the
+  ///      lease, the cancel closes the entry, and the lease that expires
+  ///      afterwards changes nothing.
+  run crashBeforeCancelTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(tick).then(tick)
+      .then(crash)
+      .expect(and { Safety, shell.watched == Set(a0), shell.toDispatch == Set() })
+      .then(fire("a", "cancel", ""))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, outcome(a0) == "withdrawn", db.outbox.get(a0).attempt == 1 })
+      .then(expire(a0).fail())
+
+  /// C11. A catch that waits is part of the scope: the cancel takes it back, and
+  ///      the instance completes although no message ever came.
+  run cancelWaitingCatchTest =
+    init
+      .then(fire("a", "await", ""))
+      .then(fire("a", "cancel", ""))
+      .expect(db.store.get("a").m.waiting == 0)
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done })
+
+  /// C12. A message is no part of the scope (TRANS-023): one that came before
+  ///      the cancel stays in its place, and so does one that comes after it;
+  ///      neither keeps the instance from completing.
+  run cancelKeepsMessagesTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "await", ""))
+      .then(fire("a", "cancel", ""))
+      .expect(and { Safety, inbox("pay").length() == 1, db.store.get("a").m.waiting == 0 })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1 })
+
+  /// C13. Cancelling nothing is no firing: an instance with no token in the
+  ///      scope, no open entry in it and no waiting catch has no cancel to fire.
+  run cancelNothingTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(report(a0, 1))
+      .then(fire("a", "consume", "results"))
+      .expect(enabledFirings("a").filter(f => f.kind == "cancel") == Set())
+
+  /// C14. After a cancel the process goes on: a request after it gets an entry
+  ///      of its own, which answers as usual.
+  run goOnAfterCancelTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(fire("a", "cancel", ""))
+      .then(fire("a", "effect", ""))
+      .then(issue(a1))
+      .then(dispatch(a1, 1))
+      .then(report(a0, 1))
+      .then(report(a1, 1))
+      .then(fire("a", "consume", "results"))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        outcome(a0) == "withdrawn",
+        outcome(a1) == "result",
+        answers(a0) == Set(),
+        answers(a1).size() == 1,
+      })
 }
