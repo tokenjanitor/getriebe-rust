@@ -1,17 +1,19 @@
 # Model check by explicit-state exploration on the reference stepper
 
-The soundness of a process model (every run can still complete, no place holds two tokens, no transition is dead) is
-checked by a component of its own, the crate `statur-check`: a pure function from a deployed process and a
-configuration to a report ([soundness.md](../spec/soundness.md)). It builds the graph of the abstract states that the
-reference stepper reaches ([execution.md](../spec/execution.md)), with the answers of effects, timers and messages as
-moves of the environment, control variables exact and all other data left out, by breadth-first search with parent
-pointers and a budget on the number of states. The properties are named evaluations on that graph; a search that ends
-within its budget may say *holds*, one that does not says *unknown*; a finding comes with a shortest run, which is
-replayed through the stepper before it is reported.
+The soundness of a process model (every run can still complete, no place holds more tokens than its capacity, no
+transition is dead) is checked by a component of its own, the crate `statur-check`: a pure function from a deployed
+process and a configuration to a report ([soundness.md](../spec/soundness.md)). It builds the graph of the abstract
+states that the reference stepper reaches ([execution.md](../spec/execution.md)), with the answers of effects, timers
+and messages as moves of the environment, control variables exact and all other data left out, by breadth-first search
+with parent pointers and a budget on the number of states. The properties are named evaluations on that graph; a search
+that ends within its budget may say *holds*, one that does not says *unknown*; a finding comes with a shortest run,
+which is replayed through the stepper before it is reported.
 
 We chose this because there is then one semantics. The explorer calls the stepper that already serves as the oracle of
-the stores, so a new step of a later milestone (scope cancel, multi-instance, partial join) enters the check by
-entering the stepper, and a counterexample is replayed through the stepper and not through a model of it. The replay
+the stores, so a new step of a later milestone enters the check by entering the stepper, and a counterexample is
+replayed through the stepper and not through a model of it. Constructs that need no step of their own, such as scope
+cancel (a firing with a reset) and the multi-instance node, the partial join and the inclusive gateway (counters are
+places with a capacity), enter with their translation. The replay
 takes the outcome of a guard on data that the check does not track from the run, so it confirms the steps of the net
 and the description, not that real data can make those choices. The check stays small
 and readable, needs no tool beyond the Rust toolchain and adds no dependency, and it is deterministic: the same process
@@ -55,11 +57,14 @@ sound.
 - The verdict is relative to the abstraction: with data that are not control data, a stuck state can be one that the
   real data never reach, and an order of timers can be fixed by their durations. The report names the assumptions and
   the counterexample shows its choices. A later check with durations or with data flow can narrow this.
-- Limits are explicit: a budget, a bound on tokens per place, and profiles. Whether a second mode of exploration (depth
+- Limits are explicit: a budget, a capacity per place that the description gives (one token unless the translation
+  says otherwise, as for the counters of a join), and profiles. Whether a second mode of exploration (depth
   bound, random runs) is needed follows from measurements on real models.
 - The component does not store its reports. Storing a report with a process version, so that a stuck instance can show
   the counterexample that was known when the model was deployed, changes the store contract and is a separate decision.
 - The stepper and the description of a deployed process live in the store crate today, which links SQLite. An embedding
   or a tool that checks but does not store should not have to link it; moving them into a crate of their own is the
   way out, and it is decided when the check is built.
-- Later milestones extend the check by extending the stepper, and add their flaws to the catalogue.
+- Later milestones extend the check by extending the stepper where they need a new step, and add their flaws to the
+  catalogue. The count of a multi-instance node is a control variable and so exact; with up to 16 copies the state space
+  grows with the interleavings of the copies, which the budget and the profiles bound.

@@ -2,8 +2,9 @@
 
 A process model is parsed into a process graph that does not depend on the syntax, checked on that graph, and compiled
 into a deployed process: a net for the net core and a description for the shell and the store. The description holds
-what the net core does not know: the data schema, for each transition a guard and a data function, for each effect
-request its handler, data and limits, and the kind of each inbox place. Conditions on gateways become guards. A guard
+what the net core does not know: the data schema, for each transition a guard and a data function, for each place its
+capacity, for each effect request its handler, data (each variable with the alias under which the handler sees it) and
+limits, and the kind of each inbox place. Conditions on gateways become guards. A guard
 is evaluated outside the net core, like a data function, on the instance data of the version that the firing checks,
 so replay never evaluates it; the net core and its proofs stay as they are. A call activity is inlined from the same
 deployment, with the data of the called process under its own names. A deployment is a bundle of models stored as a
@@ -37,6 +38,11 @@ needs tables for compiled processes, and data functions become data (assignments
   steps that interleave with the rest of the instance and with late answers, the nets grow by a drain per place and a
   read per transition, and the model check has to explore those interleavings. The reset is one firing and one
   proof in the net core instead. Not built.
+- **Coloured tokens for multi-instance:** a token that carries the number of its copy would allow a run-time number of
+  copies without unfolding the body, but it changes the net core and every proof about it (the identity of a token is
+  its id and timestamp today), the journal and the protocol of the workers. Not built: the body is unfolded as many
+  times as the upper bound of the count, a bounded number of copies that needs only weighted arcs, counters and guards.
+  A later project may revisit this for an unbounded number.
 - **A parser library:** a grammar in a library, at the cost of a dependency for a syntax that may change; the process
   graph makes the parser a replaceable part either way.
 
@@ -50,7 +56,14 @@ needs tables for compiled processes, and data functions become data (assignments
   open outbox entries that answer into them. The places are inbox places (a withdraw: no transition feeds those places,
   and only the environment writes into them) or the ordinary places of a scope (a scope cancel, TRANS-005). The set is
   fixed at translation time, a reset never adds a token (NET-011) and leaves the instance data alone. So the model
-  check explores it as any firing (EXEC-004), and under its bound of one token per place (SOUND-006) the state space
+  check explores it as any firing (EXEC-004), and under the capacity of every place (SOUND-006) the state space
   stays finite as it is without resets.
+- Multi-instance, partial joins and inclusive gateways need no change of the net core: a counter is a place, the
+  consumption of several tokens at once is a weighted arc (NET-001), and skipping is a guarded transition
+  (TRANS-025 to TRANS-031). What the net does not know, how many tokens a place may hold, is the capacity in the
+  description (EXEC-010), which the translation sets and the model check holds the place to. The description also
+  gives an alias to every input and result variable of an effect request, so that a handler sees the same names in
+  every copy of a multi-instance node (DATA-009). Both fields are part of what the store keeps of a deployed process
+  (STORE-013).
 - Messages from outside wait in their place, at most one per name; a second one is rejected until the first is
   consumed. BPMN instead drops a message that no catch awaits.

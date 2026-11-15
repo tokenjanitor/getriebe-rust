@@ -24,6 +24,8 @@ enum Form {
     Id,
     Ids,
     Count,
+    /// A whole number, or the name of a variable (`count` of a multi-instance node, LANG-019).
+    CountOrVariable,
     Duration,
     Condition,
     Handler,
@@ -35,7 +37,8 @@ impl Form {
         Some(match key {
             "handler" => Form::Handler,
             "in" | "out" => Form::Ids,
-            "attempts" | "count" | "wait" => Form::Count,
+            "attempts" | "wait" => Form::Count,
+            "count" => Form::CountOrVariable,
             "lease" | "retry" => Form::Duration,
             "loop" | "nonint" => Form::Flag,
             "while" => Form::Condition,
@@ -51,6 +54,7 @@ impl Form {
             Form::Id => "one snake_case id".into(),
             Form::Ids => "a comma-separated list of variable names".into(),
             Form::Count => "a whole number of at least 1".into(),
+            Form::CountOrVariable => "a whole number of at least 1, or a variable".into(),
             Form::Duration => "one duration, for example `PT1M`".into(),
             Form::Condition => "a condition in parentheses, for example `(x < 3)`".into(),
             Form::Handler => "one name of letters, digits, `_`, `.` and `-`".into(),
@@ -337,6 +341,12 @@ impl<'a> Checker<'a> {
                         && w[0].bytes().all(|b| b.is_ascii_digit())
                         && w[0].parse::<u32>().is_ok_and(|n| n >= 1)
                 }
+                (Form::CountOrVariable, Value::Words(w)) => {
+                    w.len() == 1
+                        && (is_id(&w[0])
+                            || (w[0].bytes().all(|b| b.is_ascii_digit())
+                                && w[0].parse::<u32>().is_ok_and(|n| n >= 1)))
+                }
                 (Form::Handler, Value::Words(w)) => w.len() == 1 && is_handler(&w[0]),
                 (Form::OneOf(values), Value::Words(w)) => {
                     w.len() == 1 && values.contains(&w[0].as_str())
@@ -590,7 +600,11 @@ impl<'a> Checker<'a> {
         self.attrs(p, &n.attrs, &allowed, &what);
         for key in ["in", "out", "key"] {
             for v in n.words(key) {
-                if is_id(v) && declared(p, v).is_none() {
+                // `index` and `count` are implicit in the body of a multi-instance node (LANG-019).
+                let implicit = key == "in"
+                    && n.attr("multi").is_some()
+                    && ["index", "count"].contains(&v.as_str());
+                if is_id(v) && !implicit && declared(p, v).is_none() {
                     let message = format!(
                         "`{v}` in `{key}=` of `{}` is not a declared variable.",
                         n.id
