@@ -100,13 +100,20 @@ impl Checker<'_> {
                 continue;
             };
             match code {
-                Some(c) if !scope => {
+                Some(c) if host.kind != Kind::Subprocess => {
+                    let what = if host.kind == Kind::Call {
+                        "call activity"
+                    } else {
+                        "task"
+                    };
                     let message = format!(
-                        "Boundary event `{}` catches the error `{c}` at task `{h}`, which raises no error with a code.",
+                        "Boundary event `{}` catches the error `{c}` at {what} `{h}`, which raises no error with a \
+                         code.",
                         n.id
                     );
-                    let hint = "At a task, write `boundary <id> error on <task>` without a code: it catches the \
-                                failure of the task.";
+                    let hint = "Write `boundary <id> error on <host>` without a code: it catches the failure of a \
+                                task, also of one in a called process. An error does not leave the process that \
+                                throws it.";
                     self.report(p, n.line, Code::Attr, message, hint);
                 }
                 Some(c) if !codes.insert((h, c.as_str())) => {

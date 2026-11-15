@@ -20,7 +20,6 @@ use statur_store::deploy::InboxKind;
 
 use super::boundary::Host;
 use super::{Builder, Input, Scope};
-use crate::diag::{Code, Diagnostic};
 use crate::graph::{Event, Node};
 
 /// A scope being translated.
@@ -36,6 +35,8 @@ pub(super) struct Frame {
     ends: Option<Vec<usize>>,
     /// Whether the end nodes of the block end the scope, as at a sub-process; at a call activity its return does.
     end_nodes: bool,
+    /// Whether the scope is a process, the process translated or a called one: the walk of an error stops there.
+    process: bool,
 }
 
 /// The parts of the node of a scope with boundary events.
@@ -50,7 +51,7 @@ struct NodeOf {
 }
 
 /// The kind of scope to open.
-pub(super) enum Kind {
+pub(super) enum ScopeKind {
     /// The process: no node, nothing behind it.
     Process,
     /// The block of a sub-process, which goes on to `ends`.
@@ -66,12 +67,13 @@ impl<'a> Builder<'a> {
         &mut self,
         sc: &Scope,
         host: Option<(&Node, &Host)>,
-        kind: Kind,
+        kind: ScopeKind,
     ) -> Option<usize> {
+        let process = !matches!(kind, ScopeKind::Subprocess { .. });
         let (ends, end_nodes) = match kind {
-            Kind::Process => (None, false),
-            Kind::Subprocess { ends } => (Some(ends), true),
-            Kind::Call { ends } => (Some(ends), false),
+            ScopeKind::Process => (None, false),
+            ScopeKind::Subprocess { ends } => (Some(ends), true),
+            ScopeKind::Call { ends } => (Some(ends), false),
         };
         self.frames.push(Frame {
             start: self.places.len(),
@@ -79,6 +81,7 @@ impl<'a> Builder<'a> {
             node: None,
             ends,
             end_nodes,
+            process,
         });
         let (n, host) = host.filter(|(_, h)| !h.is_empty())?;
         let active = self.node_place(sc, n, "active", None);
@@ -124,7 +127,7 @@ impl<'a> Builder<'a> {
             let from = if many { input.from.as_str() } else { "" };
             match &n.event {
                 Some(Event::Terminate) => self.terminate(sc, n, input.place, from),
-                Some(Event::Error(code)) => self.throw(sc, n, input.place, from, code.as_deref()),
+                Some(Event::Error(Some(code))) => self.throw(sc, n, input.place, from, code),
                 _ => {
                     let frame = self.frames.last().expect("a scope is open");
                     let (pre, withdraw) = if frame.end_nodes {
@@ -197,28 +200,26 @@ impl<'a> Builder<'a> {
     }
 
     /// TRANS-006: an error end node with input `place` throws `code` to its catcher: at the first scope from the inside
-    /// out whose node has a boundary event with that code, or else a catch-all.
-    fn throw(&mut self, sc: &Scope, n: &Node, place: usize, from: &str, code: Option<&str>) {
-        let found = self.catcher(|node| {
-            code.and_then(|c| {
-                node.codes
-                    .iter()
-                    .find(|(k, _)| k == c)
+    /// out whose node has a boundary event with that code, or else a catch-all. The walk stays inside the process
+    /// that throws: it ends at the scope of the process, whose node, a call activity, lies in another process.
+    fn throw(&mut self, sc: &Scope, n: &Node, place: usize, from: &str, code: &str) {
+        let inner = self
+            .frames
+            .iter()
+            .rposition(|f| f.process)
+            .expect("the process is a scope");
+        let (k, outs) = (inner + 1..self.frames.len())
+            .rev()
+            .find_map(|k| {
+                let node = self.frames[k].node.as_ref()?;
+                let exact = node.codes.iter().find(|(c, _)| c == code);
+                let outs = exact
                     .map(|(_, outs)| outs.clone())
+                    .or(node.catch_all.clone())?;
+                Some((k, outs))
             })
-            .or_else(|| node.catch_all.clone())
-        });
-        match found {
-            Some((k, outs)) => self.cancel(sc, n, &[from], place, k, outs),
-            // The checks find a catcher inside the process (LANG-015), and so does this walk.
-            None => self.diagnostics.push(Diagnostic {
-                code: Code::ErrorNocatch,
-                file: sc.process.file.clone(),
-                line: n.line,
-                message: format!("Error end `{}` has no catcher.", n.id),
-                hint: "Attach an error boundary event to a sub-process around it.".to_string(),
-            }),
-        }
+            .expect("the checks find a catcher for every error end (LANG-015)");
+        self.cancel(sc, n, &[from], place, k, outs);
     }
 
     /// TRANS-021: the failure of task `n`, with its failure place, for a task without a catch-all of its own. The

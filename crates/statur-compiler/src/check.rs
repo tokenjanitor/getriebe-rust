@@ -542,8 +542,13 @@ impl<'a> Checker<'a> {
             | (Kind::Receive | Kind::Throw, Some(Event::Message(_)))
             | (Kind::Boundary, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_)))
             // TRANS-020, TRANS-006: the catcher of an error is resolved in `boundary` (LANG-015).
-            | (Kind::End, None | Some(Event::Terminate | Event::Error(_)))
+            | (Kind::End, None | Some(Event::Terminate | Event::Error(Some(_))))
             | (Kind::Start, None) => {}
+            (Kind::End, Some(Event::Error(None))) => {
+                let message = format!("Error end `{}` names no code.", n.id);
+                let hint = "Write `end <id> error \"<code>\"`; a catcher without a code catches every code.";
+                self.report(p, n.line, Code::Attr, message, hint);
+            }
             (Kind::Start, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_))) => {
                 if !in_event_sub {
                     self.not_yet(p, n.line, "The start event with a trigger (message start)");

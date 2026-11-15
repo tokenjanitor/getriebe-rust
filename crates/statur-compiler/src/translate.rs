@@ -421,7 +421,7 @@ impl<'a> Builder<'a> {
     fn process(&mut self, p: &'a Process) {
         let sc = Scope::new(p, String::new(), String::new());
         self.declare(&sc);
-        self.open(&sc, None, scope::Kind::Process);
+        self.open(&sc, None, scope::ScopeKind::Process);
         let layout = self.layout(&sc, &p.body);
         for &s in &layout.start {
             self.places[s].count += 1;
@@ -761,7 +761,7 @@ impl<'a> Builder<'a> {
         };
         self.task_boundaries(sc, host, &task);
         // TRANS-021: without a catch-all at the task, the nearest one further out catches its failure.
-        if !host.has_catch_all() {
+        if host.catch_all().is_none() {
             self.failure(sc, n, failure);
         }
     }
@@ -784,7 +784,7 @@ impl<'a> Builder<'a> {
         let many = ins.len() > 1;
         let block = n.block.as_ref().expect("a sub-process has a block");
         let host = self.host(sc, nodes, layout, attached);
-        let kind = scope::Kind::Subprocess {
+        let kind = scope::ScopeKind::Subprocess {
             ends: outs.to_vec(),
         };
         let active = self.open(sc, Some((n, &host)), kind);
@@ -829,7 +829,7 @@ impl<'a> Builder<'a> {
         callee.copies.extend(layer);
         self.declare(&callee);
         let host = self.host(sc, nodes, layout, attached);
-        let kind = scope::Kind::Call {
+        let kind = scope::ScopeKind::Call {
             ends: outs.to_vec(),
         };
         let active = self.open(sc, Some((n, &host)), kind);

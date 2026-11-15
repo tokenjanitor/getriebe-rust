@@ -979,13 +979,14 @@ fn boundary_host() {
     let nested = "process p\nstart s\nsubprocess b\n  start bs\n  service a\n  end be\n  bs -> a -> be\n\
                   boundary x timer \"PT1H\" on a\nend e\nend f\ns -> b -> e\nx -> f\n";
     assert_eq!(codes(nested), [Code::BoundaryHost]);
-    // a sub-process and a call activity are hosts, with every trigger (TRANS-018)
-    for event in [
-        "timer \"PT1H\" on b",
-        "timer \"PT1H\" on b [nonint]",
-        "message \"stop\" on b",
-        "error on b",
-        "error \"late\" on b",
+    // a sub-process and a call activity are hosts, with every trigger (TRANS-018); an error with a code does not
+    // leave a called process (TRANS-006), so a call activity catches none
+    for (event, at_call) in [
+        ("timer \"PT1H\" on b", vec![]),
+        ("timer \"PT1H\" on b [nonint]", vec![]),
+        ("message \"stop\" on b", vec![]),
+        ("error on b", vec![]),
+        ("error \"late\" on b", vec![Code::Attr]),
     ] {
         let sub = format!(
             "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
@@ -998,7 +999,7 @@ fn boundary_host() {
         let callee = "process q\nstart s\nend e\ns -> e\n";
         assert_eq!(
             codes_of(&[("p.statur", &call), ("q.statur", callee)]),
-            [],
+            at_call,
             "{event}"
         );
     }
@@ -1032,18 +1033,18 @@ fn error_nocatch() {
         codes(&nested("error \"late\"", "boundary x error on outer\n")),
         []
     );
-    assert_eq!(codes(&nested("error", "boundary x error on outer\n")), []);
-    // no catcher, another code, and an error without a code that only a catch-all catches
+    // an error end names its code (E-ATTR)
+    assert_eq!(
+        codes(&nested("error", "boundary x error on outer\n")),
+        [Code::Attr]
+    );
+    // no catcher, or another code
     assert_eq!(codes(&nested("error \"late\"", "")), [Code::ErrorNocatch]);
     assert_eq!(
         codes(&nested(
             "error \"late\"",
             "boundary x error \"other\" on outer\n"
         )),
-        [Code::ErrorNocatch]
-    );
-    assert_eq!(
-        codes(&nested("error", "boundary x error \"late\" on outer\n")),
         [Code::ErrorNocatch]
     );
     // a timer is no catcher
@@ -1055,7 +1056,7 @@ fn error_nocatch() {
         [Code::ErrorNocatch]
     );
     // an error does not leave the process that throws it, also when a call activity catches it
-    let caller = "process p\nstart s\ncall c [process=q]\nboundary x error \"late\" on c\nend e\nend f\n\
+    let caller = "process p\nstart s\ncall c [process=q]\nboundary x error on c\nend e\nend f\n\
                   s -> c -> e\nx -> f\n";
     let callee = "process q\nstart s\nend e error \"late\"\ns -> e\n";
     assert_eq!(

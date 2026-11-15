@@ -44,7 +44,8 @@ its capacity. A construct that needs a new step becomes part of the check with t
 | Multi-instance over a list, with an unbounded number of copies, with data per instance | Needs a list type and instances or tokens that carry an identity; the net core would change (ADR 0008) |
 | Inclusive gateway with anything but tasks, `and` blocks and nested `or` blocks in its branches (`xor`, event-based gateways, loops, call activities, sub-processes, events, multi-instance nodes, partial joins, boundary events) | The skipping of such a branch is not defined yet; a compile error for now |
 | Non-interrupting boundary events in a sub-process, an event sub-process or a called process, at a host on a cycle or with `loop`, and with a branch that merges with the rest of the process or shares its end nodes | The branch of the event may never start, so nothing may wait for it, and a host that runs again could start it twice; a compile error for now. At the top level of a process the branch runs to end nodes of its own (LANG-013) |
-| An error that leaves its process, to a catcher at the call activity that calls it | Every process of a deployment is also translated on its own, and there nothing would catch the error, so an error end needs a catcher inside its own process (`E-ERROR-NOCATCH`). A failure of a task does go to a catch-all at the call activity (TRANS-021) |
+| An error that leaves its process, to a catcher at the call activity that calls it | Every process of a deployment is also translated on its own, and there nothing would catch the error, so an error end needs a catcher inside its own process (`E-ERROR-NOCATCH`), and an error catcher with a code at a call activity is rejected. A failure of a task does go to a catch-all at the call activity (TRANS-021) |
+| A terminate or error end in one of several parallel branches of a sub-process or called process, cancelling the others | The branches of a block join before every end node of the block (LANG-012), terminate and error ends included; at the top level of a process a terminate does end the branches that still run |
 | Compensation, transaction sub-process | Rare; needs a journal of completed steps |
 | Signal, escalation, multiple and link events | Rare |
 | Data, resource and exception patterns beyond BPMN | Beyond the BPMN scope; rare |
@@ -61,7 +62,7 @@ its capacity. A construct that needs a new step becomes part of the check with t
   the task or an enclosing scope, or an error event sub-process without code) leaves the instance stuck and visible
   (TRANS-010) instead of raising an error that could end it. A handler reports only a result or a failure, so an error
   with a code is thrown only by an error end event of the model (TRANS-006), and an error boundary event with a code at
-  a task never fires: it is rejected.
+  a task never fires: it is rejected, as at a call activity, since an error does not leave its process.
 - **Cancelled work is not recalled.** When a scope or a task is cancelled, the effects that run for it are not stopped:
   their entries are closed, a late answer is rejected, and no new attempt begins (FIRE-012); an attempt leased before
   may still reach its handler once, and the handler may have carried the effect out or still does. There is no

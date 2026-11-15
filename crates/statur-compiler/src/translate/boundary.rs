@@ -82,13 +82,6 @@ impl Host<'_> {
         self.events.is_empty()
     }
 
-    /// Whether the host has a catch-all.
-    pub fn has_catch_all(&self) -> bool {
-        self.events
-            .iter()
-            .any(|e| matches!(e.trigger, Trigger::CatchAll))
-    }
-
     /// The outgoing edges of the catch-all, if there is one.
     pub fn catch_all(&self) -> Option<Vec<usize>> {
         self.events

@@ -678,6 +678,10 @@ fn the_nearest_level_catches() {
     let process = bundle(&[("p.statur", &other)]).processes.remove(0);
     let [_, post, _] = arcs(&process, "bad");
     assert_eq!(post, set(&["any->other"]));
+    let mut run = Run::new(&[("p.statur", &other)], "p", &[]);
+    run.run(checked(false));
+    completed(&mut run);
+    assert_eq!(run.log, ["check"]);
 }
 
 // TRANS-021: the failure of a task without a catch-all of its own goes to the nearest catch-all further out, here two
@@ -724,4 +728,122 @@ broken -> failed
     let mut run = Run::new(&files, "p", &[("total", Value::Int(1))]);
     run.run(|_| Reply::Failure);
     completed(&mut run);
+}
+
+// TRANS-018, TRANS-023: a message boundary event at a call activity cancels the called process; nothing is copied back.
+#[test]
+fn a_message_cancels_a_call_activity() {
+    let caller = "process p
+data total: int
+data paid: bool
+start s
+call c [process=q in=total out=paid]
+boundary stop message \"stop\" on c
+end done
+end stopped
+s -> c -> done
+stop -> stopped
+";
+    let files = [("p.statur", caller), ("q.statur", CALLEE)];
+    let process = bundle(&files).processes.remove(0);
+    let [pre, _, reset] = arcs(&process, "stop");
+    assert_eq!(pre, set(&["c.active", "message \"stop\""]));
+    assert!(
+        reset.contains("c.exit") && reset.contains("c.charge.busy"),
+        "{reset:?}"
+    );
+    let mut run = Run::new(&files, "p", &[("total", Value::Int(1))]);
+    run.settle();
+    let (_, charge) = effects(&mut run).remove(0);
+    message(&mut run, "stop", "m1").unwrap();
+    assert_eq!(next(&mut run).as_deref(), Some("stop"));
+    assert_eq!(
+        state(&mut run, &charge),
+        EntryState::Closed(Outcome::Withdrawn)
+    );
+    run.settle();
+    let i = completed(&mut run);
+    assert_eq!(i.data.get("paid"), None);
+}
+
+// TRANS-019, TRANS-018: a non-interrupting deadline at a call activity at the top level; the return of the call is
+// the end of its scope, so it resets the armed and done places and withdraws the timer.
+#[test]
+fn a_non_interrupting_deadline_at_a_call_activity() {
+    let caller = "process p
+data total: int
+data paid: bool
+start s
+call c [process=q in=total out=paid]
+boundary nudge timer \"PT10M\" on c [nonint]
+service remind
+end done
+end reminded
+s -> c -> done
+nudge -> remind -> reminded
+";
+    let files = [("p.statur", caller), ("q.statur", CALLEE)];
+    let process = bundle(&files).processes.remove(0);
+    let [pre, _, reset] = arcs(&process, "c.return");
+    assert_eq!(pre, set(&["c.exit", "c.active"]));
+    assert_eq!(reset, set(&["nudge.timer", "nudge.armed", "nudge.done"]));
+    for timer_first in [true, false] {
+        let mut run = Run::new(&files, "p", &[("total", Value::Int(1))]);
+        run.settle();
+        let nudge = timer(&mut run, &process, "nudge.timer");
+        if timer_first {
+            run.answer_timer(&nudge);
+            assert_eq!(next(&mut run).as_deref(), Some("nudge"));
+        }
+        let charge = effects(&mut run)
+            .into_iter()
+            .find(|(h, _)| h == "charge")
+            .unwrap()
+            .1;
+        run.answer_effect(
+            &charge,
+            Reply::Result(data(&[("c.paid", Value::Bool(true))])),
+        );
+        run.run(done);
+        let i = completed(&mut run);
+        assert_eq!(i.data["paid"], Value::Bool(true));
+        let expected = if timer_first {
+            vec!["timer", "charge", "remind"]
+        } else {
+            vec!["charge"]
+        };
+        assert_eq!(run.log, expected, "timer first: {timer_first}");
+    }
+}
+
+// TRANS-019, TRANS-023: a non-interrupting message at a sub-process fires once; a second message waits in its place.
+#[test]
+fn a_non_interrupting_message_at_a_sub_process() {
+    let text = "process p
+start s
+subprocess b
+  start bs
+  service w
+  end be
+  bs -> w -> be
+boundary ping message \"ping\" on b [nonint]
+service answer
+end e
+end r
+s -> b -> e
+ping -> answer -> r
+";
+    let mut run = Run::new(&[("p.statur", text)], "p", &[]);
+    run.settle();
+    message(&mut run, "ping", "m1").unwrap();
+    assert_eq!(next(&mut run).as_deref(), Some("ping"));
+    message(&mut run, "ping", "m2").unwrap();
+    run.run(done);
+    let i = run.check();
+    assert!(i.completed);
+    // the second message is left in its place: the event fired once (TRANS-019)
+    assert_eq!(tokens(&i), 1);
+    let mut log = run.log.clone();
+    log.sort();
+    assert_eq!(log, ["answer", "w"]);
 }

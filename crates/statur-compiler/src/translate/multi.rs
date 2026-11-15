@@ -195,6 +195,7 @@ impl Builder<'_> {
             gateways: HashMap::new(),
             start: Vec::new(),
         };
+        let none = (&[][..], &empty, &[][..]);
         match n.kind {
             Kind::Call => {
                 // The called process is named `m.k` and sees `index` and `count` of the copy (DATA-008); its aliases
@@ -206,7 +207,6 @@ impl Builder<'_> {
                     ..copy
                 };
                 let alias = inner.alias.clone();
-                let none = (&[][..], &empty, &[][..]);
                 self.call(&inner, &body, alias, Some(layer), none, &entry, &ins, exit);
                 // The called process may declare `index` itself; in the copy it is the index of the copy.
                 let decl = crate::graph::DataDecl {
@@ -221,10 +221,9 @@ impl Builder<'_> {
             Kind::Subprocess => {
                 let mut block = inner.clone();
                 block.prefix = format!("{}.", inner.name(&body.id));
-                let none = (&[][..], &empty, &[][..]);
                 self.subprocess(&inner, &block, &body, none, &entry, &ins, exit);
             }
-            _ => self.task(&inner, &body, (&[], &empty, &[]), &entry, &ins, exit),
+            _ => self.task(&inner, &body, none, &entry, &ins, exit),
         }
         for p in &mut self.places[places..] {
             if p.origin.node == body.id {

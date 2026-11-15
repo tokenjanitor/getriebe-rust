@@ -147,17 +147,20 @@ LANG-012 and LANG-013 reject a host that could hold two.
   process the scope is the whole process: the transition resets every place of the process except the message places and
   produces nothing, and the instance completes (FIRE-008), since the reset closes the open requests. Terminate recalls
   nothing that has left the instance: an effect that runs is not stopped (FIRE-012).
-- **TRANS-006** An error is thrown by an error end node (`end … error "code"`). Its catcher is resolved statically, by
-  walking outward from the node through *levels*, innermost first: the event sub-processes of the scope that holds the
-  node (one level), then the boundary events of the node of that scope, if it has one (the next level), then the event
-  sub-processes of the next scope, and so on up to the process. At a level the catcher is the error catcher with exactly
-  the thrown code; if there is none, the catch-all of that level, an error catcher without code. The first level that
-  has a catcher decides, and translation fails if no level has one (`E-ERROR-NOCATCH`). When the walk leaves the block
-  of an event sub-process, it skips the event sub-processes of the scope that holds it (those are siblings of the
-  handler), and goes on with the boundary events of the node of that scope, if it has one, and then with the enclosing
-  scope. The error end node is one transition. It consumes the token of its incoming edge and acts as the trigger of its
-  catcher: for a boundary event it cancels the scope of the host (TRANS-018), for an event sub-process it behaves as its
-  trigger does (TRANS-022), and in both cases it produces the first token of the catcher.
+- **TRANS-006** An error is thrown by an error end node (`end … error "code"`), which names a code (LANG-015). Its
+  catcher is resolved statically, by walking outward from the node through *levels*, innermost first: the event
+  sub-processes of the scope that holds the node (one level), then the boundary events of the node of that scope, if it
+  has one (the next level), then the event sub-processes of the next scope, and so on up to the process that throws the
+  error. The walk does not go on from a called process to the boundary events of its call activity: every process of a
+  bundle is also translated on its own (TRANS-002), where nothing would catch the error, so an error never leaves the
+  process that throws it. At a level the catcher is the error catcher with exactly the thrown code; if there is none,
+  the catch-all of that level, an error catcher without code. The first level that has a catcher decides, and
+  translation fails if no level has one (`E-ERROR-NOCATCH`). When the walk leaves the block of an event sub-process, it
+  skips the event sub-processes of the scope that holds it (those are siblings of the handler), and goes on with the
+  boundary events of the node of that scope, if it has one, and then with the enclosing scope. The error end node is one
+  transition per incoming edge. Each consumes the token of its edge and acts as the trigger of its catcher: for a
+  boundary event it cancels the scope of the host (TRANS-018), for an event sub-process it behaves as its trigger does
+  (TRANS-022), and in both cases it produces the first token of the catcher.
 - **TRANS-021** When the last attempt of an effect has expired, a failure token enters the failure place of its task
   (CONC-008, FIRE-011). Its catcher is resolved as for an error (TRANS-006), starting at the task, whose boundary events
   come first, and then outward, but only a catch-all counts, since a failure has no code. If one exists, the failure
