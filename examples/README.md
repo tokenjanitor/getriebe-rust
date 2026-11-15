@@ -19,11 +19,11 @@ setting. The first is here; the second, the third and the fourth are drafted.
 ## Introductory examples
 
 Each introductory example claims that it ends in every case it is run in and leaves no token behind, except where an
-effect fails after its last attempt or a message comes too late, as its claim says. A test compiles
-the files, deploys them on the engine over the SQLite store and runs every case with fake handlers, a test clock and
-messages from outside. After each run the instance is complete, no token is left outside its message places, every
-outbox entry is closed, and its journal replays through the reference stepper with every firing checked against the
-stored description (`driver::check`).
+effect fails after its last attempt or a message comes too late, as its claim says. A test compiles the files, deploys
+them on the engine over the SQLite store and runs every case with fake handlers, a test clock and messages from outside.
+After each run the instance is complete, no token is left outside its message places, every outbox entry is closed, and
+its journal replays through the reference stepper with every firing checked against the stored description
+(`driver::check`).
 
 | Example | Claim | Evidence | Status |
 |---|---|---|---|
@@ -32,11 +32,12 @@ stored description (`driver::check`).
 | [Waiting](intro/waiting.statur) | A payment ends the wait as paid, whether it comes before the first deadline or after a reminder, and takes the deadline back; three deadlines without a payment send three reminders and end it as cancelled. A payment that comes with a deadline is not lost. No token is left, except a payment that arrives during the last reminder, which stays in its place; a payment after the end is rejected. | [intro.rs](../crates/statur-shell/tests/intro.rs) | tested |
 
 **Approval.** The user task `check` gets the total and answers `approved`, a `control` variable; the exclusive gateway
-books the order if it is true and takes the default edge to the rejection otherwise. The test runs an order that the fake check approves and one it
-rejects, and checks which handler got the order and at which end it ended. In a third run booking fails on every attempt (three, the
-default of the compiler): its failure token stays in the failure place of `book`, which no transition takes from, so
-the order does not complete, and `Engine::stuck` lists it with the task and the failed effect; a rejected order next to
-it ends as usual. Until boundary events can catch the failure, such an order stays stuck.
+books the order if it is true and takes the default edge to the rejection otherwise. The test runs an order that the
+fake check approves and one it rejects, and checks which handler got the order and at which end it ended. In a third run
+booking fails on every attempt (three, the default of the compiler): its failure token stays in the failure place of
+`book`, which no transition takes from, so the order does not complete, and `Engine::stuck` lists it with the task and
+the failed effect; a rejected order next to it ends as usual. Until boundary events can catch the failure, such an order
+stays stuck.
 
 **Parallel work.** The parallel split starts the embedded sub-process `pack` (pick, then box) and the call of
 `invoicing`, which the compiler puts in place: the variables of the called process are named under the call node, the

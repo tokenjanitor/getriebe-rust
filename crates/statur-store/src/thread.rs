@@ -268,7 +268,8 @@ fn run<S: GroupStore>(
 ) -> Ended<S> {
     // A panic of the store or of a respond function ends the thread without replies, like a commit error. The writes
     // and the replies catch it to set the flag before the replies waiting in the group are dropped (a caller that gets
-    // `Stopped` then sees `failed`); the guard sets it for any other panic, before the queue is dropped.
+    // `Stopped` then sees `failed`); the guard sets it for any other panic, before the queue is dropped. What a
+    // panicking respond function holds itself is dropped while it unwinds, before the flag is set.
     struct OnPanic<'a>(&'a AtomicBool);
     impl Drop for OnPanic<'_> {
         fn drop(&mut self) {
@@ -305,14 +306,18 @@ fn run<S: GroupStore>(
             }
         }
         let write = || {
-            if config.group_commit {
+            let results = if config.group_commit {
                 store.write_group(&writes)
             } else {
                 match apply(&mut store, &writes[0]) {
                     Err(e @ (StoreError::CommitFailed(_) | StoreError::Stopped)) => Err(e),
                     r => Ok(vec![r]),
                 }
+            };
+            if let Ok(results) = &results {
+                debug_assert_eq!(results.len(), writes.len());
             }
+            results
         };
         let results = match panic::catch_unwind(AssertUnwindSafe(write)) {
             Ok(results) => results,
@@ -328,7 +333,6 @@ fn run<S: GroupStore>(
                 stats.commits += 1;
                 stats.writes += writes.len() as u64;
                 stats.largest = stats.largest.max(writes.len());
-                debug_assert_eq!(results.len(), responds.len());
                 // STORE-004: the commit has returned; only now do the replies leave.
                 let mut replies = responds.into_iter().zip(results);
                 while let Some((respond, result)) = replies.next() {
