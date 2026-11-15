@@ -232,7 +232,7 @@ fn gateway_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool
 /// the result of A and with B under lease (1), or before B has started (3); or both tasks end and the scope ends
 /// normally (2). A step is the first of: `end`; `enter`; `start_b` (but in case 3); the next write of an open effect,
 /// the lowest entry first (its lease, or in case 0 the second lease of A; its result only in case 2, and in case 1 for
-/// A); the end of a task that has its result (case 2); `leave`; the timer token (but in case 2); the cancel. After the
+/// A); the end of a task that has its result (case 2); `leave`; the timer token; the cancel. After the
 /// cancel and after `leave`, the policy tries the writes the store must refuse on the entries the firing closed: a
 /// lease and a result of each effect, the timer token (`EntryClosed`). Returns false when nothing is left to do.
 fn scope_step<S: Store + ?Sized>(store: &mut S, id: InstanceId) -> Result<bool, StoreError> {
@@ -576,7 +576,7 @@ fn model_states(policy: Policy, id: InstanceId) -> Vec<State> {
 }
 
 struct Run {
-    /// The child test: `crash_child` or `crash_child_thread`.
+    /// The child test: `crash_child`, `crash_child_gateway`, `crash_child_scope` or `crash_child_thread`.
     child: &'static str,
     /// How many writes a child has in flight at most: one per worker.
     in_flight_per_child: usize,
@@ -590,8 +590,10 @@ struct Run {
     most_in_flight: usize,
     /// Kills that landed while a full group was in flight.
     in_full_group: usize,
-    /// Kills right after a `cancelling` line, by whether the recovered instance holds the cancel: (no, yes).
-    at_cancel: (usize, usize),
+    /// Kills right after a `cancelling` line, by what the recovered instance holds: no cancel, the cancel that the
+    /// child had not acknowledged (the kill landed between its commit and the line of the step), the acknowledged
+    /// cancel.
+    at_cancel: [usize; 3],
     /// The model states per instance, computed once.
     models: BTreeMap<InstanceId, Vec<State>>,
     rng: Rng,
@@ -608,7 +610,7 @@ impl Run {
             in_flight: 0,
             most_in_flight: 0,
             in_full_group: 0,
-            at_cancel: (0, 0),
+            at_cancel: [0; 3],
             models: BTreeMap::new(),
             rng: Rng::from_env(test),
         }
@@ -744,20 +746,30 @@ impl Run {
         self.most_in_flight = self.most_in_flight.max(unacked);
     }
 
-    /// Counts a kill right after instance `id` announced its cancel, by whether the recovered instance (checked just
-    /// before) holds the cancel. Either way it matched a state of the model: the cancel is there with everything it
-    /// removed and closed, or not at all.
-    fn count_cancel(&mut self, id: InstanceId) {
-        let steps = self.acked.steps[&id];
-        let (_, journal, _) = &self.models[&id][steps - 1];
-        let cancelled = journal
+    /// Counts a kill right after instance `id` announced its cancel, with `acked` steps acknowledged before the
+    /// check, by what the recovered instance (checked just before) holds: no cancel, the cancel without its
+    /// acknowledgement, or the acknowledged cancel. Every case matched a state of the model: the cancel is there with
+    /// everything it removed and closed, or not at all.
+    fn count_cancel(&mut self, id: InstanceId, acked: usize) {
+        let models = &self.models[&id];
+        // The number of steps up to and including the cancel: the first model state whose journal holds it.
+        let cancel = 1 + models
             .iter()
-            .any(|r| matches!(r, Record::Fire { transition, .. } if *transition == scope::CANCEL));
-        if cancelled {
-            self.at_cancel.1 += 1;
+            .position(|(_, journal, _)| {
+                journal.iter().any(|r| {
+                    matches!(r, Record::Fire { transition, .. } if *transition == scope::CANCEL)
+                })
+            })
+            .expect("the policy cancels the scope");
+        let steps = self.acked.steps[&id];
+        let case = if steps < cancel {
+            0
+        } else if acked < cancel {
+            1
         } else {
-            self.at_cancel.0 += 1;
-        }
+            2
+        };
+        self.at_cancel[case] += 1;
     }
 }
 
@@ -793,8 +805,10 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
         if at_cancel && i % 3 != 2 {
             let ms = run.rng.below(CANCEL_WINDOW);
             let log = run.kill_after_prefix(child, "cancelling ", ms);
+            let id = log.cancelling.unwrap();
+            let acked = run.acked.steps.get(&id).copied().unwrap_or(0);
             run.check(1);
-            run.count_cancel(log.cancelling.unwrap());
+            run.count_cancel(id, acked);
         } else {
             let ms = run.rng.below(window);
             run.kill_after_line(child, "recovered", ms);
@@ -834,15 +848,17 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
     eprintln!(
         "{test}: {instances} instances, {finished} of them finished, {} of {} checks found an unacknowledged \
          step (at most {}), {} of {double} second kills during recovery, {} of them after a recovery step, {} \
-         kills in a full group, {} kills at a cancel that left it out and {} that found it committed",
+         kills in a full group; kills at a cancel: {} found it left out, {} committed but not acknowledged, {} \
+         acknowledged",
         run.in_flight,
         single + double + 1,
         run.most_in_flight,
         recoveries.during,
         recoveries.after_a_recovery_step,
         run.in_full_group,
-        run.at_cancel.0,
-        run.at_cancel.1,
+        run.at_cancel[0],
+        run.at_cancel[1],
+        run.at_cancel[2],
     );
     recoveries.in_full_group = run.in_full_group;
     assert!(finished > 0, "no instance was completed");
@@ -856,8 +872,8 @@ fn crash(test: &str, child: &'static str, single: usize, double: usize, must_cov
             "no kill landed while a full group was in flight"
         );
         assert!(
-            !at_cancel || (run.at_cancel.0 > 0 && run.at_cancel.1 > 0),
-            "the kills at a cancel did not find both sides of its commit: {:?}",
+            !at_cancel || run.at_cancel.iter().all(|&n| n > 0),
+            "the kills at a cancel did not find every side of its commit: {:?}",
             run.at_cancel
         );
     }
@@ -927,7 +943,8 @@ fn recovered_state_equals_the_model_after_kills_at_a_cancel() {
     );
 }
 
-// The same at a cancel with many kills, outside the gates; the kills at a cancel find it both left out and committed.
+// The same at a cancel with many kills, outside the gates; the kills at a cancel find it left out, committed without
+// its acknowledgement, and acknowledged.
 #[test]
 #[ignore = "slow: many kills"]
 fn recovered_state_equals_the_model_after_many_kills_at_a_cancel() {
@@ -935,7 +952,7 @@ fn recovered_state_equals_the_model_after_many_kills_at_a_cancel() {
         "recovered_state_equals_the_model_after_many_kills_at_a_cancel",
         "crash_child_scope",
         100,
-        30,
+        50,
         true,
     );
 }

@@ -317,7 +317,8 @@ struct Template {
     description: Description,
     /// The kinds of the inbox places; `None` takes them from the requests (`Process::from_net`).
     inbox: Option<BTreeMap<usize, InboxKind>>,
-    /// Whether the run aims at messages and resets (see `random_net`): it sends messages more often.
+    /// Whether the run aims at messages and resets or at scopes (`gateway_net`, `scope_net`): it starts instances
+    /// with one or two start tokens, more often with none, and it sends messages more often.
     focus: bool,
     /// A transition that a valid random firing takes in half the cases where it is enabled: the cancel of a scope,
     /// so that it often comes before the ends of the tasks it races with.
@@ -614,31 +615,47 @@ fn gateway_net(rng: &mut Rng) -> Template {
 }
 
 /// A random scope with a boundary timer (NET-010, FIRE-012, TRANS-005), for runs aimed at the cancel of a scope.
-/// Places: `start` (0), `active` (1), `exit` (2), the timer place (3), then per task a ready place (for a task that starts
-/// later), a busy place, a done place, and its result and failure places. `enter` (0) takes the start token, marks the
-/// scope active, starts some of one to three tasks (their busy tokens and effects) and readies the others, and requests
-/// the timer. A task that starts later has a transition of its own that requests its effect; each task ends on its
-/// result or its failure. `leave` takes the active token and every done token and withdraws the timer; `cancel` takes
-/// the active token and the timer token and resets every place of the scope, ordinary ones and the result and failure
-/// places, in random order, now and then all but one of them; `end` takes the exit token. The schema is random; the
-/// transitions have no guard and no data function.
+/// Places: `start` (0), `active` (1), `exit` (2), the boundary timer's place (3), then per task a ready place (for a
+/// task that starts later), a busy place, a done place, its result and failure places, and now and then the place of
+/// a timer of its own. `enter` (0) takes the start token, marks the scope active, starts some of one to three tasks
+/// and readies the others, and requests the boundary timer. A task starts with its busy token, its effect and its
+/// timer, if it has one: in `enter` or, if it starts later, in a transition of its own. Each task ends on its result
+/// or its failure and withdraws its timer. `leave` takes the active token and every done token and withdraws the
+/// boundary timer; `cancel` takes the active token and the boundary timer's token and resets every place of the scope
+/// (ready, busy, done, result, failure and the timers of the tasks), in random order, now and then all but one of
+/// them; `end` takes the exit token. The schema is random; the transitions have no guard and no data function.
 fn scope_net(rng: &mut Rng) -> Template {
     const START: usize = 0;
     const ACTIVE: usize = 1;
     const EXIT: usize = 2;
     const TIMER: usize = 3;
+    struct Task {
+        ready: Option<usize>,
+        busy: usize,
+        done: usize,
+        result: usize,
+        failure: usize,
+        timer: Option<usize>,
+    }
     let schema = random_schema(rng);
-    let tasks = 1 + rng.index(3);
-    // Per task: ready place (if it starts later), busy, done, result, failure.
     let mut next = 4;
     let mut place = || {
         next += 1;
         next - 1
     };
-    let layout: Vec<(Option<usize>, usize, usize, usize, usize)> = (0..tasks)
+    let layout: Vec<Task> = (0..1 + rng.index(3))
         .map(|i| {
             let ready = (i > 0 && rng.chance(60)).then(&mut place);
-            (ready, place(), place(), place(), place())
+            let (busy, done, result, failure) = (place(), place(), place(), place());
+            let timer = rng.chance(60).then(&mut place);
+            Task {
+                ready,
+                busy,
+                done,
+                result,
+                failure,
+                timer,
+            }
         })
         .collect();
     let places = next;
@@ -649,15 +666,27 @@ fn scope_net(rng: &mut Rng) -> Template {
         }
         w
     };
-    let effect = |i: usize, rng: &mut Rng| {
+    // The requests of the start of task `i` and their effect specs.
+    let start = |i: usize, task: &Task, rng: &mut Rng| {
+        let mut requests = vec![Request::Effect {
+            result: task.result,
+            failure: task.failure,
+        }];
         let (inputs, results) = some_aliases(rng, &schema);
-        EffectSpec {
+        let effect = EffectSpec {
             handler: format!("h{i}"),
             attempt_limit: 1 + rng.index(3) as u32,
             lease_duration: rng.below(1000),
             inputs,
             results,
+        };
+        if let Some(timer) = task.timer {
+            requests.push(Request::Timer {
+                place: timer,
+                duration: rng.below(100),
+            });
         }
+        (requests, effect)
     };
     let mut transitions = Vec::new();
     let mut specs = Vec::new();
@@ -668,13 +697,14 @@ fn scope_net(rng: &mut Rng) -> Template {
         duration: rng.below(100),
     }];
     let mut effects = Vec::new();
-    for (i, &(ready, busy, _, result, failure)) in layout.iter().enumerate() {
-        match ready {
+    for (i, task) in layout.iter().enumerate() {
+        match task.ready {
             Some(r) => post.push(r),
             None => {
-                post.push(busy);
-                requests.push(Request::Effect { result, failure });
-                effects.push(effect(i, rng));
+                post.push(task.busy);
+                let (r, e) = start(i, task, rng);
+                requests.extend(r);
+                effects.push(e);
             }
         }
     }
@@ -688,30 +718,31 @@ fn scope_net(rng: &mut Rng) -> Template {
         effects,
         ..TransitionSpec::default()
     });
-    for (i, &(ready, busy, done, result, failure)) in layout.iter().enumerate() {
-        if let Some(r) = ready {
+    for (i, task) in layout.iter().enumerate() {
+        if let Some(r) = task.ready {
+            let (requests, effect) = start(i, task, rng);
             transitions.push(Transition {
                 pre: row(&[r]),
-                post: row(&[busy]),
-                requests: vec![Request::Effect { result, failure }],
+                post: row(&[task.busy]),
+                requests,
                 withdraw: vec![],
             });
             specs.push(TransitionSpec {
-                effects: vec![effect(i, rng)],
+                effects: vec![effect],
                 ..TransitionSpec::default()
             });
         }
-        for answer in [result, failure] {
+        for answer in [task.result, task.failure] {
             transitions.push(Transition {
-                pre: row(&[busy, answer]),
-                post: row(&[done]),
+                pre: row(&[task.busy, answer]),
+                post: row(&[task.done]),
                 requests: vec![],
-                withdraw: vec![],
+                withdraw: task.timer.into_iter().collect(),
             });
             specs.push(TransitionSpec::default());
         }
     }
-    let dones: Vec<usize> = layout.iter().map(|l| l.2).collect();
+    let dones: Vec<usize> = layout.iter().map(|t| t.done).collect();
     transitions.push(Transition {
         pre: row(&[&[ACTIVE][..], &dones].concat()),
         post: row(&[EXIT]),
@@ -720,8 +751,11 @@ fn scope_net(rng: &mut Rng) -> Template {
     });
     let mut scope: Vec<usize> = layout
         .iter()
-        .flat_map(|&(ready, busy, done, result, failure)| {
-            ready.into_iter().chain([busy, done, result, failure])
+        .flat_map(|t| {
+            t.ready
+                .into_iter()
+                .chain([t.busy, t.done, t.result, t.failure])
+                .chain(t.timer)
         })
         .collect();
     rng.shuffle(&mut scope);
@@ -743,9 +777,12 @@ fn scope_net(rng: &mut Rng) -> Template {
     });
     specs.resize(transitions.len(), TransitionSpec::default());
     let mut kinds = BTreeMap::from([(TIMER, InboxKind::Timer)]);
-    for &(_, _, _, result, failure) in &layout {
-        kinds.insert(result, InboxKind::Result);
-        kinds.insert(failure, InboxKind::Failure);
+    for task in &layout {
+        kinds.insert(task.result, InboxKind::Result);
+        kinds.insert(task.failure, InboxKind::Failure);
+        if let Some(timer) = task.timer {
+            kinds.insert(timer, InboxKind::Timer);
+        }
     }
     let inbox: Vec<usize> = kinds.keys().copied().collect();
     Template {
@@ -1057,6 +1094,20 @@ fn some_entry(
     }
 }
 
+/// An entry closed `withdrawn` of one of the instances `ids`, if there is one.
+fn withdrawn_entry(
+    rng: &mut Rng,
+    model: &mut ModelStore,
+    ids: &[InstanceId],
+) -> Option<OutboxEntry> {
+    let withdrawn: Vec<OutboxEntry> = ids
+        .iter()
+        .flat_map(|&id| model.outbox(id).unwrap())
+        .filter(|e| e.state == EntryState::Closed(Outcome::Withdrawn))
+        .collect();
+    (!withdrawn.is_empty()).then(|| withdrawn[rng.index(withdrawn.len())].clone())
+}
+
 /// An attempt near `current`, mostly `current` itself.
 fn near(rng: &mut Rng, current: u32) -> u32 {
     match rng.index(10) {
@@ -1212,7 +1263,12 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
     if roll < 92 {
         let lease = roll < 66;
         let effects = lease || rng.chance(60);
-        let entry = some_entry(rng, model, &ids, effects);
+        // On a scope, now and then an entry that a firing has withdrawn: a late lease or answer (STORE-010).
+        let late = template.prefer.is_some() && rng.chance(15);
+        let entry = match late.then(|| withdrawn_entry(rng, model, &ids)).flatten() {
+            Some(e) => Some(e),
+            None => some_entry(rng, model, &ids, effects),
+        };
         let missing = OutboxId {
             instance: some_instance(rng, &ids),
             position: rng.below(5),
@@ -1228,6 +1284,18 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
                 entry: id,
                 attempt: near(rng, current),
                 now: some_time(rng),
+            };
+        }
+        // On a scope, half the answers to an effect under lease are a result of its current attempt, so that results
+        // often race with the cancel.
+        if template.prefer.is_some() && is_effect && current > 0 && rng.chance(50) {
+            return Call::Answer {
+                entry: id,
+                answer: Answer::Result {
+                    attempt: current,
+                    time: rng.below(1_000_000),
+                    values: Data::new(),
+                },
             };
         }
         let time = if rng.chance(5) {
@@ -1531,14 +1599,16 @@ impl Coverage {
         }
     }
 
-    /// The outcomes of a firing that resets places, and of a late write to an entry such a firing closed (FIRE-012,
-    /// STORE-010): `cancel` with `Ok:running` for a firing that closed an effect entry with an attempt under lease,
-    /// `Ok:ordinary` for one that removed a token from an ordinary place, `Ok:result kept` for one that removed the
-    /// result token of an effect whose entry keeps its outcome `result`; `late` with the outcome of a lease or an
-    /// answer to an entry closed `withdrawn`. `before` is the instance of the call and its outbox before the call.
+    /// The outcomes of the cancel of a scope (the transition `prefer` of a scope net) and of a late write to an entry
+    /// that a firing closed (FIRE-012, STORE-010), under the label `cancel`: `Ok:running` for a cancel that closed an
+    /// effect entry with an attempt under lease, `Ok:timer` for one that closed an open timer entry, `Ok:ordinary` for
+    /// one that removed a token from an ordinary place, `Ok:result kept` and `Ok:failure kept` for one that removed the
+    /// result or failure token of an effect whose entry keeps its outcome; under the labels `late lease` and `late
+    /// answer` the outcome of a lease or an answer to an entry closed `withdrawn`. `before` is the instance of the call
+    /// and its outbox before the call.
     fn add_reset(
         &mut self,
-        net: &Net,
+        template: &Template,
         call: &Call,
         before: Option<(Instance, Vec<OutboxEntry>)>,
         model: &mut ModelStore,
@@ -1547,23 +1617,25 @@ impl Coverage {
         let Some((instance, outbox)) = before else {
             return;
         };
+        let net = &template.net;
         let mut add = |label: &'static str, outcome: &str| {
             *self.0.entry((label, outcome.to_string())).or_insert(0) += 1;
         };
+        let withdrawn = |e: &OutboxEntry| e.state == EntryState::Closed(Outcome::Withdrawn);
         match call {
-            Call::Fire { id, fire } if r.is_ok() => {
+            Call::Fire { id, fire } if r.is_ok() && template.prefer == Some(fire.transition) => {
                 let after = model.outbox(*id).unwrap();
-                let withdrawn = |e: &OutboxEntry| {
-                    after
-                        .iter()
-                        .any(|a| a.id == e.id && a.state == EntryState::Closed(Outcome::Withdrawn))
-                };
-                if outbox.iter().any(|e| {
-                    e.state == EntryState::Open
-                        && withdrawn(e)
-                        && matches!(&e.kind, EntryKind::Effect(x) if x.attempt > 0)
-                }) {
-                    add("cancel", "Ok:running");
+                let state_after =
+                    |entry: &OutboxId| after.iter().find(|a| a.id == *entry).map(|a| a.state);
+                for e in outbox.iter().filter(|e| e.state == EntryState::Open) {
+                    let closed = after.iter().any(|a| a.id == e.id && withdrawn(a));
+                    match &e.kind {
+                        EntryKind::Effect(x) if closed && x.attempt > 0 => {
+                            add("cancel", "Ok:running")
+                        }
+                        EntryKind::Timer { .. } if closed => add("cancel", "Ok:timer"),
+                        _ => {}
+                    }
                 }
                 let reset = &net.transitions()[fire.transition].withdraw;
                 let consumed: BTreeSet<u64> =
@@ -1574,22 +1646,25 @@ impl Coverage {
                     }
                     if !net.is_inbox(k.place) {
                         add("cancel", "Ok:ordinary");
-                    } else if let Some((_, entry)) =
-                        instance.answers.iter().find(|(t, _)| *t == k.id)
-                        && after.iter().any(|a| {
-                            a.id == *entry && a.state == EntryState::Closed(Outcome::Result)
-                        })
-                    {
-                        add("cancel", "Ok:result kept");
+                        continue;
+                    }
+                    let answered = instance.answers.iter().find(|(t, _)| *t == k.id);
+                    match answered.and_then(|(_, entry)| state_after(entry)) {
+                        Some(EntryState::Closed(Outcome::Result)) => {
+                            add("cancel", "Ok:result kept")
+                        }
+                        Some(EntryState::Closed(Outcome::Failed)) => {
+                            add("cancel", "Ok:failure kept")
+                        }
+                        _ => {}
                     }
                 }
             }
-            Call::Lease { entry, .. } | Call::Answer { entry, .. }
-                if outbox.iter().any(|e| {
-                    e.id == *entry && e.state == EntryState::Closed(Outcome::Withdrawn)
-                }) =>
-            {
-                add("late", &outcome_name(r));
+            Call::Lease { entry, .. } if outbox.iter().any(|e| e.id == *entry && withdrawn(e)) => {
+                add("late lease", &outcome_name(r));
+            }
+            Call::Answer { entry, .. } if outbox.iter().any(|e| e.id == *entry && withdrawn(e)) => {
+                add("late answer", &outcome_name(r));
             }
             _ => {}
         }
@@ -1699,14 +1774,17 @@ enum Aim {
     Scopes,
 }
 
-/// What a run on scopes (`scope_net`) must have exercised: cancels that close an effect under lease, remove tokens of
-/// ordinary places and the result token of an effect that keeps its outcome; late leases and answers to entries a
-/// cancel closed, refused; firings that close what they withdraw, stale firings, results and completions.
-const MUST_COVER_SCOPES: [(&str, &str); 8] = [
+/// What a run on scopes (`scope_net`) must have exercised: cancels that close an effect under lease and an open timer,
+/// remove tokens of ordinary places and the result token of an effect that keeps its outcome; late leases and answers
+/// to entries a firing closed, refused as closed; firings that close what they withdraw, stale firings, results and
+/// completions. A cancel that removes a failure token (`Ok:failure kept`) is counted but rarer, and not required.
+const MUST_COVER_SCOPES: [(&str, &str); 10] = [
     ("cancel", "Ok:running"),
+    ("cancel", "Ok:timer"),
     ("cancel", "Ok:ordinary"),
     ("cancel", "Ok:result kept"),
-    ("late", "EntryClosed"),
+    ("late lease", "EntryClosed"),
+    ("late answer", "EntryClosed"),
     ("withdraw", "Ok"),
     ("fire", "Stale"),
     ("result", "Ok"),
@@ -1776,7 +1854,7 @@ fn differential(
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
             if let Some(before) = before {
-                coverage.add_reset(&template.net, &call, before, &mut model, &expected);
+                coverage.add_reset(&template, &call, before, &mut model, &expected);
             }
             // FIRE-008, EXEC-007: a completion that leaves a message token.
             if let Call::Fire { id, .. } = &call
@@ -1851,12 +1929,13 @@ fn sqlite_store_agrees_with_the_model_store_on_messages_and_resets() {
 }
 
 // NET-010, FIRE-002, FIRE-012, EXEC-004, STORE-003, STORE-009, STORE-010, FIRE-008, CONC-011: on random scopes with
-// a boundary timer, whose cancel resets ordinary places and the result and failure places of its tasks, the SQLite
-// store behaves exactly like the model store, and after every call the journal of every instance replays through the
-// reference stepper to the stored state (`driver::check_stored`): cancels that remove the tokens of the scope and
-// close the entries of effects still open, also under lease, and leave a result that came first with its outcome;
-// cancels that race with results, timer tokens and the ends of tasks in any order; late leases and answers to the
-// closed entries, refused alike. The run must exercise every outcome in `MUST_COVER_SCOPES`.
+// a boundary timer, whose cancel resets ordinary places and the result, failure and timer places of its tasks, the
+// SQLite store behaves exactly like the model store, and after every call the journal of every instance replays
+// through the reference stepper to the stored state (`driver::check_stored`): cancels that remove the tokens of the
+// scope and close the entries of effects still open, also under lease, and of timers of its tasks, and leave a result
+// that came first with its outcome; cancels that race with results, timer tokens and the ends of tasks in any order;
+// late leases and answers to the closed entries, refused alike. The run must exercise every outcome in
+// `MUST_COVER_SCOPES`.
 #[test]
 fn sqlite_store_agrees_with_the_model_store_on_cancels() {
     let test = "sqlite_store_agrees_with_the_model_store_on_cancels";
@@ -1864,7 +1943,7 @@ fn sqlite_store_agrees_with_the_model_store_on_cancels() {
         test,
         Rng::from_env(test),
         Profile::Dev,
-        (6, 120),
+        (8, 120),
         true,
         Aim::Scopes,
     );

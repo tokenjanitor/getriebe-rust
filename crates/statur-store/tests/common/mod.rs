@@ -989,8 +989,8 @@ pub mod scope {
     }
 
     /// The description: `enter` writes the note `entered`, and the effect `a` receives it and may write `reply`; the
-    /// effect `b` receives nothing and writes nothing. Each end of a task writes its outcome, `leave` writes `left`,
-    /// and `cancel` sets `cancelled`; nothing undoes what the scope wrote before.
+    /// effect `b` receives nothing and writes nothing. Each end of a task writes its outcome and `leave` writes `left`.
+    /// `cancel` writes nothing, as the cancel of a scope leaves the instance data as they are (EXEC-004).
     pub fn description() -> Description {
         let mut transitions = vec![TransitionSpec::default(); 9];
         let effect = |handler: &str, inputs: &[&str], results: &[&str]| EffectSpec {
@@ -1012,13 +1012,11 @@ pub mod scope {
         ] {
             transitions[t].data = vec![Assignment::set("outcome", expr::text(outcome))];
         }
-        transitions[CANCEL].data = vec![Assignment::set("cancelled", expr::boolean(true))];
         Description {
             schema: DataSchema::new([
                 ("note".to_string(), Type::Text),
                 ("reply".to_string(), Type::Text),
                 ("outcome".to_string(), Type::Text),
-                ("cancelled".to_string(), Type::Bool),
             ]),
             transitions,
         }

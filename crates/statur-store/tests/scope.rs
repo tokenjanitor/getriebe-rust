@@ -11,8 +11,8 @@ mod common;
 
 use common::Scratch;
 use common::scope::{
-    self, A_OK, ACTIVE, B_OK, BUSY_A, BUSY_B, CANCEL, END, ENTER, EXIT, LEAVE, READY_B, RESULT_A,
-    SCOPE, START_B, TIMER,
+    self, A_FAILED, A_OK, ACTIVE, B_OK, BUSY_A, BUSY_B, CANCEL, END, ENTER, EXIT, FAILURE_A, LEAVE,
+    READY_B, RESULT_A, SCOPE, START_B, TIMER,
 };
 use statur_core::net::Token;
 use statur_store::driver::{self, Description};
@@ -199,9 +199,10 @@ fn effect_b(id: InstanceId) -> OutboxId {
 // NET-010, FIRE-002, FIRE-012, EXEC-004, STORE-009, STORE-010, CONC-011: with both effects under lease, A at its last
 // attempt, the cancel of the scope removes the busy tokens of both tasks (ordinary places) in its firing and closes
 // both effect entries with the outcome `withdrawn`, in id order, in its transaction; the timer it consumed stays
-// `fired`. The data the scope wrote stay and the cancel adds its own. Afterwards the scope is empty, no entry of the
+// `fired`. The instance data stay as they were before the cancel. Afterwards the scope is empty, no entry of the
 // instance is open, and every late answer is refused as closed and changes nothing: the result and the failure of the
-// last attempt of A, a lease and a result of B, the timer again. The instance completes after `end`.
+// last attempt of A, the result of its earlier attempt (closed comes before stale), a lease and a result of B, the
+// timer again. The instance completes after `end`.
 #[test]
 fn a_cancel_resets_the_scope_and_closes_the_running_effects() {
     both(
@@ -217,6 +218,7 @@ fn a_cancel_resets_the_scope_and_closes_the_running_effects() {
             twin.lease(b, 0).unwrap();
             twin.answer(timer, Answer::Timer).unwrap();
             let busy: Vec<Token> = [twin.tokens_in(BUSY_A), twin.tokens_in(BUSY_B)].concat();
+            let data = twin.store.load(id).unwrap().data;
             let commit = twin.fire(CANCEL);
             assert_eq!(commit.withdrawn, vec![a, b]);
             assert_eq!(commit.firing.withdrawn, busy);
@@ -242,7 +244,7 @@ fn a_cancel_resets_the_scope_and_closes_the_running_effects() {
                 instance.data.get("note"),
                 Some(&Value::Text("entered".into()))
             );
-            assert_eq!(instance.data.get("cancelled"), Some(&Value::Bool(true)));
+            assert_eq!(instance.data, data);
             let open = twin.store.open_entries().unwrap();
             assert!(open.iter().all(|e| e.id.instance != id), "{open:?}");
 
@@ -262,6 +264,8 @@ fn a_cancel_resets_the_scope_and_closes_the_running_effects() {
                     time: T0 + 5,
                 },
             );
+            closed(r, a);
+            let r = twin.answer(a, scope::result(a, 1, T0 + 5));
             closed(r, a);
             assert!(matches!(twin.lease(b, 1), Err(StoreError::EntryClosed(x)) if x == b));
             let r = twin.answer(b, scope::result(b, 1, T0 + 5));
@@ -355,8 +359,9 @@ fn a_cancel_computed_before_a_result_is_stale_and_the_next_takes_the_result_toke
     );
 }
 
-// FIRE-012, NET-010, STORE-009, EXEC-004: a cancel before task B has started removes its ready token and closes the
-// entry of A, which has no attempt yet; its first lease is refused, and the instance completes.
+// FIRE-012, NET-010, STORE-009, STORE-010, EXEC-004: a cancel before task B has started removes its ready token and
+// closes the entry of A, which has no attempt yet; its first lease and a result without a lease are refused as closed
+// (closed comes before the missing attempt), and the instance completes.
 #[test]
 fn a_cancel_before_the_second_task_removes_its_ready_token() {
     both(
@@ -373,6 +378,49 @@ fn a_cancel_before_the_second_task_removes_its_ready_token() {
             assert_eq!(commit.withdrawn, vec![a]);
             assert_eq!(commit.firing.withdrawn, removed);
             assert!(matches!(twin.lease(a, 0), Err(StoreError::EntryClosed(x)) if x == a));
+            let r = twin.answer(a, scope::result(a, 1, T0 + 5));
+            assert!(
+                matches!(r, Err(StoreError::EntryClosed(x)) if x == a),
+                "{r:?}"
+            );
+            assert!(twin.fire(END).completed);
+        },
+    );
+}
+
+// CONC-011, FIRE-012, NET-010, FIRE-007, STORE-010: the failure of A after its last attempt wins the race against the
+// cancel: its entry is closed `failed`, and the cancel that follows (while `a_failed` would be enabled too) removes the
+// failure token with the scope and closes only the entry of B.
+#[test]
+fn a_failure_before_the_cancel_keeps_its_outcome_and_loses_its_token() {
+    both(
+        "a_failure_before_the_cancel_keeps_its_outcome_and_loses_its_token",
+        |twin| {
+            let id = twin.id;
+            let (timer, a) = scope::entered(id);
+            let b = effect_b(id);
+            twin.fire(ENTER);
+            twin.fire(START_B);
+            twin.lease(a, 0).unwrap();
+            twin.lease(a, 1).unwrap();
+            let failure = twin
+                .answer(
+                    a,
+                    Answer::Failure {
+                        attempt: scope::ATTEMPTS,
+                        time: T0 + 4,
+                    },
+                )
+                .unwrap();
+            twin.answer(timer, Answer::Timer).unwrap();
+            let instance = twin.store.load(id).unwrap();
+            assert!(instance.marking.is_enabled(&scope::net(), A_FAILED));
+            let commit = twin.fire(CANCEL);
+            assert_eq!(commit.withdrawn, vec![b]);
+            assert!(commit.firing.withdrawn.contains(&failure));
+            assert!(twin.tokens_in(FAILURE_A).is_empty());
+            assert_eq!(twin.state_of(a), EntryState::Closed(Outcome::Failed));
+            assert_eq!(twin.state_of(b), EntryState::Closed(Outcome::Withdrawn));
             assert!(twin.fire(END).completed);
         },
     );
@@ -407,7 +455,6 @@ fn the_end_of_the_scope_withdraws_only_its_timer() {
             instance.data.get("outcome"),
             Some(&Value::Text("left".into()))
         );
-        assert_eq!(instance.data.get("cancelled"), None);
         assert!(twin.fire(END).completed);
     });
 }
