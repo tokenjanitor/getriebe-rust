@@ -14,6 +14,7 @@ const DRAFTS: &[&str] = &[
     "intro/ordering.statur",
     "intro/payment.statur",
     "main/timeout-cancel.statur",
+    "main/multi-approval.statur",
 ];
 
 fn examples() -> Vec<(String, String)> {

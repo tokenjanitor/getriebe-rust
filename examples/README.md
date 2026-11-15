@@ -8,11 +8,12 @@ The example files pass the checks of the compiler (`staturc check` on their file
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
 them. The examples cannot run yet, since the translation into nets is still missing; until it is there, a test runs a
 main example as a net written by hand in Rust. The drafts are the second main example, which needs boundary events and
-the cancel of a scope, and the collaboration of an order and its payment in `intro/`, which needs messages between
-instances and has two files, `ordering.statur` and `payment.statur`.
+the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
+collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
+`ordering.statur` and `payment.statur`.
 
 Planned: four main examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the
-same order-handling setting as the introductory ones. The first is here; the second and the fourth are drafted.
+same order-handling setting as the introductory ones. The first is here; the second, the third and the fourth are drafted.
 
 ## Main examples
 
@@ -22,6 +23,7 @@ Each main example makes a claim that a test checks.
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
 | [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives later is rejected. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. | - | draft |
+| [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. The model check finds the model sound. | - | draft |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
 **Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
@@ -58,6 +60,18 @@ sub-process ends through its end node, which withdraws the timer of the boundary
 charged a payment that the cancel then closed: the engine does not recall running effects (FIRE-012). The test, to come
 with the compiler, runs both orders and the crash points around the cancel on the engine with a test clock, and the
 model check must find the model sound.
+
+**Multi-approval.** A large order is released after two approvals. The reviewers are a multi-instance user task: the
+number of copies is the variable `reviewers`, a `control` variable with the range 2..5 that the start data set, so the
+translation builds five copies of the task and skips those above the number of reviewers (TRANS-030). Each copy is
+handed `total` and its own `index`, by which the application finds the reviewer, and writes its answer under its own
+name (`review.2.approved`, DATA-008, DATA-009). The partial join behind the node, `wait=2`, takes the real arrivals of
+the copies, fires with the second one, and leaves the other branches running: their tokens are consumed with the
+`late` tokens (TRANS-031), and the order completes after the last review. The lower bound of the range is 2 because a
+join that waits for two approvals must get two (`E-JOIN-WAIT`, LANG-020). The model has no reviewer who rejects: the
+join would then wait for ever, which is a case of the catalogue of the model check and not part of this example. The
+test, to come with the compiler, runs the engine with fake handlers through every order of arrival of three reviewers,
+with two to five reviewers and with crash points around the join, and the model check must find the model sound.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one

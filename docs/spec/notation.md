@@ -35,7 +35,8 @@ decide ==> reject                          // default edge
 - **Edges.** `a -> b`, `a -[expr]-> b`, `a ==> b` (default). Edges are evaluated in file order. Conditions and
   defaults belong to the outgoing edges of an `xor` (or `or`) gateway; at a split, every edge has a condition except
   at most one default. A split with conditional edges needs a default edge unless the conditions are exhaustive over
-  control data.
+  control data. At an `xor` the first condition that holds decides; at an `or` every condition that holds does
+  (TRANS-025).
 - **Sub-processes.** `subprocess id "label"` followed by an indented block with its own `start` and `end`. Edges must
   not cross the block boundary. The block is the scope for scope cancel, event sub-processes and error catching
   (TRANS-005). An event sub-process is written `subprocess id event` inside the block of the sub-process it handles; its
@@ -55,11 +56,18 @@ decide ==> reject                          // default edge
   example `P7D`, `PT30M`, `P1DT12H`). Years and months are not allowed, since their length depends on the calendar.
   A duration is at most 2^63 - 1 milliseconds, the range of the store.
 - **Loops and multi-instance.** `[loop while=(expr)]` (compiled to a cycle, TRANS-012; explicit cycles through an
-  `xor` remain allowed); `[multi=parallel over=collection]`, `[multi=sequential over=collection]`,
-  `[multi=parallel count=3]`. Inside the node the current element is `item`. An expression as an attribute value is
-  written in parentheses.
-- **Partial join.** `and approvals "2 of 3" [wait=2]` fires when `wait` tokens have arrived. Later tokens are consumed
-  and dropped so that the instance can complete. After a multi-instance the join counts the instances of one origin.
+  `xor` remain allowed). `[multi=parallel count=3]`, `[multi=sequential count=3]` and `[multi=parallel count=reviewers]`
+  run a task, a call activity or a sub-process once per copy; `count` is a whole number or a `control` variable with a
+  range (LANG-019). Inside the node `index` is the number of the copy, from 1, and `count` the number of copies that
+  run; from outside they are `node.k.index` and `node.count`, and the results of copy `k` are `node.k.name`
+  (DATA-008). `[multi=parallel over=collection]` and `item` are not supported yet. An expression as an attribute value
+  is written in parentheses.
+- **Partial join.** `and approvals "2 of 3" [wait=2]` fires when `wait` branches have arrived. The later ones are
+  not cancelled; they run on, and their tokens are consumed so that the instance can complete (TRANS-031). The join
+  closes the block of an `and` split, or follows a parallel multi-instance node, whose copies are its branches
+  (LANG-020).
+- **Inclusive gateway.** `or` splits and joins like `xor`, but a split takes every edge whose condition holds, and the
+  join waits for the branches the split took. Only in an acyclic block (LANG-021).
 - **Call activity.** `call id "label" [process=other_id in=a,b out=c]`. Data is mapped explicitly: each `in` variable
   is copied into the variable of the same name of the called process, each `out` variable back; both must be declared
   on both sides with the same type. The called process is in the same deployment. A cycle of calls is an error. An
@@ -72,7 +80,8 @@ decide ==> reject                          // default edge
   `enum(a, b, c)`, `list(type)`. Enum values are written as names, not as texts: a name that is not a declared
   variable is a value of the enum it is compared with. `true`, `false`, `and`, `or` and `not` cannot name a variable.
   Variables marked `control` have a finite domain and are known exactly to the verifier; conditions over other data
-  are treated as a free choice.
+  are treated as a free choice. A name may have dotted parts for the variables of copies (`review.2.approved`,
+  `review.count`, DATA-008).
 - **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole (TRANS-002).
 
 ## Grammar
@@ -102,7 +111,8 @@ expr         <- conj ("or" conj)*
 conj         <- neg ("and" neg)*
 neg          <- "not" neg / cmp
 cmp          <- atom (("=" / "!=" / "<=" / "<" / ">=" / ">") atom)?
-atom         <- "true" / "false" / integer / text / id / "(" expr ")"
+atom         <- "true" / "false" / integer / text / name / "(" expr ")"
+name         <- id ("." (id / [0-9]+))*                      // dotted: the variables of copies (DATA-008)
 id           <- [a-z_] [a-z0-9_]*
 integer      <- "-"? [0-9]+
 text         <- '"' [^"]* '"'                                 // no escapes
@@ -123,10 +133,11 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `to` | a process id (required) | `throw`, `send … message`, `end … message` |
 | `key` | a variable (required) | `throw`, `send … message`, `end … message` |
 | `retry` | a duration | `throw`, `send … message`, `end … message` |
-| `loop`, `while` | no value, a condition; only together | tasks except `send … message`, `call`, `subprocess` |
+| `loop`, `while` | no value, a condition; only together | tasks except `send … message`, `call`, `subprocess`; not with `multi` |
 | `process` | a process id (required) | `call` |
-| `multi`, `over`, `count` | `parallel` or `sequential`, a variable, a whole number | tasks except `send … message`, `call`, `subprocess` |
-| `wait` | a whole number | `and` |
+| `multi`, `count` | `parallel` or `sequential`; a whole number of at least 1 (`E-MULTI-SIZE` above 16), or a variable; only together | handler tasks, `call`, `subprocess` (LANG-019) |
+| `over` | a variable | none yet (`E-NOT-YET`) |
+| `wait` | a whole number of at least 1 | `and` (LANG-020) |
 | `nonint` | no value | `boundary` and `start` of an event sub-process, with a `timer` or `message` |
 
 ## Requirements
@@ -139,7 +150,8 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-004** A gateway with several incoming and several outgoing edges is rejected.
 - **LANG-005** A split with conditional edges has a default edge, unless its conditions are exhaustive over control
   data. The compiler decides exhaustiveness by trying every combination of values of the control variables the
-  conditions read; above 4096 combinations it requires a default edge.
+  conditions read; above 4096 combinations it requires a default edge. This holds for an `or` split as for an `xor`
+  split, and the same enumeration tells the translation which sets of edges of an `or` split can occur (TRANS-025).
 - **LANG-006** Edges do not cross a sub-process boundary.
 - **LANG-007** Every compiler diagnostic has a stable code, the file and line, a plain sentence and a hint.
 - **LANG-008** A cycle of call activities is rejected.
@@ -163,10 +175,11 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
   every node except an end node and an event sub-process has an outgoing edge, a start node has no incoming edge and an
   end node no outgoing edge, every node except a start node, a boundary event and an event sub-process has an incoming
-  edge, and a node with `loop` has exactly one outgoing edge.
+  edge, and a node with `loop` or `multi` has exactly one outgoing edge. A multi-instance node counts as one token in
+  and one token out: its copies join inside it, or at the partial join that follows (LANG-019, LANG-020).
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than a `receive` task
-  and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity
-  (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
+  and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
+  with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
   non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a
   task (`E-ATTR`), since a task raises no error with a code (TRANS-021). A host may have several boundary events.
 - **LANG-014** An event sub-process (`subprocess id event`) stands in the block of a sub-process or of another event
@@ -204,6 +217,44 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   (`E-ATTR`). In the block of an event sub-process a start with a message is the trigger of the handler (LANG-014),
   not a message start.
 
+- **LANG-019** A node with `multi` (`parallel` or `sequential`) and `count` runs its body once per copy. The body is a
+  handler task, a call activity or an embedded sub-process (`E-ATTR` for any other kind, for `multi` without `count`
+  or `count` without `multi`, and for `loop` on the same node). A block or called process that is a body does not wait
+  for a message (message catch, `receive` task, message start of an event sub-process): the copies would share the
+  message place (`E-NOT-YET`). `count` is a whole number of at least 1, or the name of a variable of type `int` with a
+  range that is marked `control` (`E-MULTI-UNBOUNDED` for another variable, `E-DATA-UNKNOWN` if it is not declared).
+  *K*, the number of copies the translation builds, is the number, or the upper bound of the range; it is at least 1
+  and at most 16 (`E-MULTI-SIZE`, a limit of the translation, TRANS-028). *n*, the number of copies that run, is the
+  number, or the value of the variable when the node starts; it lies between the lower bound *lo* of the range, taken
+  as 0 if it is negative, and *K* (for a number, *lo* = *n* = *K*). If the variable is unset when the node starts,
+  `m.count` is unset and the guards of the copies cannot be evaluated (DATA-005): the instance is stuck, which the
+  model check shows (SOUND-004); the start data should set it. The node has exactly one outgoing edge (`E-LOOP-OUT`,
+  LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body, `index` is the number of the copy,
+  from 1, and `count` is *n*; both are implicit and hide a declared variable of the same name there. The variables
+  that the body writes are the copy's own (DATA-008): a plain read of such a variable outside the body, where no node
+  outside the body writes it, is `E-MULTI-OUT`, since the copies write no plain variable. A parallel node joins its
+  copies itself or at a partial join behind it (TRANS-028, LANG-020); a sequential node needs no join (TRANS-029).
+- **LANG-020** An `and` node with `wait=w` is a partial join. It closes a *block* (TRANS-004): either an `and` split
+  and the branches that end in the join, or a parallel multi-instance node, when the join has the node as its only
+  predecessor; the copies are then the branches. A join that closes no block, and follows no multi-instance node, is
+  `E-JOIN-BLOCK`; behind a sequential multi-instance node, which has one token only, it is `E-JOIN-WAIT`. Let *m* be the
+  number of branches: the number of incoming edges of the join, or *K* of the multi-instance node. `wait` is at least 1
+  (`E-ATTR`) and at most *m* and, behind a multi-instance node with a count from a variable, at most the lower bound
+  *lo* of its range; otherwise `E-JOIN-WAIT`. A `wait` equal to *m* is a parallel join. A partial join is not allowed on
+  a cycle (`E-JOIN-CYCLE`); a node is on a cycle if a path of edges leads from it back to it in its block, or if the
+  node of an enclosing sub-process or call activity is on a cycle, or if it has `loop`. A partial join stands at the top
+  level of a process that no call activity calls, not in the block of a sub-process or event sub-process: the late
+  branches run on after the join, and a scope would end, copy its results or settle its boundary events before they
+  have finished (`E-JOIN-BLOCK`). A partial join in a branch of an inclusive block is `E-OR-BLOCK`.
+- **LANG-021** An `or` gateway with several outgoing edges is an inclusive split, one with several incoming edges an
+  inclusive join. A join closes the block of one split (TRANS-004) and a split is closed by one join (`E-OR-BLOCK`
+  if not). A split has at most 5 outgoing edges (`E-OR-WIDE`). The branches of the block consist of sequences of
+  nodes that each have one incoming and one outgoing edge: tasks that are no hosts of boundary events, have no `loop`
+  and no `multi`, `and` blocks without `wait`, and nested `or` blocks; anything else in a branch (`xor`, an
+  event-based gateway, a call activity, a sub-process, an event, a loop, a partial join, a multi-instance node, an end
+  node) is `E-OR-BLOCK`. A split, a join or a branch node on a cycle is `E-OR-CYCLE` (the definition of a cycle is
+  that of LANG-020).
+
 ## Diagnostic codes
 
 | Code | Rule | Requirement |
@@ -213,7 +264,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-EDGE-COND` | condition or default on an edge that does not leave an `xor` or `or` gateway; an edge of a split with neither; a second default; a default without conditional edges | LANG-005, TRANS-003 |
 | `E-GW-MIXED` | gateway with several incoming and outgoing edges | LANG-004 |
 | `E-XOR-NODEFAULT` | conditional split without default and not exhaustive | LANG-005, TRANS-003 |
-| `E-OR-CYCLE` | inclusive join inside a cycle | TRANS-004 |
+| `E-OR-CYCLE` | inclusive split, join or branch node on a cycle | LANG-021, TRANS-004 |
+| `E-OR-WIDE` | inclusive split with more than 5 outgoing edges | LANG-021, TRANS-004 |
+| `E-OR-BLOCK` | `or` gateway that closes no block of its own, or a node in a branch that the translation does not support (`xor`, event-based gateway, call, sub-process, event, loop, partial join, multi-instance node, end node) | LANG-021, TRANS-004 |
 | `E-FLOW-CROSS-SCOPE` | edge crosses a sub-process boundary | LANG-006 |
 | `E-EVENTGW-TARGET` | event-based gateway leads to a node other than `catch` or `receive`, or to one with another incoming edge | LANG-001, TRANS-014 |
 | `E-ERROR-NOCATCH` | error end without a catcher in an enclosing level | TRANS-006, LANG-015 |
@@ -221,7 +274,12 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-CALL-CYCLE` | cycle of call activities | LANG-008 |
 | `E-CALL-MISSING` | called process not in the deployment | TRANS-016 |
 | `E-CALL-DATA` | `in` or `out` variable not declared on both sides with the same type | TRANS-016 |
-| `E-JOIN-WAIT` | `wait` larger than the number of incoming edges | LANG-001 |
+| `E-JOIN-WAIT` | `wait` larger than the number of branches of the join, or than the lower bound of the count of the multi-instance node before it; `wait` behind a sequential multi-instance node | LANG-020 |
+| `E-JOIN-BLOCK` | `wait` at an `and` join that closes no block of an `and` split and follows no multi-instance node, or that stands in a sub-process or in a process that a call activity calls | LANG-020 |
+| `E-JOIN-CYCLE` | partial join on a cycle | LANG-020 |
+| `E-MULTI-OUT` | read, outside the body of a multi-instance node, of a variable that only the copies write, under its plain name | LANG-019, DATA-008 |
+| `E-MULTI-SIZE` | multi-instance node with fewer than 1 or more than 16 copies (the number, or the upper bound of the range) | LANG-019, TRANS-028 |
+| `E-MULTI-UNBOUNDED` | `count` names a variable that is not an `int` with a range marked `control` | LANG-019 |
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`, `key`) | DATA-001 |
@@ -247,18 +305,18 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-FLOW-START-END` | edge into a start node or out of an end node | LANG-012 |
 | `E-FLOW-ORPHAN` | node other than a start node, boundary event or event sub-process without an incoming edge | LANG-012 |
-| `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
+| `E-LOOP-OUT` | node with `loop` or `multi` and more than one outgoing edge | LANG-012 |
 | `E-SOUND-STUCK` | model check: a reachable state from which completion is not reachable, with a shortest run | SOUND-005 |
-| `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than the bound, with a shortest run | SOUND-006 |
+| `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than its capacity, with a shortest run | SOUND-006 |
 | `W-SOUND-DEAD` | model check: a transition that no run fires | SOUND-007 |
 | `I-SOUND-UNKNOWN` | model check: the budget was reached before a property was decided | SOUND-008 |
 | `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
 
-`E-OR-CYCLE` and `E-JOIN-WAIT` belong to constructs of later milestones; `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`,
-`E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary events, event sub-processes and error
-ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to messages between instances. They are
-reported once those constructs are translated; until then the construct itself gives `E-NOT-YET`. A model may produce
-several diagnostics in one run.
+`E-OR-…` and `E-JOIN-…` belong to inclusive gateways and partial joins, `E-MULTI-…` to multi-instance nodes;
+`E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary
+events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to
+messages between instances. They are reported once those constructs are translated; until then the construct itself
+gives `E-NOT-YET`. A model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or

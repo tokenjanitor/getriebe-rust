@@ -10,13 +10,14 @@ The workflow layer has no semantics of its own beyond this system: a process mod
 ([translation.md](translation.md)) does when it runs as described here.
 
 - **EXEC-001** A deployed process version consists of a net (NET-001) and its description: the data schema (DATA-001),
-  for every transition a guard (DATA-005) and a data function (DATA-003), for every effect request its handler, input
-  variables, result variables, attempt limit and lease duration (FIRE-010, CONC-008), for every message request its
-  target process, key variable, message name, input variables, attempt limit and retry delay (TRANS-007), and for
-  every inbox place its kind: result, failure, timer or message, with the message name and the variables a message may
-  write (DATA-007). If the process declares a correlation variable (LANG-016), the description names it, and if it has
-  a message start, the description holds the message name and the variables that the start writes (TRANS-024). Both
-  parts are fixed at deployment (TRANS-002).
+  for every transition a guard (DATA-005) and a data function (DATA-003), for every place other than a message place its
+  capacity (EXEC-010), for every effect request its handler, input variables, result variables, each with its alias
+  (DATA-009), attempt limit and lease duration (FIRE-010, CONC-008), for every message request its target process, key
+  variable, message name, input variables, attempt limit and retry delay (TRANS-007), and for every inbox place its
+  kind: result, failure, timer or message, with the message name and the variables a message may write (DATA-007). If
+  the process declares a correlation variable (LANG-016), the description names it, and if it has a message start, the
+  description holds the message name and the variables that the start writes (TRANS-024). Both parts are fixed at
+  deployment (TRANS-002).
 - **EXEC-002** The state of an instance consists of its marking (NET-001), its instance data (DATA-001), its outbox
   entries with their state, the ids of the messages it has accepted, and whether it is complete.
 - **EXEC-003** A transition of a deployed process is enabled when it is enabled in the net with a binding (NET-002), its
@@ -53,6 +54,13 @@ The workflow layer has no semantics of its own beyond this system: a process mod
   step. It is recorded in the journal. If it leaves the instance with no token outside the message places, no open
   entry and no enabled transition, it completes it (EXEC-007).
 
+- **EXEC-010** Every place of a deployed process has a *capacity* in its description: a whole number of at least 1, by
+  default 1. It says how many tokens the place holds at most in any run of the process, as its translation intends
+  (TRANS-032): a counter of a partial join has the number of its branches, an ordinary edge has 1. The net core and the
+  firing step do not enforce it; a transition that would put a place over its capacity still fires. A reachable state
+  in which a place holds more than its capacity is a flaw of the model or of the translation, and the model check reports
+  it (SOUND-006). A message place has no capacity of its own: it holds at most one token by EXEC-006.
+
 The order of steps is free within these rules: a run of an instance is any sequence of steps that are possible one
 after another. The scheduler of the shell picks one run (CONC-003, CONC-004); the model check of a process explores
 all of them.
@@ -78,6 +86,7 @@ instance. The firing steps are moves of the process itself; the answer steps and
 environment, which the check lets happen in every order. It keeps of a state what decides which steps are possible and
 what ends the instance (the marking, the control variables and the open outbox entries) and leaves out ids, timestamps
 and all other data. It asks, for the abstract system, whether completion (EXEC-007) stays reachable from every
-reachable state, whether a place ever holds more than one token, and whether every transition fires. The reference
+reachable state, whether a place ever holds more tokens than its capacity (EXEC-010), and whether every transition
+fires. The reference
 stepper above carries out each step of an exploration and replays the shortest run to a finding before it is
 reported.
