@@ -1,0 +1,38 @@
+//! The model check on the example models of `examples/`: the profile `quick` is enough for every one of them. The
+//! measurement behind the budgets of the profiles is `scripts/bench-check.sh` (`docs/benchmark.md`).
+
+mod example_models;
+
+use example_models::{example_files, sources, translatable};
+use statur_check::{Configuration, Profile, Property, Verdict, check};
+use statur_compiler::compile;
+
+// SOUND-009: the default profile decides the example models; no verdict of theirs is `unknown`. The examples that the
+// compiler does not translate yet wait for their constructs.
+#[test]
+fn quick_is_enough_for_the_examples() {
+    let (files, _) = translatable(example_files());
+    assert!(files.len() >= 5, "the examples that compile: {files:?}");
+    let bundle = compile(&sources(&files)).expect("the examples compile");
+    let configuration = Configuration::new(Profile::Quick);
+    for process in &bundle.processes {
+        let report = check(process, &configuration).expect("the example can be checked");
+        let e = &report.exploration;
+        assert!(
+            e.exhaustive && !e.budget_reached,
+            "{}: the search did not end within {} states",
+            process.name,
+            configuration.budget()
+        );
+        // The examples are small: an order of magnitude below the budget, so that growth shows before it hurts.
+        assert!(
+            e.states * 10 <= configuration.budget(),
+            "{}: {} states are over a tenth of the budget of `quick`",
+            process.name,
+            e.states
+        );
+        for p in Property::ALL {
+            assert_ne!(report.verdict(p), Verdict::Unknown, "{}: {p}", process.name);
+        }
+    }
+}

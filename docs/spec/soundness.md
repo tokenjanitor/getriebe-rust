@@ -137,9 +137,13 @@ more; a person reads the counterexample, whose answer step shows the result that
   when the budget is reached. A property that is not checked under its policy (SOUND-010) has the verdict *not checked*.
   A verdict never reads *holds* because the budget ran out.
 - **SOUND-009** A configuration names a profile, which sets the budget, and may override the budget. The profiles are
-  `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2 000 000 states; these values are
-  provisional until the measurement of the explorer fixes them. `quick` is the default and must be enough for the
-  example models, so that *unknown* is not routine. A configuration also names a mode of exploration. The only mode is
+  `quick`, `standard` and `thorough`, with the budgets 20 000, 200 000 and 2 000 000 states, which the measurement of
+  the explorer ([benchmark.md](../benchmark.md)) confirmed: the largest example has 108 states, so `quick` ends every
+  example with a verdict (a test checks it), and the states of a plain parallel part grow by a factor of 4 for every
+  branch, so that `quick` ends 6 branches, `standard` 8 and `thorough` 10. On the reference machine a check that uses
+  the whole budget takes about 0.5 s, 5 s and 60 s. The budget counts states and does not bound time or memory: the
+  moves of a user task that writes several control variables multiply the edges (8 variables: 90 000 states, 5.8
+  million edges, 300 s), and the memory per state grows with the size of the net. `quick` is the default. A configuration also names a mode of exploration. The only mode is
   the exhaustive search; the parameter keeps room for others (SOUND-014).
 - **SOUND-010** A configuration gives each property a policy: `enforce`, `warn` or `skip`. The policy says what the
   caller does with a finding, not what the check computes, except that a property under `skip` is not evaluated and has

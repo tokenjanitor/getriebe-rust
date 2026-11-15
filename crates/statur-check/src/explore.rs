@@ -216,6 +216,9 @@ pub(crate) struct Explorer<'a> {
     effects: BTreeMap<(usize, usize), (usize, usize)>,
     /// For a timer request: its transition and the index of the request, by place.
     timers: BTreeMap<usize, (usize, usize)>,
+    /// For every transition, the places it takes tokens from and how many (the nonzero weights of its `pre`). A
+    /// transition with fewer tokens in one of them is not enabled; `expand` tests this before it asks the net.
+    needs: Vec<Vec<(usize, usize)>>,
 }
 
 impl<'a> Explorer<'a> {
@@ -306,6 +309,19 @@ impl<'a> Explorer<'a> {
                 }
             }
         }
+        let needs = process
+            .net
+            .transitions
+            .iter()
+            .map(|t| {
+                t.pre
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, weight)| weight > 0)
+                    .collect()
+            })
+            .collect();
         let explorer = Explorer {
             process,
             net,
@@ -315,6 +331,7 @@ impl<'a> Explorer<'a> {
             consumers,
             effects,
             timers,
+            needs,
         };
         // The first initial state tells whether the initial marking fits the net.
         explorer.initial_state(0)?;
@@ -480,7 +497,16 @@ impl<'a> Explorer<'a> {
             data: &s.data,
         };
         let mut moves = Vec::new();
+        // The net finds the lowest binding by a scan over all places; most transitions lack a token in an input
+        // place, which the counts show at once. The cost of a state is then the places a transition needs, not all.
+        let counts = self.counts(s);
         for t in 0..self.net.transition_count() {
+            if self.needs[t]
+                .iter()
+                .any(|&(place, weight)| counts[place] < weight)
+            {
+                continue;
+            }
             let Some(binding) = marking.lowest_binding(&self.net, t) else {
                 continue;
             };
