@@ -824,7 +824,7 @@ fn a_skipped_property_is_not_checked() {
 }
 
 // SOUND-001: input that is not a process the check can take is an error, not a finding. The event-based gateway
-// (withdrawn places) is not covered yet.
+// (reset places) is not covered yet.
 #[test]
 fn input_the_check_cannot_take_is_an_error() {
     let mut m = Model::new();

@@ -54,101 +54,10 @@ The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), t
 A *scope* is a set of places that the translation determines for a part of a process model (TRANS-005); to the net core
 it is nothing but the set of places that a transition resets.
 
-## Reset: statements to prove
-
-The proofs of NET-001 to NET-009 stay as they are. NET-010 and NET-011 are stated below as definitions and proof
-signatures; the proofs are still to be written, and until then both ids are open. The field `withdraw` of
-`SpecTransition` becomes `reset`, `fire_withdraw` becomes `fire_reset`, and the condition that a withdrawn place is an
-inbox place becomes the condition of NET-010, which an inbox place already satisfies (NET-006). The executable net
-core and the checks of `Net::new` follow the definitions.
-
-```rust
-/// A transition's reset places: places of the net, named once, none with an arc from the transition, none answered
-/// into by one of its requests. Replaces `withdraw_ok` (in `net.rs`) and the inbox condition on withdrawn places in
-/// `well_formed`. NET-010
-pub open spec fn reset_ok(net: SpecNet, tr: SpecTransition) -> bool {
-    &&& forall|k: int| 0 <= k < tr.reset.len() ==> #[trigger] tr.reset[k] < net.places
-    &&& forall|k: int|
-        0 <= k < tr.reset.len() && tr.post.len() == net.places ==> tr.post[#[trigger] tr.reset[k] as int] == 0
-    &&& tr.reset.no_duplicates()
-    &&& forall|i: int, k: int|
-        0 <= i < tr.requests.len() && 0 <= k < tr.reset.len() ==> !answers_into(
-            #[trigger] tr.requests[i],
-            #[trigger] tr.reset[k],
-        )
-}
-
-/// The number of tokens of a marking. NET-011
-pub open spec fn token_count(m: SpecMarking) -> nat {
-    union_all(m.tokens).len()
-}
-
-/// NET-010, NET-011: the reset places are empty, the other places hold what `fire` puts there, and a place that
-/// the transition does not touch is unchanged.
-pub proof fn lemma_reset_places(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-    ensures
-        is_marking(net, fire_reset(net, m, t, b)),
-        forall|p: int|
-            0 <= p < net.places && net.transitions[t as int].reset.contains(p as nat)
-                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == Set::<TokenId>::empty(),
-        forall|p: int|
-            0 <= p < net.places && !net.transitions[t as int].reset.contains(p as nat)
-                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == fire(net, m, t, b).tokens[p],
-        forall|p: int|
-            0 <= p < net.places && !net.transitions[t as int].reset.contains(p as nat)
-                && net.transitions[t as int].pre[p] == 0 && net.transitions[t as int].post[p] == 0
-                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == m.tokens[p],
-;
-
-/// NET-011: a reset never adds a token.
-pub proof fn lemma_reset_shrinks(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-    ensures
-        token_count(fire_reset(net, m, t, b)) <= token_count(fire(net, m, t, b)),
-        token_count(fire_reset(net, m, t, b)) <= token_count(m) + total(net.transitions[t as int].post),
-;
-
-/// NET-005, NET-011: a reset issues no id and frees none: the next id is that of `fire`, and every token that is
-/// left is an old one or one that the firing issued.
-pub proof fn lemma_reset_ids(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-    ensures
-        fire_reset(net, m, t, b).next == fire(net, m, t, b).next,
-        forall|id: TokenId|
-            union_all(fire_reset(net, m, t, b).tokens).contains(id) ==> union_all(m.tokens).contains(id)
-                || #[trigger] issued(net, m, SpecEntry::Fire { transition: t, binding: b }).contains(id),
-;
-
-/// NET-011: a transition without reset places fires as `fire`.
-pub proof fn lemma_fire_without_reset(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
-    requires
-        well_formed(net),
-        is_marking(net, m),
-        enabled_by(net, m, t, b),
-        net.transitions[t as int].reset.len() == 0,
-    ensures
-        fire_reset(net, m, t, b) == fire(net, m, t, b),
-;
-```
-
-The statements about the journal keep their form: `step` applies a firing as `fire_reset`, and `lemma_replay_extends`
-and `lemma_replay_extends_inbox` (FIRE-004) and `lemma_ids_never_reused` (NET-005) are proven again for it.
-
 ## Where the statements are proven
 
-All statements except NET-010 for ordinary places and NET-011 are proven in
-[proofs.rs](../../crates/statur-core/src/proofs.rs) about the definitions in
-[spec.rs](../../crates/statur-core/src/spec.rs); [status.md](status.md) lists the evidence per id.
+All statements of the net core are proven in [proofs.rs](../../crates/statur-core/src/proofs.rs) about the
+definitions in [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](status.md) lists the evidence per id.
 
 - Inbox places (NET-006): `well_formed` forbids arcs into inbox places, and `lemma_fire_spares_inbox` shows that a
   firing adds no token to them. `Net::new` checks `well_formed`.
@@ -158,14 +67,19 @@ All statements except NET-010 for ordinary places and NET-011 are proven in
   shows what a firing does to timestamps, and `lemma_initial_is_marking` that the initial tokens carry the start time.
 - Inbox tokens (NET-009): `write_inbox` adds one token, `lemma_write_inbox` shows its effect, and
   `lemma_ids_never_reused` covers the ids that inbox entries issue together with those of firings (NET-005).
-- Withdraw (NET-010 for inbox places): `SpecTransition.withdraw` lists the withdrawn places, and `well_formed` requires
-  inbox places, each listed once, none of them a place that a request of the same transition answers into
-  (`answers_into`). `fire_withdraw` is `fire` followed by `withdraw`, which empties those places.
-  `lemma_fire_without_withdraw` shows that a transition without withdrawn places fires exactly as `fire`, and
-  `lemma_fire_withdraw` relates the result to `fire` for the others, so the proofs of NET-001 to NET-009 and FIRE-004
-  carry over. `step`, and so replay, and the executable `Marking::fire` fire with `fire_withdraw`; `Net::new` checks the
-  conditions. `Firing::withdrawn` holds the removed tokens in id order with their timestamps: per withdrawn place, its
-  tokens before the firing that the binding does not consume.
+- Reset (NET-010, NET-011): `SpecTransition.reset` lists the reset places, and `well_formed` requires `reset_ok` for
+  each transition: places of the net, each listed once, none with an arc from the transition, none that a request of
+  the same transition answers into (`answers_into`). An inbox place satisfies the arc condition by NET-006, so a
+  withdraw is a reset of inbox places only. `fire_reset` is `fire` followed by `reset_marking`, which empties those
+  places. `lemma_reset_places` shows that the reset places are empty, that the others hold what `fire` puts there, and
+  that a place without an arc to or from the transition and not reset is unchanged. `lemma_reset_shrinks` bounds the
+  tokens left (never more than `fire` leaves, never more than before plus those produced), `lemma_reset_ids` shows
+  that the next id is that of `fire` and that every token left is an old one or one the firing issued, and
+  `lemma_fire_without_reset` shows that a transition without reset places fires exactly as `fire`. So the proofs of
+  NET-001 to NET-009 and FIRE-004 carry over unchanged. `step`, and so replay, and the executable `Marking::fire`
+  fire with `fire_reset`; `Net::new` checks `reset_ok`. `Firing::withdrawn` holds the removed tokens in id order with
+  their timestamps: per reset place, its tokens before the firing that the binding does not consume. The store part of
+  NET-010 (closing the open entries, FIRE-012) is not implemented yet, which keeps NET-010 open.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 

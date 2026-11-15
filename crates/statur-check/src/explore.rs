@@ -204,7 +204,7 @@ impl<'a> Explorer<'a> {
         description.validate().map_err(CheckError::Description)?;
         if process.transitions.iter().any(|t| !t.withdraw.is_empty()) {
             return Err(CheckError::Unsupported(
-                "withdrawn inbox places (the event-based gateway)",
+                "reset places (the event-based gateway, the cancel of a scope)",
             ));
         }
         let net = process.net()?;
