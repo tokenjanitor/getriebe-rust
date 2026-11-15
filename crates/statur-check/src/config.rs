@@ -1,5 +1,5 @@
-//! The configuration of a model check: profile and budget, the mode of exploration and the policy of every property (SOUND-009, SOUND-010), and the properties themselves with their maturity and cost class
-//! (SOUND-014).
+//! The configuration of a model check: profile and budget, the mode of exploration and the policy of every property
+//! (SOUND-009, SOUND-010), and the properties themselves with their maturity and cost class (SOUND-014).
 
 use std::fmt;
 

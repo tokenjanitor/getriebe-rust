@@ -77,7 +77,8 @@ impl Assumption {
                 "the failure of a task without a catcher is not a move (it leaves the instance stuck)"
             }
             Assumption::ControlDataAreExact => {
-                "control variables are exact; at the start each is unset or has any value; a guard that reads an unset one is not enabled"
+                "control variables are exact; at the start each is unset or has any value; a guard that reads an \
+                 unset one is not enabled"
             }
             Assumption::OtherDataAreFree => {
                 "other variables are not kept; a guard that reads one may go either way"
@@ -188,10 +189,10 @@ pub enum Reason {
 pub enum Finding {
     /// `E-SOUND-STUCK` (`P-COMPLETE`): a reachable state from which completion is not reachable.
     ///
-    /// The counterexample is the shortest run to a stuck state in which the instance hangs, one that only the arrival of a message can still move; if
-    /// there is none, the shortest run to a stuck state. `first_stuck` is the length of the shortest run to any stuck
-    /// state: the first point from which completion is no longer possible; it is known only when the search was
-    /// exhaustive.
+    /// The counterexample is the shortest run to a stuck state in which the instance hangs, one that only the arrival
+    /// of a message can still move; if there is none, the shortest run to a stuck state. `first_stuck` is the length of
+    /// the shortest run to any stuck state: the first point from which completion is no longer possible; it is known
+    /// only when the search was exhaustive.
     Stuck {
         counterexample: Counterexample,
         /// The number of stuck states found; with an exhaustive search all of them, otherwise those that have no move

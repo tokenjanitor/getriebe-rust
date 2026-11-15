@@ -107,7 +107,8 @@ fn reaches_completion(graph: &Graph) -> Vec<bool> {
 ///
 /// With the whole graph, the stuck states are those the backward search does not reach. The counterexample is the
 /// shortest run to a stuck state in which nothing but a message can move the instance, where it hangs; if there is
-/// none (a loop that cannot be left), the shortest run to a stuck state. Without the whole graph only the states without a move are certain.
+/// none (a loop that cannot be left), the shortest run to a stuck state. Without the whole graph only the states
+/// without any move are certain.
 fn complete(explorer: &Explorer, graph: &Graph) -> Result<(Verdict, Vec<Finding>), CheckError> {
     let is_dead_end = |i: usize| graph.nodes[i].kind == NodeKind::DeadEnd;
     let stuck: Vec<usize> = if graph.exhaustive() {

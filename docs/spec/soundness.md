@@ -89,11 +89,11 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 - **SOUND-005** `P-COMPLETE` (option to complete): from every reachable state a complete state (EXEC-007, in which no
   transition is possibly enabled) is reachable. A reachable state from which none is reachable is a *stuck state*; the
   counterexample is the shortest run to a stuck state in which the instance hangs, one that no step but the arrival of
-  a message can move, and the diagnosis names the node at which it waits (`E-SOUND-STUCK`). The report also gives the length of the shortest run to any stuck
-  state, the point from which completion is lost; where the whole model is doomed that is the creation, and a run to
-  it would show nothing. Where no state hangs, because steps remain possible but none leads to completion (a loop
-  without an exit), the counterexample is the shortest run to a stuck state, the diagnosis names the nodes that take
-  part in the loop, and the run may be the creation alone.
+  a message can move, and the diagnosis names the node at which it waits (`E-SOUND-STUCK`). The report also gives the
+  length of the shortest run to any stuck state, the point from which completion is lost; where the whole model is
+  doomed that is the creation, and a run to it would show nothing. Where no state hangs, because steps remain
+  possible but none leads to completion (a loop without an exit), the counterexample is the shortest run to a stuck
+  state, the diagnosis names the nodes that take part in the loop, and the run may be the creation alone.
 - **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than its
   capacity, which the description gives for every place (EXEC-010) and which is 1 unless a scheme of the translation
   says otherwise: the counters of the partial and inclusive joins hold as many tokens as the join has branches
@@ -131,7 +131,8 @@ more; a person reads the counterexample, whose answer step shows the result that
   creates. A property that is checked holds only if the exploration ended with every reachable state explored, and none
   was left out under SOUND-006. An exploration that creates exactly as many states as the budget allows and leaves none
   unexplored has ended. A violation found before the end stands, also when the exploration then runs out of budget: a
-  state that holds too many tokens, or a state with no move that is not complete, is a finding on its own. All that
+  state that holds too many tokens, or a state with no move that is not complete, is a finding on its own (a message
+  place that holds no token always gives a move, so such a state has every message place full). All that
   needs the whole graph (a run that goes on but never reaches completion, a transition that never fires) is *unknown*
   when the budget is reached. A property that is not checked under its policy (SOUND-010) has the verdict *not checked*.
   A verdict never reads *holds* because the budget ran out.

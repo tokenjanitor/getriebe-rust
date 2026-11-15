@@ -2,11 +2,13 @@
 //! (SOUND-002, SOUND-003, SOUND-004, SOUND-008).
 //!
 //! The explorer does not step a net of its own. A state is a state of the reference stepper (`statur_store::exec`),
-//! and every move is a step of it: a firing through `State::fire`, an answer through `State::answer`. What the
+//! and every move is a step of it: a firing through `State::fire`, an answer through `State::answer`, a message
+//! through `State::message`. What the
 //! abstraction adds is around the stepper: which moves exist (the three-valued guards and the choices of the
 //! environment), which states are the same (the key of a state), and the completeness of a state, which the stepper
 //! cannot decide on the data it does not keep. The stepper's own completion flag is therefore not used; the explorer
-//! clears it after every step (a state is complete when it has no move and no token).
+//! clears it after every step (a state is complete when it has no token outside the message places and no move but the
+//! arrival of a message, EXEC-007).
 //!
 //! Two states are one when they agree on the number of tokens in every place, on the control variables and on the
 //! requests of the open entries (SOUND-002). The explorer keeps one concrete state per abstract state, the one it was
@@ -20,7 +22,7 @@ use statur_store::deploy::{InboxKind, Process};
 use statur_store::exec::{Kind, Refusal, Reply, State};
 use statur_store::store::Message;
 use statur_store::{Data, Domain, EntryState, Type, Value, Variable, Writes};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 
 /// The start time of every explored instance; the check reads no clock and keeps no time.
@@ -151,11 +153,11 @@ pub(crate) enum NodeKind {
     Pending,
     /// Explored, with at least one move.
     Expanded,
-    /// Explored, no move and no token (EXEC-007): the instance is complete.
+    /// Explored, no token outside the message places and no move (EXEC-007): the instance is complete.
     Complete,
-    /// Explored, no move, and tokens left: the instance hangs.
+    /// Explored, no move at all (every message place is full), and not complete: the instance hangs.
     DeadEnd,
-    /// A place holds more tokens than the bound; not explored further (SOUND-006).
+    /// A place holds more tokens than its capacity; not explored further (SOUND-006).
     Unsafe,
 }
 
@@ -252,8 +254,21 @@ impl<'a> Explorer<'a> {
             ));
         }
         let mut message_places = vec![false; places];
+        let mut message_names = BTreeSet::new();
         for (&p, kind) in &process.inbox {
-            message_places[p] = matches!(kind, InboxKind::Message { .. });
+            if let InboxKind::Message { name, .. } = kind {
+                if !message_names.insert(name.as_str()) {
+                    return Err(CheckError::Description(format!(
+                        "the message name {name:?} has two places"
+                    )));
+                }
+                if answers[p] > 0 {
+                    return Err(CheckError::Description(format!(
+                        "the message place of {name:?} is also answered by a request"
+                    )));
+                }
+                message_places[p] = true;
+            }
         }
         let mut consumers = vec![None; places];
         for (t, transition) in process.net.transitions.iter().enumerate() {
@@ -795,8 +810,9 @@ impl<'a> Explorer<'a> {
                 e.moves.is_empty() && !e.complete
             }
             NodeKind::Complete => self.expand(&state)?.complete,
+            NodeKind::Expanded => self.expand(&state)?.quiet == graph.nodes[node as usize].quiet,
             NodeKind::Unsafe => self.over_capacity(&state).is_some(),
-            NodeKind::Pending | NodeKind::Expanded => true,
+            NodeKind::Pending => true,
         };
         if !consistent {
             return Err(CheckError::Internal(

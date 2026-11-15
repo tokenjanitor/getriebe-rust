@@ -944,6 +944,68 @@ fn a_gateway_between_a_message_and_a_timer_closes_the_timer() {
     // Nothing is left behind: a state with an open timer entry has no timer token in its place, and a timeout leaves
     // no entry open. A leftover would make `P-COMPLETE` fail, since a timer token nobody takes hangs the instance.
     assert!(dead(&report).is_empty());
+    // start and wait (the timer open, or its token waiting; the message waiting or not) are 2 + 2 x 2 states; each
+    // exit with and without the message waiting is 2 + 2; the complete states are 2 more (the message left or not).
+    // A withdrawn entry that stayed open in the key would show as more states.
+    assert_eq!(report.exploration.states, 2 + 4 + 2 + 2 + 2);
+}
+
+// SOUND-003, FIRE-012, NET-010: a firing that resets the result and failure places of an open effect closes its entry,
+// so that it cannot be answered afterwards; the answer that came first stays a token that the reset removes.
+#[test]
+fn a_reset_closes_an_open_effect() {
+    let mut m = Model::new();
+    let start = m.place("start", 1);
+    let (busy, done, cancelled) = (
+        m.place("busy", 0),
+        m.place("done", 0),
+        m.place("cancelled", 0),
+    );
+    let (result, failure) = (m.inbox("result"), m.inbox("failure"));
+    let cancel_msg = m.message_place("cancel_msg", "cancel", &[]);
+    let begin = m.transition("begin", &[start], &[busy]);
+    m.effect(begin, result, failure, &[]);
+    m.transition("finish", &[busy, result], &[done]);
+    let cancel = m.transition("cancel", &[busy, cancel_msg], &[cancelled]);
+    m.withdraw(cancel, result);
+    m.withdraw(cancel, failure);
+    m.transition("end", &[done], &[]);
+    m.transition("end_cancelled", &[cancelled], &[]);
+    let report = run(&m.build());
+    assert_eq!(verdicts(&report), [Verdict::Holds; 3]);
+    // start, busy with the effect open, busy with its result, done, cancelled and complete, each with the cancel
+    // message waiting or not. The reset closes the entry and removes the result token.
+    assert_eq!(report.exploration.states, 12);
+}
+
+// SOUND-001: two message places with one name are an input error, since the stepper picks the place by name.
+#[test]
+fn two_message_places_of_one_name_are_an_input_error() {
+    let mut m = Model::new();
+    let start = m.place("start", 1);
+    let (a, b) = (
+        m.message_place("a", "go", &[]),
+        m.message_place("b", "go", &[]),
+    );
+    m.transition("t", &[start, a], &[]);
+    m.transition("u", &[start, b], &[]);
+    assert!(matches!(
+        check(&m.build(), &Configuration::default()),
+        Err(CheckError::Description(_))
+    ));
+}
+
+// SOUND-001, SOUND-012, SOUND-008: the report of a model with messages, failures and a reset is deterministic, and a
+// budget that cuts it off decides nothing.
+#[test]
+fn a_report_with_messages_is_deterministic_and_the_budget_applies() {
+    let first = run(&gateway().0);
+    for _ in 0..3 {
+        assert_eq!(run(&gateway().0), first);
+    }
+    let cut = check(&gateway().0, &Configuration::default().with_budget(6)).unwrap();
+    assert_eq!(cut.exploration.states, 6);
+    assert_eq!(verdicts(&cut), [Verdict::Unknown; 3]);
 }
 
 // SOUND-007: an exit of a gateway that waits for a result nobody requests is dead, and the gateway is still sound.
@@ -993,11 +1055,14 @@ fn a_message_chooses_the_control_variables_it_writes() {
     m.guard(take_yes, expr::eq(expr::var("answer"), expr::text("yes")));
     let take_no = m.transition("take_no", &[no], &[]);
     m.guard(take_no, expr::eq(expr::var("answer"), expr::text("no")));
-    let report = run(&m.build());
+    let process = m.build();
+    let report = run(&process);
     // After the message, `answer` can be unset (the message wrote none and the start data set none), and then neither
-    // branch can be taken; the check finds that run.
+    // branch can be taken; the check finds that run. Both branches are possible with the values the message writes.
     assert_eq!(report.verdict(Property::Complete), Verdict::Violated);
     assert_eq!(report.verdict(Property::Live), Verdict::Holds);
     let (run, _, _) = stuck(&report);
     assert!(run.steps.iter().any(|s| s.kind == StepKind::Message));
+    let text = report.text(&Names::of(&process));
+    assert!(text.contains("message for \"reply\""), "{text}");
 }
