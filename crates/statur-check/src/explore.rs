@@ -3,7 +3,9 @@
 //!
 //! The explorer does not step a net of its own. A state is a state of the reference stepper (`statur_store::exec`),
 //! and every move is a step of it: a firing through `State::fire`, an answer through `State::answer`, a message
-//! through `State::message`. What the
+//! through `State::message`. The cancel of a scope, terminate and an error end are firings with a reset (EXEC-004):
+//! the stepper empties the places and closes the entries that answer into them, and the explorer adds nothing. A
+//! failure is an answer, and a move only for a task whose failure place some transition consumes (SOUND-003). What the
 //! abstraction adds is around the stepper: which moves exist (the three-valued guards and the choices of the
 //! environment), which states are the same (the key of a state), and the completeness of a state, which the stepper
 //! cannot decide on the data it does not keep. The stepper's own completion flag is therefore not used; the explorer

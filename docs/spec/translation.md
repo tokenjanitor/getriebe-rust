@@ -34,7 +34,9 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   the task and the defaults of LANG-009. A task with boundary events does more at its start and at its completion
   (TRANS-017).
 - **TRANS-010** A failure token of a task for which no catcher exists (TRANS-021) stays in its failure place, together
-  with the busy token. The instance then does not complete, and the engine reports it as stuck on a failed effect.
+  with the busy token. The task then waits for ever: the instance does not complete unless an interrupting boundary
+  event at the task (TRANS-017) or the cancel of an enclosing scope (TRANS-005) takes both tokens, and while the token
+  lies there the engine reports the instance as stuck on a failed effect.
 - **TRANS-003** An exclusive split is one transition per outgoing edge, all consuming the token of the incoming edge.
   The transition of the `i`-th conditional edge in file order has the guard "condition `i` holds and no earlier
   condition holds"; the default edge has the guard "no condition holds". So the conditions are evaluated in order
