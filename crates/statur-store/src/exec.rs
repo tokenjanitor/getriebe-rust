@@ -19,7 +19,9 @@
 //!
 //! Not yet here: messages (EXEC-006) with the message places and the accepted message ids of a state, and the closing
 //! of the outbox entries that a firing withdraws (FIRE-012). A firing removes the tokens of withdrawn places through
-//! the net core (NET-010) already.
+//! the net core (NET-010) already, but leaves their entries open; the stores do not handle withdraw yet either (the
+//! model store keeps the answered entries of withdrawn tokens, the SQLite store keeps the tokens), so no net with
+//! withdrawn places runs on a store.
 
 use crate::data::{Data, DataError, DataSchema, Value, Writes, apply_writes};
 use crate::driver::Description;
@@ -473,7 +475,7 @@ impl State {
     /// the writes.
     ///
     /// Refuses, in this order: `Complete`; `Malformed`; the errors of the net core (`NotEnabled`, `IdsExhausted`,
-    /// `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects`; `OutOfRange` if a deadline,
+    /// `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED` or the position cannot grow; `WrongEffects`; `OutOfRange` if a deadline,
     /// a lease duration or the new position is above `MAX_STORED`; `Data` if the writes fail the check (DATA-002);
     /// `OutOfRange` if the position of the completion is above `MAX_STORED`.
     pub fn fire(

@@ -55,6 +55,11 @@ fn transition(
 /// the task busy; `finish` (1) takes the result, `fail` (2) the failure, `late` (3) the timer token, each into `done`;
 /// `end` (4) takes the done token and leaves nothing.
 fn task_net() -> Net {
+    task_net_with(50, vec![])
+}
+
+/// The task net with a timer of `duration`, in which `finish` withdraws the places `withdraw`.
+fn task_net_with(duration: u64, withdraw: Vec<usize>) -> Net {
     Net::new(
         6,
         vec![RESULT, FAILURE, TIMER],
@@ -69,11 +74,14 @@ fn task_net() -> Net {
                     },
                     Request::Timer {
                         place: TIMER,
-                        duration: 50,
+                        duration,
                     },
                 ],
             ),
-            transition(&[(BUSY, 1), (RESULT, 1)], &[(DONE, 1)], vec![]),
+            Transition {
+                withdraw,
+                ..transition(&[(BUSY, 1), (RESULT, 1)], &[(DONE, 1)], vec![])
+            },
             transition(&[(BUSY, 1), (FAILURE, 1)], &[(DONE, 1)], vec![]),
             transition(&[(TIMER, 1)], &[], vec![]),
             transition(&[(DONE, 1)], &[], vec![]),
@@ -580,4 +588,41 @@ fn completion_counts_the_guards_of_transitions_without_input_arcs() {
         !create(&d, &Data::new()).complete,
         "without the guard the transition is enabled"
     );
+}
+
+// EXEC-004: a timer whose deadline lies above the range of a timestamp refuses the firing. A firing that withdraws an
+// inbox place removes its tokens through the net core; closing the entries that answer into it is not part of the
+// stepper yet, so they stay open.
+#[test]
+fn a_firing_refuses_an_overflowing_deadline_and_withdraws_tokens() {
+    let late = task_net_with(u64::MAX, vec![]);
+    let d = task_description();
+    let s = task(&data(&[("level", Value::Int(0))]));
+    let step = Step::Fire {
+        transition: 0,
+        binding: lowest(&late, &s, 0),
+    };
+    refused(&late, &d, &s, step, Refusal::DeadlineOverflow);
+
+    // `finish` withdraws the timer place: an answered timer's token goes, an open timer entry stays open.
+    let net = task_net_with(50, vec![TIMER]);
+    let (effect, timer) = begun();
+    let result = Reply::Result {
+        time: START,
+        values: Data::new(),
+    };
+    let mut answered = s.clone();
+    fire(&net, &d, &mut answered, 0).unwrap();
+    answer(&net, &d, &mut answered, timer, Reply::Timer).unwrap();
+    answer(&net, &d, &mut answered, effect, result.clone()).unwrap();
+    let f = fire(&net, &d, &mut answered, 1).unwrap();
+    assert_eq!(f.firing.withdrawn.len(), 1);
+    assert!(answered.tokens.iter().all(|k| k.place != TIMER));
+
+    let mut open = s.clone();
+    fire(&net, &d, &mut open, 0).unwrap();
+    answer(&net, &d, &mut open, effect, result).unwrap();
+    let f = fire(&net, &d, &mut open, 1).unwrap();
+    assert!(f.firing.withdrawn.is_empty());
+    assert_eq!(open.entries[&timer].state, EntryState::Open);
 }

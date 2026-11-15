@@ -49,5 +49,7 @@ its transition and binding, an answer, or a message, each with the time and valu
 state or the reason why the step is not possible. It has no store, no clock and no crash. It is the oracle for the model
 store and through it for the differential tests of the embedded store and the shell, and the basis of the model check.
 It is the module `exec` of `statur-store`, next to the description of a deployed process. The model store keeps its
-instances as states of the stepper and runs its writes as steps of it, and the consistency check of a stored instance
-replays the journal through it.
+instances as states of the stepper and runs its writes that change an instance as steps of it, and the consistency
+check of a stored instance replays the journal through it. The stepper has no clock: it takes a failure or a timer
+token whenever its entry is open, and when they may come is the business of the effect worker and the timer service
+(CONC-008, TIME-001).

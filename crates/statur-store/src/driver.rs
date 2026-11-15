@@ -12,7 +12,7 @@ use crate::exec::{self, Kind, Reply, State};
 use crate::expr::{self, Assignment, EvalError, Expr};
 use crate::store::{
     Commit, EffectSpec, EntryKind, EntryState, FireArgs, Instance, InstanceId, OutboxEntry,
-    OutboxId, Outcome, Record, Store, StoreError,
+    OutboxId, Outcome, Record, Store, StoreError, is_complete,
 };
 use statur_core::net::{Binding, Id, Marking, Net};
 use std::collections::BTreeMap;
@@ -142,14 +142,15 @@ pub fn fire_next<S: Store + ?Sized>(
 /// (`exec`), from the initial counts, and compares the state it reaches with the stored instance:
 ///
 /// - the journal has one record per version, and the stepper takes every record: each firing is enabled in the net
-///   (NET-003) and its writes pass the check of the schema (DATA-002), each inbox record answers an open entry that an
+///   (NET-003, EXEC-004) and its writes pass the check of the schema (DATA-002), each inbox record answers an open entry that an
 ///   earlier firing created, into the place that fits it, a timer with its deadline as the timestamp (TIME-002), and
-///   writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010, DATA-003);
+///   writes values only for a result, into its result variables (FIRE-007, FIRE-011, STORE-010, DATA-003,
+///   EXEC-005);
 /// - the stored marking, instance data and version are those of the stepper (FIRE-004, DATA-004), and the proven
 ///   replay of the net core yields the same marking;
 /// - the instance is complete exactly when the stepper completed it, with the completion as the last record, right
-///   after the step that left the instance complete (FIRE-008, STORE-011); like a store, the replay decides that
-///   without guards and data functions;
+///   after the step that left the instance complete (FIRE-008, STORE-011, EXEC-007); like a store, the replay decides
+///   that without guards and data functions, and the marking alone agrees (`store::is_complete`);
 /// - the outbox entries of the instance are exactly those of the stepper, with the ids of FIRE-009, the places and
 ///   deadlines of the outputs, the handler, attempt limit, lease duration and result variables of the effect specs in
 ///   `description`, the inputs copied after the writes (FIRE-010), and the same state; an effect has an attempt at
@@ -277,9 +278,7 @@ fn check_with<S: Store + ?Sized>(
                             .answer(net, &unguarded, *answers, &reply)
                             .map_err(|r| r.to_string())
                     })
-                    .map_err(|what| {
-                        corrupt(format!("record {position} answers no entry: {what}"))
-                    })?;
+                    .map_err(|what| corrupt(format!("record {position} is refused: {what}")))?;
                 if answered.place != *place || answered.time != *time {
                     return Err(corrupt(format!(
                         "record {position} writes into place {place} at {time}, entry {answers} into {} at {}",
@@ -290,7 +289,7 @@ fn check_with<S: Store + ?Sized>(
             }
             Record::Complete => {
                 return Err(corrupt(format!(
-                    "record {position} completes an instance that is not complete"
+                    "record {position} is a completion that the replay does not reach"
                 )));
             }
         }
@@ -311,6 +310,14 @@ fn check_with<S: Store + ?Sized>(
     let m = state
         .marking(net)
         .map_err(|r| corrupt(format!("the replayed marking: {r}")))?;
+    // The same, read from the replayed marking alone, independently of the stepper.
+    let open = outbox.iter().any(|e| e.state == EntryState::Open);
+    if instance.completed != is_complete(net, &m, open) {
+        return Err(corrupt(format!(
+            "marked complete: {}, but complete in the net: {}",
+            instance.completed, !instance.completed
+        )));
+    }
     if m != instance.marking {
         return Err(corrupt("the replay differs from the marking".to_string()));
     }
