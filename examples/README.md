@@ -36,8 +36,8 @@ books the order if it is true and takes the default edge to the rejection otherw
 fake check approves and one it rejects, and checks which handler got the order and at which end it ended. In a third run
 booking fails on every attempt (three, the default of the compiler): its failure token stays in the failure place of
 `book`, which no transition takes from, so the order does not complete, and `Engine::stuck` lists it with the task and
-the failed effect; a rejected order next to it ends as usual. Until boundary events can catch the failure, such an order
-stays stuck.
+the failed effect; a rejected order next to it ends as usual. The example has no catcher for the failure (an error
+boundary event at the task), so such an order stays stuck.
 
 **Parallel work.** The parallel split starts the embedded sub-process `pack` (pick, then box) and the call of
 `invoicing`, which the compiler puts in place: the variables of the called process are named under the call node, the
