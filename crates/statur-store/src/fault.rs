@@ -11,8 +11,8 @@ use crate::deploy::{
     Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion, Source,
 };
 use crate::store::{
-    Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, OutboxEntry, OutboxId,
-    Record, Store, StoreError,
+    Accepted, Answer, Attempt, Commit, FireArgs, Instance, InstanceId, Message, OutboxEntry,
+    OutboxId, Record, Store, StoreError,
 };
 use crate::thread::{GroupStore, Reply, Write};
 use rusqlite::ffi;
@@ -195,6 +195,10 @@ impl<S: Store> Store for Faulty<S> {
 
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         self.write(|s| s.answer(entry, answer))
+    }
+
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        self.write(|s| s.message(id, message))
     }
 
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {

@@ -15,9 +15,9 @@ use statur_store::expr::{self, Assignment, Expr};
 use statur_store::fault::{self, Durability, Fault, Faulty};
 use statur_store::{
     Answer, Bundle, Config, Data, DataSchema, DeploymentId, Domain, EffectSpec, EntryKind,
-    EntryState, FireArgs, InboxKind, InstanceId, Limits, ModelStore, OutboxEntry, OutboxId,
-    Process, ProcessId, Profile, SqliteStore, Store, StoreError, StoreThread, Type, Value,
-    Variable, Write,
+    EntryState, FireArgs, InboxKind, InstanceId, Limits, Message, ModelStore, OutboxEntry,
+    OutboxId, Process, ProcessId, Profile, SqliteStore, Store, StoreError, StoreThread, Type,
+    Value, Variable, Write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, mpsc};
@@ -260,9 +260,23 @@ struct Template {
     description: Description,
     /// The kinds of the inbox places; `None` takes them from the requests (`Process::from_net`).
     inbox: Option<BTreeMap<usize, InboxKind>>,
+    /// Whether the run aims at messages and resets (see `random_net`): it sends messages more often.
+    focus: bool,
 }
 
 impl Template {
+    /// The message names of the template with the variables each writes.
+    fn messages(&self) -> Vec<(String, BTreeSet<String>)> {
+        self.inbox
+            .iter()
+            .flatten()
+            .filter_map(|(_, k)| match k {
+                InboxKind::Message { name, writes } => Some((name.clone(), writes.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The process `p` of this template with the initial counts `counts`.
     fn process(&self, counts: &[usize]) -> Process {
         let mut process = Process::from_net("p", &self.net, counts, self.description.clone());
@@ -275,16 +289,20 @@ impl Template {
 
 /// A random net with up to 6 places, some of them inbox places, and up to 6 transitions with arc weights up to 2 and
 /// up to 2 requests each; with a random schema and the effect specs of its transitions. Every inbox place has a kind
-/// (result, failure or timer), and a request answers only into places of its kind, as a deployment requires. Most
-/// nets have at least three inbox places, so that most requests can be effects and timers. In more than half of the
-/// nets the transitions have random guards and data functions (`described`), transition 0 at least one of them.
+/// (result, failure, timer or message), and a request answers only into places of its kind, as a deployment requires.
+/// Most nets have at least three inbox places, so that most requests can be effects and timers, and a third of the
+/// nets with four places or more have a fourth, a message place (EXEC-001). A fifth of the transitions reset some
+/// places (NET-010): mostly inbox places, sometimes ordinary ones, never one they produce into or one their own
+/// requests answer into. In more than half of the nets the transitions have random guards and data functions
+/// (`described`), transition 0 at least one of them.
 fn random_net(rng: &mut Rng) -> Template {
     let schema = random_schema(rng);
     let with_functions = rng.chance(60);
     let places = 1 + rng.index(6);
     let mut inbox: Vec<usize> = (0..places).filter(|_| rng.chance(30)).collect();
     if places >= 3 && rng.chance(80) {
-        while inbox.len() < 3.min(places) {
+        let wanted = if places >= 4 && rng.chance(30) { 4 } else { 3 };
+        while inbox.len() < wanted {
             let p = rng.index(places);
             if !inbox.contains(&p) {
                 inbox.push(p);
@@ -292,7 +310,8 @@ fn random_net(rng: &mut Rng) -> Template {
         }
         inbox.sort();
     }
-    // The kinds: a result, a failure and a timer place first, in random order of the places, then random ones.
+    // The kinds: a result, a failure, a timer and a message place first, in random order of the places, then random
+    // ones but messages. A message place is named after its place and writes some of the variables (DATA-007).
     let mut order = inbox.clone();
     rng.shuffle(&mut order);
     let mut kinds = BTreeMap::new();
@@ -301,6 +320,10 @@ fn random_net(rng: &mut Rng) -> Template {
             0 => InboxKind::Result,
             1 => InboxKind::Failure,
             2 => InboxKind::Timer,
+            3 => InboxKind::Message {
+                name: format!("m{p}"),
+                writes: some_names(rng, &schema),
+            },
             _ => [InboxKind::Result, InboxKind::Failure, InboxKind::Timer][rng.index(3)].clone(),
         };
         kinds.insert(p, kind);
@@ -382,28 +405,46 @@ fn random_net(rng: &mut Rng) -> Template {
             if draining && pre.iter().all(|&w| w == 0) {
                 pre[rng.index(places)] = 1;
             }
-            let post = (0..places)
+            let post: Vec<usize> = (0..places)
                 .map(|p| match (inbox.contains(&p), draining) {
                     (true, _) => 0,
                     (false, true) => usize::from(rng.chance(10)),
                     (false, false) => rng.index(3),
                 })
                 .collect();
+            // NET-010: the places a firing resets, in random order.
+            let mut withdraw = Vec::new();
+            if rng.chance(20) {
+                let answered = |p: usize| {
+                    requests.iter().any(|r| match *r {
+                        Request::Effect { result, failure } => p == result || p == failure,
+                        Request::Timer { place, .. } => p == place,
+                    })
+                };
+                withdraw = (0..places)
+                    .filter(|&p| {
+                        post[p] == 0
+                            && !answered(p)
+                            && rng.chance(if inbox.contains(&p) { 75 } else { 20 })
+                    })
+                    .collect();
+                rng.shuffle(&mut withdraw);
+            }
             Transition {
                 pre,
                 post,
                 requests,
-                withdraw: vec![],
+                withdraw,
             }
         })
         .collect();
-    // In a draining net every place has a transition that consumes from it, so that no token stays for good.
-    if draining {
-        for p in 0..places {
-            if transitions.iter().all(|t| t.pre[p] == 0) {
-                let k = rng.index(transitions.len());
-                transitions[k].pre[p] = 1;
-            }
+    // In a draining net every place has a transition that consumes from it, so that no token stays for good, and so
+    // has every message place, so that messages do not only wait.
+    for p in 0..places {
+        let message = matches!(kinds.get(&p), Some(InboxKind::Message { .. }));
+        if (draining || message) && transitions.iter().all(|t| t.pre[p] == 0) {
+            let k = rng.index(transitions.len());
+            transitions[k].pre[p] = 1;
         }
     }
     Template {
@@ -413,6 +454,98 @@ fn random_net(rng: &mut Rng) -> Template {
             transitions: specs,
         },
         inbox: Some(kinds),
+        focus: false,
+    }
+}
+
+/// A random event-based gateway (EXEC-006, FIRE-012), for runs aimed at messages and resets. `open` (0) takes a start
+/// token, puts it on the gateway and requests a timer, now and then an effect too. Each event takes the gateway token:
+/// the message (1), the timer (2), the result (3) and the failure (4) of the effect, each into `done`, and each resets a
+/// random choice of the inbox places of the other events, so that it takes back their requests (or not, and their
+/// entries stay open). `end` (5) takes the done token. The initial counts put up to two tokens on the start, so that the
+/// gateway may hold two, and now and then one into an inbox place. The schema is random; the transitions have no
+/// guard and no data function, and the message name writes some of the variables.
+fn gateway_net(rng: &mut Rng) -> Template {
+    const START: usize = 0;
+    const GATE: usize = 1;
+    const TIMER: usize = 2;
+    const MESSAGE: usize = 3;
+    const RESULT: usize = 4;
+    const FAILURE: usize = 5;
+    const DONE: usize = 6;
+    let schema = random_schema(rng);
+    let row = |arcs: &[usize]| {
+        let mut w = vec![0; 7];
+        for &p in arcs {
+            w[p] += 1;
+        }
+        w
+    };
+    let mut requests = vec![Request::Timer {
+        place: TIMER,
+        duration: rng.below(100),
+    }];
+    let mut effects = Vec::new();
+    if rng.chance(60) {
+        requests.push(Request::Effect {
+            result: RESULT,
+            failure: FAILURE,
+        });
+        effects.push(EffectSpec {
+            handler: "h".to_string(),
+            attempt_limit: 1 + rng.index(2) as u32,
+            lease_duration: rng.below(1000),
+            inputs: some_names(rng, &schema),
+            results: some_names(rng, &schema),
+        });
+    }
+    let mut transitions = vec![Transition {
+        pre: row(&[START]),
+        post: row(&[GATE]),
+        requests,
+        withdraw: vec![],
+    }];
+    for event in [MESSAGE, TIMER, RESULT, FAILURE] {
+        let mut withdraw: Vec<usize> = [TIMER, MESSAGE, RESULT, FAILURE]
+            .into_iter()
+            .filter(|&p| p != event && rng.chance(if p == MESSAGE { 30 } else { 70 }))
+            .collect();
+        rng.shuffle(&mut withdraw);
+        transitions.push(Transition {
+            pre: row(&[GATE, event]),
+            post: row(&[DONE]),
+            requests: vec![],
+            withdraw,
+        });
+    }
+    transitions.push(Transition {
+        pre: row(&[DONE]),
+        post: row(&[]),
+        requests: vec![],
+        withdraw: vec![],
+    });
+    let mut specs = vec![TransitionSpec::default(); transitions.len()];
+    specs[0].effects = effects;
+    let kinds = BTreeMap::from([
+        (TIMER, InboxKind::Timer),
+        (
+            MESSAGE,
+            InboxKind::Message {
+                name: "paid".to_string(),
+                writes: some_names(rng, &schema),
+            },
+        ),
+        (RESULT, InboxKind::Result),
+        (FAILURE, InboxKind::Failure),
+    ]);
+    Template {
+        net: Net::new(7, vec![TIMER, MESSAGE, RESULT, FAILURE], transitions).unwrap(),
+        description: Description {
+            schema,
+            transitions: specs,
+        },
+        inbox: Some(kinds),
+        focus: true,
     }
 }
 
@@ -506,6 +639,10 @@ enum Call {
         entry: OutboxId,
         answer: Answer,
     },
+    Message {
+        id: InstanceId,
+        message: Message,
+    },
     Outbox(InstanceId),
     Scan,
     /// The firing step of the driver on a described net (`driver::fire_next`). `skips` says what the step passes over
@@ -526,6 +663,7 @@ impl Call {
             Call::Fire { .. } => Some("fire"),
             Call::Lease { .. } => Some("lease"),
             Call::Answer { .. } => Some("answer"),
+            Call::Message { .. } => Some("message"),
             _ => None,
         }
     }
@@ -602,6 +740,7 @@ fn apply<S: Store + ?Sized>(
             now,
         } => text(store.lease(*entry, *attempt, *now)),
         Call::Answer { entry, answer } => text(store.answer(*entry, answer.clone())),
+        Call::Message { id, message } => text(store.message(*id, message)),
         Call::Outbox(id) => text(store.outbox(*id)),
         Call::Scan => text(store.open_entries()),
         Call::Step { id, .. } => text(driver::fire_next(store, *id)),
@@ -713,7 +852,18 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
     let roll = rng.index(100);
     // A new version with random initial counts, now and then a bundle that cannot be deployed.
     if versions.is_empty() || roll < 2 {
-        let counts: Vec<usize> = (0..net.places()).map(|_| rng.index(4)).collect();
+        // Now and then an empty initial marking, whose instances may start complete (FIRE-008).
+        let empty = rng.chance(15);
+        // On the gateway, one or two start tokens and now and then a token in an inbox place.
+        let counts: Vec<usize> = (0..net.places())
+            .map(|p| match (empty, template.focus, p) {
+                (true, _, _) => 0,
+                (false, true, 0) => 1 + usize::from(rng.chance(20)),
+                (false, true, 2..=5) => usize::from(rng.chance(5)),
+                (false, true, _) => 0,
+                (false, false, _) => rng.index(4),
+            })
+            .collect();
         let broken = rng
             .chance(15)
             .then(|| ["counts", "source", "name", "empty"][rng.index(4)]);
@@ -748,6 +898,65 @@ fn random_call(rng: &mut Rng, template: &Template, model: &mut ModelStore) -> Ca
             return random_step(net, description, model, id);
         }
         return random_fire(rng, net, description, model, &ids);
+    }
+    let messages = template.messages();
+    // A message, mostly of a name of the net, with an id of a small set so that some are duplicates (STORE-012), now
+    // and then to a complete instance.
+    let band = if template.focus { 80 } else { 92 };
+    if roll >= band && !messages.is_empty() && (template.focus || rng.chance(60)) {
+        let (name, writes) = if rng.chance(90) {
+            messages[rng.index(messages.len())].clone()
+        } else {
+            ("unknown".to_string(), BTreeSet::new())
+        };
+        // The ids of the messages each instance has accepted, and whether it is complete.
+        let mut accepted: Vec<(InstanceId, Vec<String>)> = Vec::new();
+        let mut complete = Vec::new();
+        for &i in &ids {
+            if model.load(i).is_ok_and(|x| x.completed) {
+                complete.push(i);
+                continue;
+            }
+            let journal = model.journal(i).unwrap_or_default();
+            let m: Vec<String> = journal
+                .into_iter()
+                .filter_map(|r| match r {
+                    statur_store::Record::Message { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect();
+            if !m.is_empty() {
+                accepted.push((i, m));
+            }
+        }
+        // Now and then a complete instance, or one that has accepted messages, with the id of one of them: a duplicate.
+        let (id, message_id) = if !complete.is_empty() && rng.chance(20) {
+            (
+                complete[rng.index(complete.len())],
+                format!("id{}", rng.index(4)),
+            )
+        } else if !accepted.is_empty() && rng.chance(25) {
+            let (i, m) = &accepted[rng.index(accepted.len())];
+            (*i, m[rng.index(m.len())].clone())
+        } else if rng.chance(8) {
+            (
+                ids.last().map_or(1, |l| l + 1),
+                format!("id{}", rng.index(4)),
+            )
+        } else {
+            (some_instance(rng, &ids), format!("id{}", rng.index(4)))
+        };
+        let message = Message {
+            name,
+            id: message_id,
+            time: if rng.chance(8) {
+                ABOVE[rng.index(3)]
+            } else {
+                some_time(rng)
+            },
+            values: some_values(rng, &description.schema, Some(&writes)),
+        };
+        return Call::Message { id, message };
     }
     if roll < 92 {
         let lease = roll < 66;
@@ -1050,6 +1259,12 @@ impl Coverage {
         {
             *self.0.entry(("unset", outcome_name(r))).or_insert(0) += 1;
         }
+        // A firing that closed entries it withdrew. FIRE-012
+        if let Ok(v) = r
+            && v.contains("withdrawn: [OutboxId")
+        {
+            *self.0.entry(("withdraw", "Ok".to_string())).or_insert(0) += 1;
+        }
     }
 
     /// How often a call with `label` ended with `outcome`; the label `answer` stands for every kind of answer, and the
@@ -1067,10 +1282,10 @@ impl Coverage {
             .sum()
     }
 
-    /// The outcomes in `MUST_COVER` that have not occurred yet.
-    fn missing(&self) -> Vec<(&'static str, &'static str)> {
-        MUST_COVER
-            .into_iter()
+    /// The outcomes in `must` that have not occurred yet.
+    fn missing(&self, must: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        must.iter()
+            .copied()
             .filter(|(l, o)| self.count(l, o) == 0)
             .collect()
     }
@@ -1128,13 +1343,34 @@ const MUST_COVER: [(&str, &str); 45] = [
     ("step:unset", "Ok"),
 ];
 
-/// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets.
-fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> Template {
-    if n == 0 && example_first {
+/// What a run on event-based gateways (`gateway_net`) must have exercised: every refusal of a message
+/// in the order the store interface promises them, accepted messages, firings that complete their instance, also with
+/// a message left, and firings that close the entries of the inbox places they reset.
+const MUST_COVER_MESSAGES: [(&str, &str); 11] = [
+    ("message", "Ok"),
+    ("message", "OutOfRange"),
+    ("message", "NoInstance"),
+    ("message", "Completed"),
+    ("message", "Duplicate"),
+    ("message", "NoMessagePlace"),
+    ("message", "MessageWaiting"),
+    ("message", "Data:NotMessage"),
+    ("withdraw", "Ok"),
+    ("fire", "Ok:completed"),
+    ("complete", "Ok:message left"),
+];
+
+/// The net of run `n`: with `example_first`, the example net (no requests) first, then random nets; with `focus`,
+/// random event-based gateways.
+fn net_of_run(rng: &mut Rng, n: usize, example_first: bool, focus: bool) -> Template {
+    if focus {
+        gateway_net(rng)
+    } else if n == 0 && example_first {
         Template {
             net: example::net(),
             description: Description::default(),
             inbox: None,
+            focus: false,
         }
     } else {
         random_net(rng)
@@ -1144,22 +1380,28 @@ fn net_of_run(rng: &mut Rng, n: usize, example_first: bool) -> Template {
 /// How many times its `nets` nets a run of the gate may take to exercise every outcome in `MUST_COVER`.
 const COVER_WITHIN: usize = 4;
 
-/// `nets` runs of `calls` random calls on both stores. With `gate`, the run goes on after `nets` nets until it has
-/// exercised every outcome in `MUST_COVER`, and fails if it has not within `COVER_WITHIN` times `nets` nets: a few
-/// outcomes need a net with effects and instance data and come from only a few nets, so that a seed can miss them in
-/// the first nets, but a generator that cannot reach an outcome still fails. Returns the number of nets.
+/// `nets` runs of `calls` random calls on both stores, on nets aimed at messages and resets with `focus`. With `gate`,
+/// the run goes on after `nets` nets until it has exercised every outcome in `MUST_COVER` (`MUST_COVER_MESSAGES` with
+/// `focus`), and fails if it has not within `COVER_WITHIN` times `nets` nets: a few outcomes need a net with effects
+/// and instance data and come from only a few nets, so that a seed can miss them in the first nets, but a generator
+/// that cannot reach an outcome still fails. Returns the number of nets.
 fn differential(
     test: &str,
     mut rng: Rng,
     profile: Profile,
-    nets: usize,
-    calls: usize,
+    (nets, calls): (usize, usize),
     gate: bool,
+    focus: bool,
 ) -> usize {
+    let must: &[(&str, &str)] = if focus {
+        &MUST_COVER_MESSAGES
+    } else {
+        &MUST_COVER
+    };
     let mut coverage = Coverage::default();
     let mut n = 0;
-    while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing().is_empty()) {
-        let template = net_of_run(&mut rng, n, profile == Profile::Dev);
+    while n < nets || (gate && n < COVER_WITHIN * nets && !coverage.missing(must).is_empty()) {
+        let template = net_of_run(&mut rng, n, profile == Profile::Dev, focus);
         let scratch = Scratch::new(test);
         let mut model = ModelStore::new();
         let mut sqlite = SqliteStore::open(&scratch.db(), profile).unwrap();
@@ -1176,6 +1418,16 @@ fn differential(
             let context = format!("net {n} call {c} ({call:?})");
             assert_eq!(outcome(&actual), outcome(&expected), "{context}");
             coverage.add(&call, &expected);
+            // FIRE-008, EXEC-007: a completion that leaves a message token.
+            if let Call::Fire { id, .. } = &call
+                && outcome_name(&expected) == "Ok:completed"
+                && !model.load(*id).unwrap().marking.token_slice().is_empty()
+            {
+                *coverage
+                    .0
+                    .entry(("complete", "Ok:message left".to_string()))
+                    .or_insert(0) += 1;
+            }
             if reopened || call.write() == Some("deploy") {
                 assert_same_processes(&mut model, &mut sqlite, &context);
             }
@@ -1185,7 +1437,7 @@ fn differential(
     }
     eprintln!("{test}: {n} nets, {:?}", coverage.0);
     if gate {
-        let missing = coverage.missing();
+        let missing = coverage.missing(must);
         assert!(
             missing.is_empty(),
             "not exercised within {n} nets: {missing:?}"
@@ -1207,14 +1459,49 @@ fn differential(
 #[test]
 fn sqlite_store_agrees_with_the_model_store() {
     let test = "sqlite_store_agrees_with_the_model_store";
-    differential(test, Rng::from_env(test), Profile::Dev, 40, 80, true);
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (40, 80),
+        true,
+        false,
+    );
+}
+
+// STORE-012, EXEC-006, DATA-007, FIRE-002, FIRE-012, NET-010, FIRE-008, EXEC-004, EXEC-007, STORE-010: on random
+// event-based gateways with a message place and transitions that reset places, the SQLite store behaves exactly like
+// the model store:
+// messages with duplicate ids, to unknown or complete instances, of unknown names, into a place that holds a message,
+// and with values the name does not write, each refused alike in the order of the store interface, and accepted
+// messages with their tokens, values, journal records and ids; firings that remove the tokens of the places they
+// reset and close the entries that answer into them with the outcome `withdrawn`; and completions with tokens left in
+// message places. The run must exercise every outcome in `MUST_COVER_MESSAGES`.
+#[test]
+fn sqlite_store_agrees_with_the_model_store_on_messages_and_resets() {
+    let test = "sqlite_store_agrees_with_the_model_store_on_messages_and_resets";
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (12, 80),
+        true,
+        true,
+    );
 }
 
 // The same with the durable profile, shorter because every commit syncs.
 #[test]
 fn sqlite_store_agrees_with_the_model_store_durably() {
     let test = "sqlite_store_agrees_with_the_model_store_durably";
-    differential(test, Rng::from_env(test), Profile::Durable, 2, 30, false);
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Durable,
+        (2, 30),
+        false,
+        false,
+    );
 }
 
 // A longer run, outside the gates.
@@ -1222,7 +1509,23 @@ fn sqlite_store_agrees_with_the_model_store_durably() {
 #[ignore = "slow: long differential run"]
 fn sqlite_store_agrees_with_the_model_store_long() {
     let test = "sqlite_store_agrees_with_the_model_store_long";
-    differential(test, Rng::from_env(test), Profile::Dev, 300, 200, true);
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (300, 200),
+        true,
+        false,
+    );
+    let test = "sqlite_store_agrees_with_the_model_store_on_messages_and_resets_long";
+    differential(
+        test,
+        Rng::from_env(test),
+        Profile::Dev,
+        (100, 200),
+        true,
+        true,
+    );
 }
 
 // A seed whose first 40 nets miss an outcome of `MUST_COVER` (with this generator most often a firing step that
@@ -1232,8 +1535,8 @@ fn sqlite_store_agrees_with_the_model_store_long() {
 #[test]
 fn a_seed_that_misses_an_outcome_runs_on_until_it_is_covered() {
     let test = "a_seed_that_misses_an_outcome_runs_on_until_it_is_covered";
-    let seed = 98;
-    let nets = differential(test, Rng::new(seed), Profile::Dev, 40, 80, true);
+    let seed = 18;
+    let nets = differential(test, Rng::new(seed), Profile::Dev, (40, 80), true, false);
     assert!(nets > 40, "seed {seed} was covered within 40 nets");
 }
 
@@ -1262,12 +1565,17 @@ fn a_failed_run_prints_its_seed() {
 }
 
 /// The kinds of write a fault can hit.
-const WRITES: [&str; 5] = ["deploy", "create", "fire", "lease", "answer"];
+const WRITES: [&str; 6] = ["deploy", "create", "fire", "lease", "answer", "message"];
 
 /// One run with a fault in the `skip + 1`-th accepted write of kind `target`. Returns false if the run ended before
 /// such a write came up.
 fn fault_run(rng: &mut Rng, test: &str, target: &str, fault: Fault, context: &str) -> bool {
-    let template = random_net(rng);
+    // A message is accepted mostly on a gateway.
+    let template = if target == "message" {
+        gateway_net(rng)
+    } else {
+        random_net(rng)
+    };
     let scratch = Scratch::new(test);
     let mut model = ModelStore::new();
     let mut store = Faulty::new(SqliteStore::open(&scratch.db(), Profile::Dev).unwrap());
@@ -1389,6 +1697,10 @@ fn write_of(call: &Call, template: &Template) -> Option<Write> {
             entry: *entry,
             answer: answer.clone(),
         },
+        Call::Message { id, message } => Write::Message {
+            id: *id,
+            message: message.clone(),
+        },
         _ => return None,
     })
 }
@@ -1405,7 +1717,7 @@ struct Run {
 
 impl Run {
     fn new(rng: &mut Rng, n: usize, count: usize) -> Run {
-        let template = net_of_run(rng, n, true);
+        let template = net_of_run(rng, n, true, n % 3 == 2);
         let mut model = ModelStore::new();
         let mut w = Run {
             template,

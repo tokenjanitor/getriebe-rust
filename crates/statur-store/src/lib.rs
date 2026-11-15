@@ -7,8 +7,8 @@
 //! and, in the SQLite store, one transaction: a deployment of a compiled bundle (STORE-013), the creation of an
 //! instance of a process version with its start data, a firing with its instance data, its outbox entries and a
 //! version check (FIRE-001, FIRE-002, STORE-003), which completes the instance if it leaves it complete (FIRE-008,
-//! STORE-011), the lease of an attempt (STORE-009), or the token that answers an outbox entry, with the values of an
-//! effect result (STORE-010, FIRE-011). The store thread may commit several writes in one transaction, each under its
+//! STORE-011), the lease of an attempt (STORE-009), the token that answers an outbox entry, with the values of an
+//! effect result (STORE-010, FIRE-011), or a message from outside with its values (STORE-012). The store thread may commit several writes in one transaction, each under its
 //! own savepoint (group commit), and replies only after the commit (STORE-004).
 //!
 //! - `data`: instance data, their schema with domains, the writes of a firing and the errors of their check;
@@ -46,7 +46,8 @@ pub use profile::Profile;
 pub use sqlite::{Reader, SqliteStore};
 pub use store::{
     Accepted, Answer, Attempt, Commit, Effect, EffectSpec, EntryKind, EntryState, FireArgs,
-    Instance, InstanceId, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError, Version,
+    Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome, Record, Store, StoreError,
+    Version,
 };
 pub use thread::{
     Closed, Config, Ended, GroupStore, Reply, Stats, StoreHandle, StoreThread, Write,

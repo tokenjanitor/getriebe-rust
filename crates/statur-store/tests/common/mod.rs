@@ -11,8 +11,8 @@ use statur_store::expr::{self, Assignment};
 use statur_store::{
     Accepted, Answer, Attempt, Bundle, Commit, Data, DataSchema, Deployed, Deployment,
     DeploymentId, EffectSpec, EntryKind, EntryState, FireArgs, GroupStore, Instance, InstanceId,
-    OutboxEntry, OutboxId, Process, ProcessId, ProcessVersion, Reader, Record, Reply, Source,
-    Store, StoreError, StoreHandle, Type, Value, Write,
+    Message, OutboxEntry, OutboxId, Process, ProcessId, ProcessVersion, Reader, Record, Reply,
+    Source, Store, StoreError, StoreHandle, Type, Value, Write,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -242,6 +242,10 @@ impl<S: Store> Store for Gate<S> {
         self.pass(1, |s| s.answer(entry, answer))
     }
 
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        self.pass(1, |s| s.message(id, message))
+    }
+
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError> {
         self.inner.outbox(id)
     }
@@ -411,6 +415,14 @@ impl Store for Client {
 
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         match self.call(Write::Answer { entry, answer })? {
+            Reply::Accepted(accepted) => Ok(accepted),
+            other => mismatch(other),
+        }
+    }
+
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
+        let message = message.clone();
+        match self.call(Write::Message { id, message })? {
             Reply::Accepted(accepted) => Ok(accepted),
             other => mismatch(other),
         }
@@ -739,4 +751,131 @@ pub fn sets(data: &Data) -> statur_store::Writes {
     data.iter()
         .map(|(n, v)| (n.clone(), Some(v.clone())))
         .collect()
+}
+
+// ---- A net with an event-based gateway ----
+
+/// An event-based gateway with a message, a timer and an effect (EXEC-006, FIRE-012): `open` (0) takes the start token,
+/// puts a token on the gateway and requests a timer and an effect. Each event takes the gateway token into `done` and
+/// takes back the requests of the others: `pay` (1) consumes a message `paid` and resets the timer, result and failure
+/// places; `late` (2) consumes the timer token and resets the result and failure places, but not the message place, so
+/// that a message may arrive after it and stay; `replied` (3) and `failed` (4) consume the result or the failure and
+/// reset the timer place. `end` (5) takes the done token. A message `paid` writes `amount`.
+pub mod gateway {
+    use super::*;
+    use statur_store::InboxKind;
+
+    pub const START: usize = 0;
+    pub const GATE: usize = 1;
+    pub const TIMER: usize = 2;
+    pub const PAID: usize = 3;
+    pub const RESULT: usize = 4;
+    pub const FAILURE: usize = 5;
+    pub const DONE: usize = 6;
+
+    pub const OPEN: usize = 0;
+    pub const PAY: usize = 1;
+    pub const LATE: usize = 2;
+    pub const REPLIED: usize = 3;
+    pub const FAILED: usize = 4;
+    pub const END: usize = 5;
+
+    /// The duration of the timer of `open`.
+    pub const DURATION: u64 = 50;
+
+    /// The message name of the message place.
+    pub const NAME: &str = "paid";
+
+    pub fn net() -> Net {
+        let row = |places: &[usize]| {
+            let mut w = vec![0; 7];
+            for &p in places {
+                w[p] += 1;
+            }
+            w
+        };
+        let t = |pre: &[usize], post: &[usize], requests: Vec<Request>, withdraw: Vec<usize>| {
+            Transition {
+                pre: row(pre),
+                post: row(post),
+                requests,
+                withdraw,
+            }
+        };
+        Net::new(
+            7,
+            vec![TIMER, PAID, RESULT, FAILURE],
+            vec![
+                t(
+                    &[START],
+                    &[GATE],
+                    vec![
+                        Request::Timer {
+                            place: TIMER,
+                            duration: DURATION,
+                        },
+                        Request::Effect {
+                            result: RESULT,
+                            failure: FAILURE,
+                        },
+                    ],
+                    vec![],
+                ),
+                t(&[GATE, PAID], &[DONE], vec![], vec![TIMER, RESULT, FAILURE]),
+                t(&[GATE, TIMER], &[DONE], vec![], vec![RESULT, FAILURE]),
+                t(&[GATE, RESULT], &[DONE], vec![], vec![TIMER]),
+                t(&[GATE, FAILURE], &[DONE], vec![], vec![TIMER]),
+                t(&[DONE], &[], vec![], vec![]),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The description: the effect `charge` with one attempt and the variable `amount`, which a message writes.
+    pub fn description() -> Description {
+        let mut transitions = vec![TransitionSpec::default(); 6];
+        transitions[OPEN].effects = vec![EffectSpec {
+            handler: "charge".to_string(),
+            attempt_limit: 1,
+            lease_duration: 1000,
+            inputs: names(&["amount"]),
+            results: names(&[]),
+        }];
+        Description {
+            schema: DataSchema::new([
+                ("amount".to_string(), Type::Int),
+                ("note".to_string(), Type::Text),
+            ]),
+            transitions,
+        }
+    }
+
+    /// The process of the gateway with `counts`, its message place of the name `paid`.
+    pub fn process(counts: &[usize]) -> Process {
+        let mut process = Process::from_net("gateway", &net(), counts, description());
+        process.inbox.insert(
+            PAID,
+            InboxKind::Message {
+                name: NAME.to_string(),
+                writes: names(&["amount"]),
+            },
+        );
+        process
+    }
+
+    /// Deploys the gateway with one start token.
+    pub fn deploy<S: Store + ?Sized>(store: &mut S) -> ProcessId {
+        let bundle = Bundle::of(vec![process(&[1, 0, 0, 0, 0, 0, 0])]);
+        store.deploy(&bundle).unwrap().processes[0].id
+    }
+
+    /// The message `paid` with id `id` at `time`, writing `amount`.
+    pub fn paid(id: &str, time: Timestamp, amount: i64) -> Message {
+        Message {
+            name: NAME.to_string(),
+            id: id.to_string(),
+            time,
+            values: data(&[("amount", Value::Int(amount))]),
+        }
+    }
 }

@@ -299,7 +299,9 @@ pub fn inbox_records<S: Store>(store: &mut S, id: u64) -> Vec<(usize, Timestamp,
                 answers,
                 ..
             } => Some((place, time, answers)),
-            statur_store::Record::Fire { .. } | statur_store::Record::Complete => None,
+            statur_store::Record::Fire { .. }
+            | statur_store::Record::Message { .. }
+            | statur_store::Record::Complete => None,
         })
         .collect()
 }

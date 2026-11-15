@@ -3,7 +3,7 @@
 
 use crate::data::{Data, DataError, Value, Writes};
 use crate::deploy::{
-    Bundle, Deployed, Deployment, DeploymentId, ProcessId, ProcessVersion, Source,
+    Bundle, Deployed, Deployment, DeploymentId, InboxKind, ProcessId, ProcessVersion, Source,
 };
 use crate::driver::Description;
 use statur_core::net::{
@@ -43,9 +43,11 @@ pub struct Instance {
     /// The start data (DATA-007): the values the creation wrote. Replay starts from them.
     pub start: Data,
     pub marking: Marking,
-    /// For every token of the marking that was written into an inbox place, in token id order: its id and the outbox
-    /// entry it answers.
+    /// For every token of the marking that answers an outbox entry, in token id order: its id and the entry.
     pub answers: Vec<(Id, OutboxId)>,
+    /// For every token of the marking that a message wrote into its message place, in token id order: its id and the
+    /// message id (STORE-012).
+    pub messages: Vec<(Id, String)>,
     /// The instance data: the value of every variable that has been written (DATA-001).
     pub data: Data,
     /// Whether the instance is complete: its journal ends with the completion record (FIRE-008).
@@ -138,12 +140,14 @@ pub enum EntryState {
     Closed(Outcome),
 }
 
-/// How an outbox entry was closed: by the result or the failure token of an effect, or by the token of a timer.
+/// How an outbox entry was closed: by the result or the failure token of an effect, by the token of a timer, or by a
+/// firing that resets a place the entry answers into (FIRE-012).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Result,
     Failed,
     Fired,
+    Withdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,8 +198,9 @@ pub enum Answer {
 }
 
 /// A journal record: a firing with the writes it made, unset writes included, a token written into an inbox place
-/// together with the outbox entry it answers and the values written with it (DATA-004), or the completion of the
-/// instance (FIRE-008), which is its last record. The values of a failure or a timer token are empty.
+/// together with the outbox entry it answers and the values written with it (DATA-004), an accepted message with its
+/// place, name, id and values (STORE-012, DATA-007), or the completion of the instance (FIRE-008), which is its last
+/// record. The values of a failure or a timer token are empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Fire {
@@ -207,6 +212,13 @@ pub enum Record {
         place: usize,
         time: Timestamp,
         answers: OutboxId,
+        values: Data,
+    },
+    Message {
+        place: usize,
+        time: Timestamp,
+        name: String,
+        message: String,
         values: Data,
     },
     Complete,
@@ -225,27 +237,31 @@ impl Record {
                 transition: *transition,
                 binding: binding.clone(),
             }),
-            Record::Inbox { place, time, .. } => Some(JournalEntry::Inbox {
-                place: *place,
-                time: *time,
-            }),
+            Record::Inbox { place, time, .. } | Record::Message { place, time, .. } => {
+                Some(JournalEntry::Inbox {
+                    place: *place,
+                    time: *time,
+                })
+            }
             Record::Complete => None,
         }
     }
 }
 
 /// Whether an instance with marking `m` of `net` and instance data `data` is complete (FIRE-008, EXEC-007), given
-/// whether it has an open outbox entry: no token, no open entry and no enabled transition. Enabled is meant as EXEC-003
-/// says, with the guards and data functions of `description`; without a token, only a transition without input arcs
-/// can be enabled in the net.
+/// whether it has an open outbox entry: no token outside the message places of `inbox`, no open entry and no enabled
+/// transition. Enabled is meant as EXEC-003 says, with the guards and data functions of `description`.
 pub fn is_complete(
     net: &Net,
     description: &Description,
+    inbox: &BTreeMap<usize, InboxKind>,
     m: &Marking,
     data: &Data,
     open_entry: bool,
 ) -> bool {
-    m.token_slice().is_empty()
+    m.token_slice()
+        .iter()
+        .all(|k| matches!(inbox.get(&k.place), Some(InboxKind::Message { .. })))
         && !open_entry
         && (0..net.transition_count())
             .all(|t| !m.is_enabled(net, t) || crate::exec::evaluate(description, data, t).is_err())
@@ -264,14 +280,26 @@ pub struct FireArgs {
 }
 
 /// A committed firing: the version it produced, what it changed, the outbox entries it created, one per output in
-/// request order, and whether its transaction also completed the instance, with a completion record at `version + 1`
-/// (FIRE-008).
+/// request order, the entries it closed with the outcome `withdrawn` because they answer into a place it resets, in
+/// id order (FIRE-012), and whether its transaction also completed the instance, with a completion record at
+/// `version + 1` (FIRE-008).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Commit {
     pub version: Version,
     pub firing: Firing,
     pub entries: Vec<OutboxEntry>,
+    pub withdrawn: Vec<OutboxId>,
     pub completed: bool,
+}
+
+/// A message from outside for an instance (STORE-012, EXEC-006): its message name, its id, the values it writes
+/// (DATA-007) and the time its token carries, the time of the clock read for its transaction (TIME-003).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub name: String,
+    pub id: String,
+    pub time: Timestamp,
+    pub values: Data,
 }
 
 /// An accepted answer: the version it produced and the token it wrote.
@@ -287,21 +315,22 @@ pub struct Accepted {
 /// stored once and never changed. Every instance names the process version it was created from, and every write on it
 /// uses the net and the description of that version: the net for the net core, the schema to check instance data, and
 /// the guards and data functions to decide completion. Every write is atomic: it takes effect completely or not at
-/// all (STORE-001), and a write that fails changes nothing. The writes are `deploy`, `create`, `fire`, `lease` and
-/// `answer`; only `create`, `fire` and `answer` change instance data (DATA-003). Both stores check the conditions of a
-/// write in the order given here, so that they fail alike.
+/// all (STORE-001), and a write that fails changes nothing. The writes are `deploy`, `create`, `fire`, `lease`,
+/// `answer` and `message`; only `create`, `fire`, `answer` and `message` change instance data (DATA-003). Both stores
+/// check the conditions of a write in the order given here, so that they fail alike.
 ///
-/// A creation or a firing that leaves the instance complete (FIRE-008, EXEC-007: no token, no open outbox entry, no
-/// enabled transition, with the guards of the description) completes it in the same transaction: it appends the
-/// completion record and increments the version once more (STORE-011). A complete instance accepts no write: a firing
-/// fails with `Completed`, and a lease or an answer with `EntryClosed`, since a complete instance has no open entry.
+/// A creation or a firing that leaves the instance complete (FIRE-008, EXEC-007: no token outside its message places,
+/// no open outbox entry, no enabled transition, with the guards of the description) completes it in the same
+/// transaction: it appends the completion record and increments the version once more (STORE-011). A complete instance
+/// accepts no write: a firing and a message fail with `Completed`, and a lease or an answer with `EntryClosed`, since a
+/// complete instance has no open entry.
 ///
 /// The check of instance data (DATA-002) goes through the written values in name order: for each, the name is
 /// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`), lies in the declared domain
 /// (`OutOfDomain`) and is at most the limit of a value (`TooLarge`); an unset write checks only the name. Then, if
 /// anything is written, the sum of the sizes of the instance's values after the write is at most the limit of an
 /// instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is a result variable of the
-/// request (`NotResult`).
+/// request (`NotResult`), and a message that the name is one its message name writes (`NotMessage`, DATA-007).
 pub trait Store {
     /// Stores the deployment of `bundle` in one transaction (STORE-013, TRANS-002): every process of the bundle becomes
     /// a new process version, numbered one above the highest version of its name so far (from 1), with the next
@@ -351,7 +380,9 @@ pub trait Store {
     /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit,
     /// lease duration and result variables of its spec and the copy of its input variables after the writes
     /// (FIRE-010); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
-    /// version `version + 1`. If the instance is complete then, the same transaction completes it: the completion
+    /// version `version + 1`. The tokens of the places that the transition resets are gone (NET-010), and every outbox
+    /// entry of the instance that was open before and answers into one of them is closed with the outcome `withdrawn`
+    /// (FIRE-002, FIRE-012). If the instance is complete then, the same transaction completes it: the completion
     /// record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008, STORE-011).
     ///
     /// The writes and effect specs are the caller's: the store checks the writes against the schema, but it does not
@@ -393,6 +424,19 @@ pub trait Store {
     /// `IdsExhausted` if the token needs an id above `Id::MAX`; `OutOfRange` if the new id or the new version is above
     /// `MAX_STORED`; `Data` if the values of a result fail the check (FIRE-011, DATA-002).
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError>;
+
+    /// Accepts `message` for instance `id` (STORE-012, EXEC-006, DATA-007): writes a token with the time of the
+    /// message into the message place of its name, writes its values into the instance data, appends the journal
+    /// record with the place, name, id and values (DATA-004) and increments the version current in this transaction
+    /// (STORE-003), all in one transaction. The id stays recorded in the journal, so a message with the same id is
+    /// never accepted twice by the instance, whatever its name. A message never completes an instance (FIRE-008).
+    ///
+    /// Fails, in this order: `OutOfRange` if the time is above `MAX_STORED`; `NoInstance`; `Completed`; `Duplicate`
+    /// if the instance has accepted a message with this id; `NoMessagePlace` if its process version has no message
+    /// place for the name; `MessageWaiting` if that place holds a token; `IdsExhausted` if the token needs an id above
+    /// `Id::MAX`; `OutOfRange` if the new id or the new version is above `MAX_STORED`; `Data` if the values fail the
+    /// check (DATA-002, DATA-007).
+    fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError>;
 
     /// The outbox entries of instance `id`, open and closed, in id order.
     fn outbox(&mut self, id: InstanceId) -> Result<Vec<OutboxEntry>, StoreError>;
@@ -450,6 +494,12 @@ pub enum StoreError {
     NoAttempt(OutboxId),
     /// A lease beyond the attempt limit, or a failure before the last attempt. CONC-008
     AttemptLimit(OutboxId),
+    /// The instance has accepted a message with this id already. STORE-012
+    Duplicate(String),
+    /// The process version of the instance has no message place for this message name. STORE-012
+    NoMessagePlace(String),
+    /// A message of this name waits in its message place, not consumed yet. STORE-012, EXEC-006
+    MessageWaiting(String),
     /// The stored data violate an invariant of the store.
     Corrupt(String),
     /// An effective pragma differs from the profile, so the store refuses to start. STORE-006
@@ -504,6 +554,9 @@ impl fmt::Display for StoreError {
                 f,
                 "outbox entry {e}: a lease beyond the attempt limit or a failure before it"
             ),
+            StoreError::Duplicate(m) => write!(f, "message {m:?} has been accepted already"),
+            StoreError::NoMessagePlace(n) => write!(f, "no message place for the name {n:?}"),
+            StoreError::MessageWaiting(n) => write!(f, "a message {n:?} waits already"),
             StoreError::Corrupt(what) => write!(f, "corrupt store: {what}"),
             StoreError::Profile {
                 pragma,

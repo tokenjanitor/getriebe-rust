@@ -120,6 +120,6 @@ pub fn may_fire(net: &Net, description: &Description, instance: &Instance) -> bo
 pub fn last_fired(journal: &[Record]) -> Option<usize> {
     journal.iter().rev().find_map(|r| match r {
         Record::Fire { transition, .. } => Some(*transition),
-        Record::Inbox { .. } | Record::Complete => None,
+        Record::Inbox { .. } | Record::Message { .. } | Record::Complete => None,
     })
 }
