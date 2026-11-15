@@ -112,12 +112,6 @@ impl Builder<'_> {
         joins
     }
 
-    fn counter(&mut self, sc: &Scope, n: &Node, role: &str, capacity: usize) -> usize {
-        let place = self.node_place(sc, n, role, None);
-        self.places[place].capacity = capacity;
-        place
-    }
-
     /// The transitions of the partial join `n` with counters `c` (TRANS-031): in the block of an `and` split an
     /// arrival `q.<source>` per incoming edge in `ins`, then the join `q`, which produces on every place of `outs`, and
     /// the drops of late arrivals. Behind a multi-instance node `ins` is not read: the edge from the node has no place

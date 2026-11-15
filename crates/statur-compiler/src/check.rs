@@ -1,8 +1,8 @@
 //! The checks on the process graph of a bundle: data declarations, attributes, events, edges, gateways, types of the
 //! conditions (LANG-002), exhaustiveness over control data (LANG-005), the approximation of LANG-012, calls between
 //! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`), partial
-//! joins (LANG-020, in `partial_join`) and the constructs of later milestones (LANG-011). Every check reads only the
-//! graph, never the text.
+//! joins (LANG-020, in `partial_join`), inclusive blocks (LANG-021, in `inclusive`) and the constructs of later
+//! milestones (LANG-011). Every check reads only the graph, never the text.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +14,7 @@ use crate::graph::{
 use crate::parse::is_id;
 
 mod boundary;
+pub(crate) mod inclusive;
 mod messages;
 pub(crate) mod partial_join;
 
@@ -168,6 +169,7 @@ pub fn check(processes: &[Process], complete: bool) -> Vec<Diagnostic> {
         ck.process(p);
     }
     ck.calls(processes, complete);
+    ck.inclusive(processes);
     ck.between_instances(processes, complete);
     ck.diagnostics
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
@@ -474,7 +476,6 @@ impl<'a> Checker<'a> {
     /// Kind, event and attributes of one node.
     fn node(&mut self, p: &Process, n: &Node, in_event_sub: bool, owner_of: &HashMap<&str, usize>) {
         let later = match n.kind {
-            Kind::Or => Some("The inclusive gateway (`or`)"),
             Kind::Throw => Some("The throw event"),
             Kind::EventSubprocess => Some("The event sub-process"),
             _ => None,
@@ -724,12 +725,11 @@ impl<'a> Checker<'a> {
         for e in outs.iter().filter(|e| e.cond != Cond::Always) {
             if !splits {
                 let message = format!(
-                    "Edge {} has a condition or is a default, but `{}` is no `xor` gateway.",
+                    "Edge {} has a condition or is a default, but `{}` is no `xor` or `or` gateway.",
                     edge(e),
                     n.id
                 );
-                let hint =
-                    "Conditions and defaults belong to the outgoing edges of an `xor` gateway.";
+                let hint = "Conditions and defaults belong to the outgoing edges of an `xor` or `or` gateway.";
                 self.report(p, e.line, Code::EdgeCond, message, hint);
                 well_formed = false;
             }
@@ -794,7 +794,12 @@ impl<'a> Checker<'a> {
             })
             .collect();
         let has_default = outs.iter().any(|e| e.cond == Cond::Default);
-        if n.kind == Kind::Xor && well_formed && typed && !conditions.is_empty() && !has_default {
+        if matches!(n.kind, Kind::Xor | Kind::Or)
+            && well_formed
+            && typed
+            && !conditions.is_empty()
+            && !has_default
+        {
             self.exhaustive(p, n, &conditions);
         }
         if n.kind == Kind::EventGw {
