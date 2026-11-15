@@ -14,6 +14,7 @@ use statur_store::{
     Message, OutboxEntry, OutboxId, Process, ProcessId, ProcessVersion, Reader, Record, Reply,
     Source, Store, StoreError, StoreHandle, Type, Value, Write,
 };
+use statur_store::{Aliases, own_names};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -589,8 +590,8 @@ pub fn effects_description() -> Description {
                     handler: "work".to_string(),
                     attempt_limit: ATTEMPT_LIMIT,
                     lease_duration: 1000,
-                    inputs: names(&["count", "note", "request"]),
-                    results: names(&["ok", "reply"]),
+                    inputs: own_names(["count", "note", "request"]),
+                    results: own_names(["ok", "reply"]),
                 }],
                 data: vec![
                     Assignment::set("count", expr::int(1)),
@@ -838,8 +839,8 @@ pub mod gateway {
             handler: "charge".to_string(),
             attempt_limit: 1,
             lease_duration: 1000,
-            inputs: names(&["amount"]),
-            results: names(&[]),
+            inputs: own_names(["amount"]),
+            results: Aliases::new(),
         }];
         Description {
             schema: DataSchema::new([

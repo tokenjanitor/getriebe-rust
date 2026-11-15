@@ -237,6 +237,11 @@ impl<'a> Explorer<'a> {
                 "the inbox kinds are not those of the inbox places".to_string(),
             ));
         }
+        if process.capacities.len() != places || process.capacities.contains(&0) {
+            return Err(CheckError::Description(
+                "the capacities are not one number of at least 1 per place".to_string(),
+            ));
+        }
         // Two requests that share an inbox place would not be told apart by the abstract state.
         let mut answers = vec![0usize; places];
         for request in process.net.transitions.iter().flat_map(|t| &t.requests) {
@@ -400,10 +405,10 @@ impl<'a> Explorer<'a> {
         key
     }
 
-    /// The most tokens place `p` holds (EXEC-010): one. The description does not carry capacities yet; where it does,
-    /// a counter of a join gets the number of its branches here. A message place is exempt (EXEC-006).
+    /// The most tokens place `p` may hold (EXEC-010): its capacity in the description, 1 unless the translation gives
+    /// it more (TRANS-032). A message place is exempt (EXEC-006).
     fn capacity(&self, p: usize) -> Option<usize> {
-        (!self.message_places[p]).then_some(1)
+        (!self.message_places[p]).then(|| self.process.capacities[p])
     }
 
     /// The first place that holds more tokens than its capacity, with its token count (SOUND-006).
@@ -551,11 +556,17 @@ impl<'a> Explorer<'a> {
                     vec![(StepKind::Expire, Reply::Timer, Vec::new())],
                 ),
                 Kind::Effect(e) => {
-                    let names: Vec<&str> = e
+                    // The environment chooses values of the result variables; the reply carries each under the
+                    // alias of its variable (DATA-009).
+                    let aliases: BTreeMap<&str, &str> = e
                         .results
                         .iter()
-                        .filter(|n| self.controls.iter().any(|c| &c.name == *n))
-                        .map(String::as_str)
+                        .map(|(a, v)| (v.as_str(), a.as_str()))
+                        .collect();
+                    let names: Vec<&str> = aliases
+                        .keys()
+                        .copied()
+                        .filter(|n| self.controls.iter().any(|c| c.name == *n))
                         .collect();
                     let targets: Vec<(&str, Choice)> = names
                         .into_iter()
@@ -567,7 +578,12 @@ impl<'a> Explorer<'a> {
                         .map(|(writes, chosen)| {
                             let values: Data = writes
                                 .into_iter()
-                                .filter_map(|(n, v)| v.map(|v| (n, v)))
+                                .filter_map(|(n, v)| {
+                                    let alias = aliases
+                                        .get(n.as_str())
+                                        .map_or(n.clone(), |a| a.to_string());
+                                    v.map(|v| (alias, v))
+                                })
                                 .collect();
                             let reply = Reply::Result {
                                 time: s.start,

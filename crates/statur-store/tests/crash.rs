@@ -28,6 +28,7 @@ use common::{
     Client, Gate, Phase, Rng, Scratch, effects_description, ending_effects_net, gateway, step,
 };
 use statur_core::net::{Net, Request, Transition};
+use statur_store::Aliases;
 use statur_store::driver::{self, Description, TransitionSpec};
 use statur_store::expr::{self, Assignment};
 use statur_store::{
@@ -845,8 +846,9 @@ fn bundle(k: u64) -> Bundle {
                 handler: format!("{name}-{k}"),
                 attempt_limit: 1 + (k % 4) as u32,
                 lease_duration: 500 + k,
-                inputs: common::names(&["count", "note"]),
-                results: common::names(&["blob", "state"]),
+                // DATA-009: aliases other than the names, so that the round trip covers them.
+                inputs: aliases(&[("count", "n"), ("note", "note")]),
+                results: aliases(&[("blob", "b"), ("state", "state")]),
             }];
             specs[n - 1].data.push(Assignment::unset("blob"));
             let description = Description {
@@ -864,6 +866,12 @@ fn bundle(k: u64) -> Bundle {
                 },
             );
             process.source = "main.statur".to_string();
+            // EXEC-010: capacities above 1 on the ordinary places, which the round trip must keep.
+            for (p, c) in process.capacities.iter_mut().enumerate() {
+                if p != message && p % 3 == 1 {
+                    *c = 2 + (k as usize + p) % 15;
+                }
+            }
             for (j, o) in process
                 .places
                 .iter_mut()
@@ -1006,7 +1014,8 @@ fn crash_deploy(test: &str, kills: usize, must_cover: bool) {
 
 // STORE-013, TRANS-002, STORE-001, STORE-002: after a SIGKILL at a random point of a series of deployments, every
 // acknowledged deployment is there, and a deployment in flight is there completely or not at all: all process versions
-// of its bundle with their nets, descriptions, names and sources, or none of them. A short run inside the gates.
+// of its bundle with their nets, descriptions (with capacities and aliases, EXEC-010, DATA-009), names and sources, or
+// none of them. A short run inside the gates.
 #[test]
 fn a_deployment_is_stored_completely_or_not_at_all_after_kills() {
     crash_deploy(
@@ -1025,4 +1034,12 @@ fn a_deployment_is_stored_completely_or_not_at_all_after_many_kills() {
         60,
         true,
     );
+}
+
+/// Variables with their aliases (DATA-009).
+fn aliases(pairs: &[(&str, &str)]) -> Aliases {
+    pairs
+        .iter()
+        .map(|(v, a)| (v.to_string(), a.to_string()))
+        .collect()
 }

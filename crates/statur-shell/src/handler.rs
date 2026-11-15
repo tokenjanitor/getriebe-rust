@@ -50,7 +50,7 @@ impl Reply {
         (self.send)(self.entry, self.attempt, report);
     }
 
-    /// Reports the result values (FIRE-011).
+    /// Reports the result values, each under the alias of its result variable (FIRE-011, DATA-009).
     pub fn result(&self, values: Data) {
         self.report(Report::Result(values));
     }

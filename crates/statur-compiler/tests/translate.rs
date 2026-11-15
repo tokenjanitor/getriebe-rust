@@ -11,7 +11,7 @@ use common::{Reply, Run, bundle, codes, data, done, tokens};
 use statur_compiler::{Code, DEFAULT_ATTEMPTS, DEFAULT_LEASE, Source, compile, parse, translate};
 use statur_store::deploy::InboxKind;
 use statur_store::driver;
-use statur_store::{Data, Effect, EntryKind, ModelStore, Record, Store, Value};
+use statur_store::{Data, Effect, EntryKind, ModelStore, Record, Store, Value, own_names};
 
 // TRANS-008, TRANS-009
 #[test]
@@ -58,8 +58,9 @@ fn effects_take_their_settings_from_the_task_the_process_and_the_defaults() {
     };
     let a = spec(0, "billing.charge");
     assert_eq!((a.attempt_limit, a.lease_duration), (5, 120_000));
-    assert_eq!(a.inputs, BTreeSet::from(["x".to_string()]));
-    assert_eq!(a.results, BTreeSet::from(["y".to_string()]));
+    // DATA-009: outside a multi-instance copy, the alias is the name of the variable.
+    assert_eq!(a.inputs, own_names(["x"]));
+    assert_eq!(a.results, own_names(["y"]));
     let b = spec(0, "b");
     assert_eq!((b.attempt_limit, b.lease_duration), (4, 5_000));
     assert!(b.inputs.is_empty() && b.results.is_empty());
@@ -487,7 +488,7 @@ fn a_call_activity_copies_its_data_in_and_out() {
     let i = run.run(|e| {
         if e.handler == "write" {
             inputs = Some(e.inputs.clone());
-            assert_eq!(e.results, BTreeSet::from(["invoice.invoice".to_string()]));
+            assert_eq!(e.results, own_names(["invoice.invoice"]));
             Reply::Result(data(&[(
                 "invoice.invoice",
                 Value::Bytes(b"invoice 1".to_vec()),

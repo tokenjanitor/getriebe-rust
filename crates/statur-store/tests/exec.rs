@@ -9,6 +9,7 @@ use statur_core::net::{Binding, Net, Request, Transition};
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::exec::{self, Change, Inbox, Kind, Refusal, Reply, State, Step};
 use statur_store::expr::{self, Assignment, EvalError};
+use statur_store::own_names;
 use statur_store::{
     Data, DataError, DataSchema, EffectSpec, EntryState, Message, OutboxId, Outcome, Type, Value,
     Variable,
@@ -113,8 +114,8 @@ fn task_description() -> Description {
             handler: "work".to_string(),
             attempt_limit: 3,
             lease_duration: 60_000,
-            inputs: names(&["input", "level"]),
-            results: names(&["answer"]),
+            inputs: own_names(["input", "level"]),
+            results: own_names(["answer"]),
         }],
         guard: Some(expr::lt(expr::var("level"), expr::int(2))),
         data: vec![
@@ -301,7 +302,7 @@ fn a_firing_applies_the_net_core_the_data_function_and_the_requests() {
     // The inputs after the writes: `input` was copied, `level` raised.
     assert_eq!(e.inputs["input"], Some(Value::Text("n".into())));
     assert_eq!(e.inputs["level"], Some(Value::Int(1)));
-    assert_eq!(e.results, names(&["answer"]));
+    assert_eq!(e.results, own_names(["answer"]));
     assert_eq!(
         s.entries[&timer].kind,
         Kind::Timer {

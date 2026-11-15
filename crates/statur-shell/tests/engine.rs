@@ -657,6 +657,48 @@ fn effects_run_through_their_handlers() {
     );
 }
 
+// DATA-009, FIRE-010, FIRE-011: the handler sees the inputs under their aliases, not under the names of the variables,
+// and answers under the aliases of the results; the result lands in the variable behind its alias.
+#[test]
+fn a_handler_sees_the_aliases_of_its_variables() {
+    let scratch = Scratch::new("aliases");
+    let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
+    let reader = store.reader().unwrap();
+    let mut description = effect_description(1, 1000);
+    let spec = &mut description.transitions[0].effects[0];
+    spec.inputs = [("order".to_string(), "item".to_string())].into();
+    spec.results = [("receipt".to_string(), "slip".to_string())].into();
+    let fake = Fake::new(|call| {
+        assert_eq!(
+            call.inputs,
+            [("item".to_string(), Some(Value::Text("o-1".into())))].into()
+        );
+        Behaviour::Result([("slip".to_string(), Value::Text("paid".into()))].into())
+    });
+    let clock = TestClock::new(0);
+    let (engine, notices) = start_with(
+        store,
+        reader,
+        waiting(),
+        description,
+        config(1, 8),
+        Handlers::new().with("work", fake.clone()),
+        &clock,
+    );
+    let id = engine.create(&waiting_counts()).unwrap();
+    let mut seen = Vec::new();
+    wait_until(&notices, &mut seen, |seen| completed(seen).len() == 1);
+    engine.wait_idle().unwrap();
+    let mut store = engine.stop().store;
+    let instance = driver::check(&mut store, id).unwrap();
+    assert_eq!(
+        instance.data.get("receipt"),
+        Some(&Value::Text("paid".into()))
+    );
+    assert_eq!(instance.data.get("slip"), None);
+    assert_eq!(fake.calls().len(), 1);
+}
+
 // CONC-008, FIRE-007, TIME-001 (zombie worker): a hanging attempt is re-issued once the injected clock passes its
 // lease, with the same effect id and inputs; the late report of the hanging attempt is dropped, the next one accepted.
 #[test]

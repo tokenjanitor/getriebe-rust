@@ -164,7 +164,7 @@ fn approval_description() -> Description {
                     attempt_limit: 1,
                     lease_duration: 1000,
                     inputs: Default::default(),
-                    results: ["approved".to_string()].into(),
+                    results: statur_store::own_names(["approved"]),
                 }],
                 ..TransitionSpec::default()
             },

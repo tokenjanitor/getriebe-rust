@@ -1,6 +1,8 @@
 //! Deployments (STORE-013, TRANS-001, TRANS-002): a bundle is stored as a whole and reads back as it was deployed,
 //! every process gets a new version of its name, instances run on the net and the description of their version, start
-//! with checked start data, and the consistency check uses the stored description. Each test runs against both stores.
+//! with checked start data, and the consistency check uses the stored description. The description keeps the capacity
+//! of every place (EXEC-010) and the alias of every variable of an effect request (DATA-009). Each test runs against
+//! both stores.
 
 mod common;
 
@@ -100,14 +102,15 @@ fn order_schema() -> DataSchema {
 fn order(version: u64) -> Process {
     let net = order_net(version);
     let mut transitions = vec![
-        // `request` needs an amount below 500 and marks the order new; its effect sees the amount.
+        // `request` needs an amount below 500 and marks the order new; its effect sees the amount as `sum`, the note
+        // under its own name, and answers `approved` as `ok` (DATA-009).
         TransitionSpec {
             effects: vec![EffectSpec {
                 handler: "check".to_string(),
                 attempt_limit: 3,
                 lease_duration: 60_000,
-                inputs: names(&["amount"]),
-                results: names(&["approved"]),
+                inputs: aliases(&[("amount", "sum"), ("note", "note")]),
+                results: aliases(&[("approved", "ok")]),
             }],
             guard: Some(expr::lt(expr::var("amount"), expr::int(500))),
             data: vec![
@@ -141,6 +144,8 @@ fn order(version: u64) -> Process {
     counts[START] = 1;
     let mut process = Process::from_net("order", &net, &counts, description);
     process.source = "order.statur".to_string();
+    // EXEC-010: a place with a capacity above 1, as a counter of a join has.
+    process.capacities[DONE] = 3;
     process.inbox.insert(
         REMINDER,
         InboxKind::Message {
@@ -354,6 +359,36 @@ fn a_bundle_that_does_not_validate_stores_nothing() {
         add("unsorted inbox places", &|b| {
             b.processes[0].net.inbox.reverse()
         });
+        // EXEC-010
+        add("capacities", &|b| {
+            b.processes[0].capacities.pop();
+        });
+        add("capacity 0", &|b| b.processes[0].capacities[BUSY] = 0);
+        add("a message place with capacity 2", &|b| {
+            b.processes[0].capacities[REMINDER] = 2
+        });
+        add("a capacity above the range", &|b| {
+            b.processes[0].capacities[BUSY] = usize::MAX
+        });
+        // DATA-009
+        add("an empty alias", &|b| {
+            effect(b).inputs.insert("amount".to_string(), String::new());
+        });
+        add("two inputs under one alias", &|b| {
+            effect(b)
+                .inputs
+                .insert("note".to_string(), "sum".to_string());
+        });
+        add("an input and a result under one alias", &|b| {
+            effect(b)
+                .results
+                .insert("approved".to_string(), "sum".to_string());
+        });
+        add("a variable with two aliases", &|b| {
+            effect(b)
+                .results
+                .insert("amount".to_string(), "amount".to_string());
+        });
         cases
     };
     for (what, b) in &broken {
@@ -399,7 +434,7 @@ fn run<S: Store + ?Sized>(store: &mut S, id: u64, approved: bool) -> Vec<usize> 
                         statur_store::Answer::Result {
                             attempt: 1,
                             time: 20,
-                            values: data(&[("approved", Value::Bool(approved))]),
+                            values: data(&[("ok", Value::Bool(approved))]),
                         },
                     )
                     .unwrap();
@@ -588,4 +623,73 @@ fn the_check_uses_the_stored_description() {
         // The other version of the deployment is untouched.
         assert_eq!(store.process(2).unwrap().process, audit());
     }
+}
+
+/// Variables with their aliases (DATA-009).
+fn aliases(pairs: &[(&str, &str)]) -> statur_store::Aliases {
+    pairs
+        .iter()
+        .map(|(v, a)| (v.to_string(), a.to_string()))
+        .collect()
+}
+
+// DATA-009, FIRE-010, FIRE-011: the entry hands the inputs out under their aliases, a result under an alias is written
+// into the variable behind it and kept so in the journal, and a result under the name of the variable is no result.
+#[test]
+fn an_effect_sees_its_variables_under_their_aliases() {
+    both("aliases", |store| {
+        let d = store.deploy(&bundle(1)).unwrap();
+        let start = data(&[
+            ("amount", Value::Int(120)),
+            ("note", Value::Text("n".into())),
+        ]);
+        let id = store.create(d.processes[0].id, 0, &start).unwrap();
+        driver::fire_next(store, id).unwrap().unwrap();
+        let entry = store
+            .open_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| matches!(e.kind, statur_store::EntryKind::Effect(_)))
+            .unwrap();
+        let statur_store::EntryKind::Effect(effect) = &entry.kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            effect.inputs,
+            [
+                ("note".to_string(), None),
+                ("sum".to_string(), Some(Value::Int(120)))
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(effect.results, aliases(&[("ok", "approved")]));
+        store.lease(entry.id, 0, 10).unwrap();
+        let answer = |values: Data| statur_store::Answer::Result {
+            attempt: 1,
+            time: 20,
+            values,
+        };
+        assert!(matches!(
+            store.answer(entry.id, answer(data(&[("approved", Value::Bool(true))]))),
+            Err(StoreError::Data(DataError::NotResult(n))) if n == "approved"
+        ));
+        store
+            .answer(entry.id, answer(data(&[("ok", Value::Bool(true))])))
+            .unwrap();
+        assert_eq!(
+            store.load(id).unwrap().data.get("approved"),
+            Some(&Value::Bool(true))
+        );
+        let journal = store.journal(id).unwrap();
+        assert!(journal.iter().any(|r| matches!(r,
+            statur_store::Record::Inbox { values, .. } if *values == data(&[("approved", Value::Bool(true))])
+        )));
+        driver::check(store, id).unwrap();
+    });
+}
+
+/// The effect spec of `request` in the process `order` of `b`.
+fn effect(b: &mut Bundle) -> &mut EffectSpec {
+    &mut b.processes[0].description.transitions[0].effects[0]
 }

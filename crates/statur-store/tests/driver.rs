@@ -5,11 +5,12 @@ mod common;
 
 use common::{
     ATTEMPT_LIMIT, DONE, FAILURE, RESULT, Scratch, TIMER, TIMER_DURATION, data,
-    effects_description, effects_net, effects_schema, names, result_values, sets, step,
+    effects_description, effects_net, effects_schema, result_values, sets, step,
 };
 use statur_core::example;
 use statur_core::net::Binding;
 use statur_store::driver::{self, Description, TransitionSpec};
+use statur_store::{Aliases, own_names};
 use statur_store::{
     Answer, Data, DataError, DataSchema, EffectSpec, EntryKind, EntryState, FireArgs, Limits,
     ModelStore, OutboxId, Outcome, Profile, Record, SqliteStore, Store, StoreError, Type, Value,
@@ -523,8 +524,8 @@ fn a_firing_checks_in_the_promised_order() {
             handler: "work".to_string(),
             attempt_limit,
             lease_duration,
-            inputs: names(&[input]),
-            results: names(&["reply"]),
+            inputs: own_names([input]),
+            results: own_names(["reply"]),
         };
         let bad = data(&[("count", Value::Text("not an int".to_string()))]);
         let fire = |version, effects, writes: &Data| FireArgs {
@@ -601,7 +602,7 @@ fn a_firing_writes_instance_data_and_copies_the_inputs() {
     }
     let inputs = |store: &mut SqliteStore| match &store.outbox(id).unwrap()[0].kind {
         EntryKind::Effect(e) => {
-            assert_eq!(e.results, names(&["ok", "reply"]));
+            assert_eq!(e.results, own_names(["ok", "reply"]));
             e.inputs.clone()
         }
         other => panic!("expected an effect, got {other:?}"),
@@ -665,8 +666,8 @@ fn values_come_back_as_written() {
         handler: "work".to_string(),
         attempt_limit: 1,
         lease_duration: 5,
-        inputs: schema.variables.keys().cloned().collect(),
-        results: names(&[]),
+        inputs: own_names(schema.variables.keys()),
+        results: Aliases::new(),
     };
     let description = Description {
         schema: schema.clone(),
@@ -950,7 +951,12 @@ fn check_reports_instance_data_that_do_not_fit_the_journal() {
         "UPDATE outbox_variable SET type = 'int', value = 1 WHERE name = 'note'",
         "DELETE FROM outbox_variable WHERE role = 'result' AND name = 'ok'",
         "DELETE FROM outbox_variable WHERE role = 'input' AND name = 'count'",
-        "INSERT INTO outbox_variable (instance, position, idx, role, name) VALUES (1, 1, 0, 'result', 'count')",
+        "INSERT INTO outbox_variable (instance, position, idx, role, name, variable)
+         VALUES (1, 1, 0, 'result', 'count', 'count')",
+        // DATA-009: an entry whose alias or variable differs from the spec.
+        "UPDATE outbox_variable SET name = 'reply2' WHERE role = 'result' AND name = 'reply'",
+        "UPDATE outbox_variable SET variable = 'count' WHERE role = 'result' AND name = 'ok'",
+        "UPDATE outbox_variable SET name = 'n' WHERE role = 'input' AND name = 'count'",
         "UPDATE outbox SET handler = 'other' WHERE idx = 0",
         "INSERT INTO journal_value (instance, seq, name, type, value) VALUES (1, 3, 'note', 'text', 'x');
          INSERT INTO variable (instance, name, type, value) VALUES (1, 'note', 'text', 'x')",

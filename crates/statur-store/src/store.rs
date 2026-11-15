@@ -10,7 +10,7 @@ use statur_core::net::{
     Binding, FireError, Firing, Id, InboxError, JournalEntry, Marking, MarkingError, Net,
     Timestamp, Token,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -111,19 +111,45 @@ pub(crate) fn canonical<T: FromStr>(text: &str) -> Option<T> {
     if ok { text.parse().ok() } else { None }
 }
 
+/// Variables of an effect request with their aliases (DATA-009): per variable the name under which the handler sees it.
+pub type Aliases = BTreeMap<String, String>;
+
+/// The aliases of variables that the handler sees under their own names, as outside a multi-instance copy (DATA-009).
+pub fn own_names<S: AsRef<str>>(variables: impl IntoIterator<Item = S>) -> Aliases {
+    variables
+        .into_iter()
+        .map(|v| (v.as_ref().to_string(), v.as_ref().to_string()))
+        .collect()
+}
+
 /// What the shell adds to an effect request of the net core when it fires a transition: the handler that carries the
 /// effect out, the attempt limit and the lease duration in milliseconds (CONC-008), the variables whose values the
-/// effect receives (FIRE-010) and the variables its result may write (FIRE-011). The outbox entry keeps them.
+/// effect receives (FIRE-010) and the variables its result may write (FIRE-011), each with its alias (DATA-009). The
+/// outbox entry keeps them, under the aliases.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectSpec {
     pub handler: String,
     /// At least 1.
     pub attempt_limit: Attempt,
     pub lease_duration: u64,
-    /// The input variables; the schema declares them.
-    pub inputs: BTreeSet<String>,
-    /// The result variables; the schema declares them.
-    pub results: BTreeSet<String>,
+    /// The input variables with their aliases; the schema declares them.
+    pub inputs: Aliases,
+    /// The result variables with their aliases; the schema declares them.
+    pub results: Aliases,
+}
+
+impl EffectSpec {
+    /// Whether the aliases are well formed (DATA-009): none is empty, a variable that is both input and result has one
+    /// alias, and no two variables of the request share an alias.
+    pub fn aliases_valid(&self) -> bool {
+        let mut by_variable: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut by_alias: BTreeMap<&str, &str> = BTreeMap::new();
+        self.inputs.iter().chain(&self.results).all(|(v, a)| {
+            !a.is_empty()
+                && *by_variable.entry(v).or_insert(a) == a.as_str()
+                && *by_alias.entry(a).or_insert(v) == v.as_str()
+        })
+    }
 }
 
 /// An outbox entry (FIRE-009).
@@ -175,17 +201,33 @@ pub struct Effect {
     /// The expiry of the lease of the current attempt; `None` exactly when `attempt` is 0.
     pub expiry: Option<Timestamp>,
     /// The copy of the input variables, taken after the writes of the firing that created the entry: per input
-    /// variable its value, or `None` if it was unset (FIRE-010). Every attempt receives these inputs.
+    /// variable, under its alias, its value, or `None` if it was unset (FIRE-010, DATA-009). Every attempt receives
+    /// these inputs.
     pub inputs: BTreeMap<String, Option<Value>>,
-    /// The names of the result variables (FIRE-011).
-    pub results: BTreeSet<String>,
+    /// The result variables by their aliases: per alias the variable that a result under it writes (FIRE-011,
+    /// DATA-009).
+    pub results: BTreeMap<String, String>,
+}
+
+impl Effect {
+    /// The writes of a result with `values` under aliases: each value written into the variable behind its alias, or
+    /// `NotResult` with the first name that is no alias of a result variable (DATA-009, FIRE-011).
+    pub fn result_writes(&self, values: &Data) -> Result<Writes, DataError> {
+        values
+            .iter()
+            .map(|(alias, v)| match self.results.get(alias) {
+                Some(variable) => Ok((variable.clone(), Some(v.clone()))),
+                None => Err(DataError::NotResult(alias.clone())),
+            })
+            .collect()
+    }
 }
 
 /// A token that answers an outbox entry (STORE-010).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// The result of attempt `attempt` of an effect, written at `time` (TIME-003), with the values it writes into
-    /// result variables of the request (FIRE-011).
+    /// result variables of the request, each under the alias of its variable (FIRE-011, DATA-009).
     Result {
         attempt: Attempt,
         time: Timestamp,
@@ -329,8 +371,10 @@ pub struct Accepted {
 /// declared by the schema (`Undeclared`), the value has the declared type (`WrongType`), lies in the declared domain
 /// (`OutOfDomain`) and is at most the limit of a value (`TooLarge`); an unset write checks only the name. Then, if
 /// anything is written, the sum of the sizes of the instance's values after the write is at most the limit of an
-/// instance (`InstanceTooLarge`). An effect result checks first, per value, that the name is a result variable of the
-/// request (`NotResult`), and a message that the name is one its message name writes (`NotMessage`, DATA-007).
+/// instance (`InstanceTooLarge`). An effect result first maps its values, in alias order, from their aliases to the
+/// variables behind them and fails with `NotResult` at the first name that is no alias of a result variable of the
+/// request (DATA-009); the check then goes through the variables. A message checks per value that the name is one its
+/// message name writes (`NotMessage`, DATA-007).
 pub trait Store {
     /// Stores the deployment of `bundle` in one transaction (STORE-013, TRANS-002): every process of the bundle becomes
     /// a new process version, numbered one above the highest version of its name so far (from 1), with the next
@@ -378,8 +422,8 @@ pub trait Store {
     /// stored, the written variables hold the values of `fire.writes`, the variables of its unset writes are unset,
     /// and the other variables keep theirs, one outbox entry per request is stored with the id
     /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit,
-    /// lease duration and result variables of its spec and the copy of its input variables after the writes
-    /// (FIRE-010); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
+    /// lease duration and result variables of its spec, by their aliases, and the copy of its input variables after
+    /// the writes, under their aliases (FIRE-010, DATA-009); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
     /// version `version + 1`. The tokens of the places that the transition resets are gone (NET-010), and every outbox
     /// entry of the instance that was open before and answers into one of them is closed with the outcome `withdrawn`
     /// (FIRE-002, FIRE-012). If the instance is complete then, the same transaction completes it: the completion
@@ -390,8 +434,8 @@ pub trait Store {
     ///
     /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
-    /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, or a spec names a
-    /// variable that the schema does not declare; `OutOfRange` if a deadline, a lease duration or the new version is
+    /// `fire.effects` does not have one spec per effect request, a spec has attempt limit 0, a spec names a
+    /// variable that the schema does not declare, or its aliases are not well formed (`EffectSpec::aliases_valid`); `OutOfRange` if a deadline, a lease duration or the new version is
     /// above `MAX_STORED`; `Data` if the writes fail the check (DATA-002); `OutOfRange` if the version of the
     /// completion is above `MAX_STORED`.
     fn fire(&mut self, id: InstanceId, fire: &FireArgs) -> Result<Commit, StoreError>;
@@ -412,8 +456,9 @@ pub trait Store {
     ) -> Result<OutboxEntry, StoreError>;
 
     /// Accepts the token `answer` for outbox entry `entry` (STORE-010, FIRE-007): writes the token into the result
-    /// place, the failure place or the timer's place, writes the values of a result into the instance data
-    /// (FIRE-011), appends the journal record with those values (DATA-004), increments the version current in this
+    /// place, the failure place or the timer's place, writes the values of a result into the instance data,
+    /// each into the variable behind its alias (FIRE-011, DATA-009), appends the journal record with those values under
+    /// their variables (DATA-004), increments the version current in this
     /// transaction (STORE-003) and closes the entry, all in one transaction. A result or failure token carries `time`,
     /// a timer token the deadline. A result is accepted only for the current attempt; a failure only for the current
     /// attempt when it is the last one.

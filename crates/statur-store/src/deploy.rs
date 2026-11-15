@@ -3,14 +3,15 @@
 //!
 //! A bundle is what the compiler makes of a set of process models: their source files and, per process, the compiled
 //! result. That is the net as the parts `Net::new` takes, the initial counts (TRANS-008), the description of the net
-//! (the data schema, per transition its effect specs, guard and data function), the kind of every inbox place, and
-//! for every place and transition its name with the node, file and line it comes from (TRANS-001). A store keeps all
+//! (the data schema, per transition its effect specs with the aliases of their variables, guard and data function),
+//! the capacity of every place (EXEC-010), the kind of every inbox place, and for every place and transition its name with the node, file and line it comes from (TRANS-001). A store keeps all
 //! of it in one transaction (`Store::deploy`): every process of the bundle becomes a new version of its name, numbered
 //! from 1, and a stored version never changes. The store does not compile; what it keeps is what it was given, and an
 //! instance runs on the net and the description of its process version for its whole life.
 //!
-//! The glossary's description of a deployed process includes the kinds of its inbox places; here they sit beside
-//! `driver::Description` in `Process::inbox`, since the firing step of the shell does not need them.
+//! The glossary's description of a deployed process includes the capacities of its places and the kinds of its inbox
+//! places; here they sit beside `driver::Description` in `Process::capacities` and `Process::inbox`, since the firing
+//! step of the shell does not need them.
 
 use crate::driver::Description;
 use crate::store::{MAX_STORED, StoreError};
@@ -83,6 +84,10 @@ pub struct Process {
     pub net: NetParts,
     /// The initial counts per place (TRANS-008); every instance starts from them (EXEC-008).
     pub counts: Vec<usize>,
+    /// The capacity of every place, at least 1 (EXEC-010, TRANS-032): the most tokens the translation means it to
+    /// hold. Nothing enforces it at run time; the model check reports a place over it (SOUND-006). A message place
+    /// holds at most one token by the message step (EXEC-006) and has capacity 1 here.
+    pub capacities: Vec<usize>,
     /// The description, with one transition spec per transition of the net.
     pub description: Description,
     /// The kind of every inbox place, by place.
@@ -95,8 +100,8 @@ pub struct Process {
 
 impl Process {
     /// A process made directly from a net, for tests and for nets not written in the notation: its source is the file
-    /// `<name>.statur`, places and transitions are named `p<i>` and `t<i>` from line 1 of it, the description gets a
-    /// transition spec for every transition, and every inbox place takes its kind from the first request that answers
+    /// `<name>.statur`, places and transitions are named `p<i>` and `t<i>` from line 1 of it, every place has capacity
+    /// 1, the description gets a transition spec for every transition, and every inbox place takes its kind from the first request that answers
     /// into it, or `Result` if none does.
     pub fn from_net(name: &str, net: &Net, counts: &[usize], description: Description) -> Process {
         let file = format!("{name}.statur");
@@ -133,6 +138,7 @@ impl Process {
             source: file.clone(),
             net: NetParts::of(net),
             counts: counts.to_vec(),
+            capacities: vec![1; net.places()],
             description,
             inbox,
             places: (0..net.places()).map(|p| origin("p", p)).collect(),
@@ -160,6 +166,18 @@ impl Process {
         }
         for &c in &self.counts {
             bounded(c as u64, "an initial count")?;
+        }
+        if self.capacities.len() != parts.places {
+            return Err("the capacities do not have one capacity per place".to_string());
+        }
+        for (p, &c) in self.capacities.iter().enumerate() {
+            bounded(c as u64, "a capacity")?;
+            let message = matches!(self.inbox.get(&p), Some(InboxKind::Message { .. }));
+            if c < 1 || (message && c != 1) {
+                return Err(format!(
+                    "place {p} has capacity {c}; a place has at least 1, a message place 1"
+                ));
+            }
         }
         if !self.inbox.keys().copied().eq(parts.inbox.iter().copied()) {
             return Err("the inbox kinds are not those of the inbox places".to_string());
@@ -225,12 +243,18 @@ impl Process {
                 bounded(e.lease_duration, "a lease duration")?;
                 let undeclared = e
                     .inputs
-                    .iter()
-                    .chain(&e.results)
+                    .keys()
+                    .chain(e.results.keys())
                     .find(|v| !schema.variables.contains_key(*v));
                 if e.attempt_limit < 1 || e.handler.is_empty() || undeclared.is_some() {
                     return Err(format!(
                         "transition {t}: an effect spec has no handler, no attempt or an undeclared variable"
+                    ));
+                }
+                if !e.aliases_valid() {
+                    return Err(format!(
+                        "transition {t}: an effect spec has an empty alias, two aliases of a variable or an alias \
+                         of two variables"
                     ));
                 }
             }
@@ -297,10 +321,12 @@ impl Bundle {
 
     /// Checks that the bundle can be stored as it is: it has a process; its sources have distinct, non-empty paths; its
     /// processes have distinct, non-empty names; and every process is consistent. That is, its net is well formed with
-    /// the inbox places in increasing order; it has one initial count per place; every inbox place has a kind, and the
+    /// the inbox places in increasing order; it has one initial count and one capacity per place, every capacity at
+    /// least 1 and that of a message place 1 (EXEC-010); every inbox place has a kind, and the
     /// requests of every transition answer into places of the fitting kind; message names are distinct and declare
     /// only declared variables; the description is valid (`Description::validate`) and has one spec per transition with
-    /// one effect spec per effect request, each with a handler, at least one attempt and declared variables; every
+    /// one effect spec per effect request, each with a handler, at least one attempt, declared variables and well formed
+    /// aliases (`EffectSpec::aliases_valid`, DATA-009); every
     /// place and transition has an origin with a name of its own, a node, a line and a file of the bundle; and every
     /// number fits the range of the store (`MAX_STORED`). Returns the first failure.
     pub fn validate(&self) -> Result<(), String> {

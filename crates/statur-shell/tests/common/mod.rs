@@ -187,8 +187,8 @@ pub fn effect_description(limit: statur_store::Attempt, lease: u64) -> Descripti
                 handler: "work".to_string(),
                 attempt_limit: limit,
                 lease_duration: lease,
-                inputs: ["order".to_string()].into(),
-                results: ["receipt".to_string()].into(),
+                inputs: statur_store::own_names(["order"]),
+                results: statur_store::own_names(["receipt"]),
             }],
             data: vec![Assignment::set("order", expr::text("o-1"))],
             ..TransitionSpec::default()
