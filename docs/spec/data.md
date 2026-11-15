@@ -40,5 +40,8 @@ workflow layer become guards on transitions, which are evaluated on the instance
   evaluate both sides, so the outcome does not depend on the order of the operands.
 - **DATA-007** A message and the start of an instance may carry values. A message writes only the variables that its
   message name declares (the `out=` list of the catch nodes, message boundary events and message starts of that name,
-  which must agree), the start only declared variables; both are checked like any write (DATA-002). A message or a start
-  whose values fail the check is rejected with the reason, and nothing changes.
+  which must agree), the start only declared variables; both are checked like any write (DATA-002). A message from
+  another instance carries a copy of the variables of the sender's `in` list, taken after the writes of the firing
+  (FIRE-010); a variable that the receiver does not declare with that type fails the check. A message start writes,
+  besides its values, the correlation variable of the new instance from the key of the message (LANG-016). A message
+  or a start whose values fail the check is rejected with the reason, and nothing changes.

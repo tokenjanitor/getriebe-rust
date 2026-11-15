@@ -12,31 +12,35 @@
   records every change of the marking (each firing and each token written into an inbox place) and the completion of
   the instance; each record increments the version, and a firing or a token also checks it.
 - **FIRE-005** After a crash, no committed firing is lost and no uncommitted firing is visible.
-- **FIRE-006** Every committed outbox entry is executed at least once, unless a reset closes it first (FIRE-012).
-  Recovery is a scan of the outbox; the marking is not rebuilt from a log.
+- **FIRE-006** Every committed outbox entry is executed at least once, unless a reset closes it first (FIRE-012); a
+  message entry is delivered at least once or closed as undeliverable (CONC-012). Recovery is a scan of the outbox; the
+  marking is not rebuilt from a log.
 - **FIRE-007** Every effect has a stable id that all its attempts carry. Its result returns as a token in its result
   place, or its failure as a token in its failure place, carrying that id; duplicate results and results of stale
   attempts are dropped.
 - **FIRE-008** A process instance is complete when it has no token outside its message places (EXEC-007), no open
-  outbox entry and no enabled transition. The transaction that leaves an instance in this state (a firing, or its
-  creation if the initial marking is already so) completes it: it appends a completion record to the journal after the
-  record of the firing, increments the version once more and marks the instance complete. An accepted token that
-  answers an outbox entry and an accepted message never complete an instance, since the instance was not complete
-  before and they add no token outside the message places. A complete instance stays complete; the shell schedules it
-  no more. Tokens in message places stay in its marking.
+  outbox entry (a message entry stays open until it is delivered or found undeliverable, STORE-015) and no enabled
+  transition. The transaction that leaves an instance in this state (a firing, the closing of its last open message
+  entry, or its creation if the initial marking is already so) completes it: it appends a completion record to the
+  journal after the record of the firing, if there is one, increments the version once more and marks the instance
+  complete. An accepted token that answers an outbox entry and an accepted message never complete an instance, since
+  the instance was not complete before and they add no token outside the message places. A complete instance stays
+  complete; the shell schedules it no more. Tokens in message places stay in its marking.
 
 ## Outbox and inbox
 
-A firing creates one outbox entry per request of the fired transition (NET-007). The net core knows of a request only
-its kind, its inbox places and, for a timer, its duration; the rest belongs to the shell's description of the net. An
-outbox entry holds:
+A firing creates one outbox entry per request of the fired transition (NET-007, NET-012). The net core knows of a
+request only its kind, its inbox places and, for a timer, its duration (a message request names no place); the rest
+belongs to the shell's description of the net. An outbox entry holds:
 
-- its id (FIRE-009) and its kind: `effect` or `timer` (`message` follows with messages between instances);
-- its state: open, or closed with an outcome (`result`, `failed`, `fired` or `withdrawn`);
+- its id (FIRE-009) and its kind: `effect`, `timer` or `message`;
+- its state: open, or closed with an outcome (`result`, `failed`, `fired`, `withdrawn`, `delivered` or
+  `undeliverable`);
 - for an effect: the handler that carries it out, its inputs (FIRE-010), its result place and failure place, the names
   of its result variables, the attempt limit and the lease duration (CONC-008), the current attempt number (0 before
   the first attempt) and the expiry of the current lease;
-- for a timer: its inbox place and its deadline (NET-008).
+- for a timer: its inbox place and its deadline (NET-008);
+- for a message: its target, name, values, sequence number and delivery attempts (see below).
 
 A token in an inbox place carries, besides its id and timestamp, the id of the outbox entry it answers, or for a
 message the message name and id (STORE-012). Its journal record holds the place, the timestamp, that id and the values
@@ -66,10 +70,41 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   - an attempt that is already running is not recalled: the effect may have happened or may still happen outside the
     engine, and the engine does not compensate it. Handlers therefore work idempotently on the effect id (FIRE-007).
 
+A message entry answers into no place, so no reset closes it: a message that has been sent stays on its way when its
+sender cancels a scope, as an effect that is already running does.
+
+### Message entries, keys and streams
+
+A message entry is the request of a sender to hand one message to another instance. It carries, besides the fields
+every entry has:
+
+| Field | Content |
+|---|---|
+| target | the name of the receiver's process and the key value that picks its instance (`text` or `int`, as the receiver declares its correlation variable, LANG-016) |
+| name | the message name |
+| values | a copy of the variables that the request names, taken after the writes of the firing (FIRE-010) |
+| stream | the sender instance, the target process, the key value and the name together; the entries of one stream are numbered |
+| sequence | the number of the entry in its stream, from 1 (STORE-015) |
+| attempt limit, retry delay | from the request, written by the compiler (LANG-017): how many attempts may find no instance with the key, and the time between two such attempts |
+| attempt, next attempt | the number of attempts that found no instance, and the earliest time of the next one (empty before the first) |
+| reason | when the outcome is `undeliverable`: `complete`, `no_place`, `key_used`, `values` or `unknown_key` (STORE-016) |
+
+The store keeps three more records for messages between instances; with the entries they are the contract that the
+model store and the embedded store both meet (STORE-014 to STORE-016):
+
+| Record | Identity | Content | Written |
+|---|---|---|---|
+| key index | process name and key value | the instance | in the transaction that creates the instance (STORE-014) |
+| stream index | stream and sequence number | the entry | with the entry (STORE-015) |
+| accepted message ids | instance and message id | nothing | in the transaction that accepts the message or creates the instance by it (STORE-012) |
+
+The key index covers all versions of a process, and an open-entry index serves the scan of the shell (CONC-009). The id
+of a message is the id of its entry (FIRE-009), so the receiver deduplicates on it.
+
 ## Store contract
 
 The net core and the shell assume the following from the store; for them these are trusted assumptions. The embedded
-store establishes STORE-003 and STORE-009 to STORE-013 with its own code, checked by tests, and the others by relying
+store establishes STORE-003 and STORE-009 to STORE-016 with its own code, checked by tests, and the others by relying
 on SQLite and the platform (see below).
 
 - **STORE-001** A commit is atomic.
@@ -92,17 +127,64 @@ on SQLite and the platform (see below).
 - **STORE-011** Completion is part of the transaction that makes an instance complete (FIRE-008): within it the store
   checks that the instance has no token outside its message places, no open outbox entry and no enabled transition, and
   only then appends the completion record and marks it complete. A write to a complete instance is rejected and changes
-  nothing: a firing, a lease, a token that answers an outbox entry, a message (STORE-012) and, with messages between
-  instances, a delivery (CONC-006).
-- **STORE-012** A message for an instance is accepted only if the instance exists and is not complete, its process has a
-  message place for the message name, that place holds no token, and the instance has not accepted a message with the
-  same id. Accepting writes the token into the message place of its name, the values that come with it and the journal
-  record, records the message id and increments the version current in the transaction, all in one transaction;
-  otherwise nothing changes, and the caller learns why. The ids are kept until the instance is complete; after that,
-  every message is rejected anyway.
+  nothing: a firing, a lease, a token that answers an outbox entry, a message (STORE-012) and a delivery (STORE-016).
+- **STORE-012** A message for an instance, from outside or from another instance (STORE-016), is accepted only if the
+  instance exists and is not complete, its process version has a message place for the message name, that place holds
+  no token, the instance has not accepted a message with the same id, and the values that come with it pass the check
+  (DATA-007). Accepting writes the token into the message place of its name, the values and the journal record,
+  records the message id and increments the version current in the transaction, all in one transaction; otherwise
+  nothing changes, and the caller learns why: the instance is unknown or complete, there is no place of that name, the
+  place holds a token (*occupied*), or the values fail the check. A message whose id the instance has accepted before is
+  answered as accepted before, whatever else is the case, and changes nothing, so a sender that tries again learns that
+  its message got through. The ids are kept with the instance, also after it is complete, until it is archived. They
+  share one space with the ids of message entries (FIRE-009): a caller of the engine keeps off the form
+  `instance-position-index` for its own ids.
 - **STORE-013** A deployment is stored in one transaction: all process versions of its bundle, each with its net, its
   description and its source, or none. A stored process version never changes, and every instance names the process
   version it was created from.
+- **STORE-014** A process whose versions declare a correlation variable (LANG-016) has at most one instance per key
+  value, over all its versions. The key index maps the name of the process and the key value (a `text` of at most 1
+  KiB, or an `int`) to the instance. Every creation of an instance of such a process, a start with data (TRANS-002) or
+  a message start (TRANS-024), takes the key value from its data (for a message start from the key of the message) and
+  writes the index entry in the transaction that creates the instance. If the data hold no value for the variable, or
+  the entry exists already, the creation is rejected with the reason (*key missing*, *key used*) and nothing changes.
+  An entry is never changed or removed, also not when its instance completes, until the instance is archived (not
+  specified yet). Since only the creation writes the correlation variable (LANG-016), the index never has to follow a
+  change of data.
+- **STORE-015** A firing creates one message entry per message request of its transition (FIRE-002, NET-012), in its
+  transaction. The entry is open and holds the target, name and values of its request, the attempt limit and retry
+  delay of the description, no attempt yet, and the next sequence number of its stream: 1 for the first entry of the
+  stream, otherwise one more than the highest number the sender has used for it. An entry is closed once, by a
+  conditional update that needs it open (as in STORE-009 and STORE-010), with the outcome `delivered`, or
+  `undeliverable` and a reason. Closing changes neither the marking nor the data of the sender and sets its ready hint
+  (CONC-009). It appends a journal record and increments the version only if it leaves the sender complete (FIRE-008,
+  STORE-011): then the same transaction appends the completion record. A closed entry is never opened again; it stays
+  in the store with its outcome and reason until the sender is archived, so a message that was not delivered stays
+  visible.
+- **STORE-016** A delivery tries to bring the message of one open entry *e* to its receiver in one transaction. The
+  first of these rules that applies decides:
+  1. An entry of the stream of *e* with a lower sequence number is still open: nothing changes, *e* waits.
+  2. The key index names an instance *R* for the target process and key:
+     1. *R* has accepted the id of *e*: nothing changes; the message is delivered.
+     2. *R* is complete, or its process version has no message place for the name: *e* is closed `undeliverable`, with
+        the reason `complete`, or `key_used` if the name is that of the message start of *R*'s process (a second start
+        with the key), or else `no_place`.
+     3. The place of the name holds a token: nothing changes, *e* waits.
+     4. The values fail the check (DATA-007): *e* is closed `undeliverable` with the reason `values`.
+     5. Otherwise *R* accepts the message as STORE-012 says; the message is delivered.
+  3. There is no such instance, and the newest version of the target process has a message start with the name of *e*:
+     the transaction creates the instance with the values of the message and the key (TRANS-024, STORE-014); if the
+     values fail the check, *e* is closed `undeliverable` with the reason `values` and nothing is created. Otherwise the
+     message is delivered.
+  4. There is no such instance and no start: the transaction counts an attempt at *e* and sets its next attempt to the
+     time plus the retry delay; if the attempts have reached the limit, it closes *e* `undeliverable` with the reason
+     `unknown_key`; otherwise *e* waits.
+
+  A closing in the rules above is part of the delivery transaction, since nothing has been written to a receiver. A
+  message that is *delivered* is not closed there: the entry is closed in a transaction of its own right after
+  (STORE-015). A crash between the two leaves *e* open, and the next delivery finds the id accepted (rule 2.1), so the
+  message arrives once however often the delivery runs. The rules read the state of the store only, so any number of
+  workers may deliver in any order.
 
 The embedded store meets the contract with SQLite in WAL mode behind one writing connection (see
 [ADR 0006](../adr/0006-embedded-store-sqlite.md)). It relies on these assumptions:

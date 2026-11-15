@@ -45,8 +45,8 @@ A reset of inbox places only. It takes back a timer or an effect that is no long
 _Avoid_: Cancel (reserved for scope cancel), reset (alone)
 
 **Request**:
-An entry in a transition's ordered list of effects and timers. A firing hands one output per request to the shell,
-which turns it into an outbox entry.
+An entry in a transition's ordered list of effects, timers and messages. A firing hands one output per request to the
+shell, which turns it into an outbox entry.
 _Avoid_: Call, action
 
 **Timestamp**:
@@ -128,9 +128,32 @@ instance from completing.
 _Avoid_: Mailbox, queue
 
 **Message**:
-An input from outside to one process instance, addressed by the instance id and a message name, with an id by which
-duplicates are dropped and optional values. (Messages between instances and correlation by key come later.)
+An input to one process instance, with a message name, an id by which duplicates are dropped and optional values. It
+comes from outside, addressed by the instance id, or from another instance, addressed by a process and a correlation
+key.
 _Avoid_: Event (alone), signal
+
+**Correlation key**:
+The value of the correlation variable of a process, which picks one instance of that process for messages from other
+instances. It is set when the instance is created and never changes. A key value belongs to one instance for ever, also
+after the instance has completed, until archiving.
+_Avoid_: Correlation id, client key (the key a client chooses to repeat a start safely, see Server)
+
+**Message start**:
+The start node of a process that a message can trigger: a message with the name of the start and a key that no instance
+has creates the instance, with the values of the message and the key as its correlation variable.
+_Avoid_: Start message
+
+**Message stream**:
+The messages of one sender instance to one process and key with one message name. A stream delivers in the order of the
+sender, one message after the other; there is no order between streams.
+_Avoid_: Channel, queue
+
+**Undeliverable**:
+The outcome of a message entry whose message was not accepted and never will be: the receiver is complete, has no place
+for the name, has used the key for another start, would not accept the values, or no instance had the key within the
+attempts. The entry stays closed in the store with this outcome and its reason, so the loss is visible.
+_Avoid_: Lost, dropped, failed
 
 **Scope**:
 A properly nested part of a process model (a sub-process, a called process, an event sub-process, or the process
@@ -223,8 +246,8 @@ The rows written in a firing's transaction that describe external effects to run
 _Avoid_: Queue, event table
 
 **Outbox entry**:
-One row of the outbox: an effect, a timer or a user task (later a message) with its id, state, inbox places and, for an
-effect, its inputs, attempt and lease.
+One row of the outbox: an effect, a timer, a message or a user task (later) with its id, state and, for an effect, its
+inbox places, inputs, attempt and lease; for a message, its target, name, values, sequence number and delivery attempts.
 
 **User task entry**:
 The outbox entry of a task that a person carries out. It has no attempts and no lease and is open until its result
@@ -238,7 +261,7 @@ _Avoid_: Side task, callback
 **Effect id**:
 The id of an outbox entry, derived from the instance, the journal position of the firing that created it and the index
 of its request. Every attempt and every token that answers the entry carries it; the receiver deduplicates on it.
-_Avoid_: Request id, correlation id (reserved for messages)
+_Avoid_: Request id, correlation id (the correlation key picks an instance, the effect id names an entry)
 
 **Attempt**:
 One hand-out of an effect to its handler, numbered from 1. Only a result of the current attempt is accepted.

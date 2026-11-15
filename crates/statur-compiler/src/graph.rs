@@ -27,6 +27,8 @@ pub struct DataDecl {
     pub name: String,
     pub ty: Type,
     pub control: bool,
+    /// The correlation variable of the process (LANG-016): its value picks the instance for messages.
+    pub correlation: bool,
     pub line: u32,
 }
 
@@ -326,7 +328,13 @@ impl fmt::Display for Process {
                 "data {}: {}{}",
                 d.name,
                 d.ty,
-                if d.control { " control" } else { "" }
+                if d.control {
+                    " control"
+                } else if d.correlation {
+                    " correlation"
+                } else {
+                    ""
+                }
             )?;
         }
         if !self.effects.is_empty() {

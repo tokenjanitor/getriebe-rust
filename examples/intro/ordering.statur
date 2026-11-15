@@ -1,0 +1,23 @@
+// Draft. Introductory example 4: collaboration of two processes. An order asks the process `payment` to charge it and
+// waits up to 14 days for the answer. The order number is the correlation key of both processes: the request starts
+// the payment instance with that key, and the answer finds the order instance by it. The compiler reads the file and
+// reports only that the correlation variable and the messages between instances are not translated yet (E-NOT-YET).
+// It belongs to the bundle with payment.statur.
+process ordering
+
+data order_no: text correlation    // the key; set when the order is started
+data total: int
+data receipt: text                 // the receipt of the payment, written by its answer
+
+start    placed    "Order placed"
+send     ask       "Ask for payment"     message "payment_request" [to=payment key=order_no in=total]
+eventgw  wait      "Payment or deadline"
+catch    paid      "Payment done"        message "payment_done" [out=receipt]
+catch    late      "Deadline"            timer "P14D"
+service  ship      "Ship order"          [in=order_no]
+end      shipped   "Order shipped"
+end      dropped   "Order dropped"
+
+placed -> ask -> wait
+wait -> paid -> ship -> shipped
+wait -> late -> dropped
