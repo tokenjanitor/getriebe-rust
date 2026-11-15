@@ -40,16 +40,19 @@ fn ending_net() -> Net {
                     result: RESULT,
                     failure: FAILURE,
                 }],
+                withdraw: vec![],
             },
             Transition {
                 pre: row(&[WAIT, RESULT]),
                 post: row(&[]),
                 requests: vec![],
+                withdraw: vec![],
             },
             Transition {
                 pre: row(&[WAIT, FAILURE]),
                 post: row(&[]),
                 requests: vec![],
+                withdraw: vec![],
             },
         ],
     )
@@ -68,7 +71,7 @@ fn ending_description() -> Description {
                 inputs: Default::default(),
                 results: Default::default(),
             }],
-            data: None,
+            ..Default::default()
         }],
     }
 }
@@ -94,6 +97,7 @@ fn open_net() -> Net {
         pre: row(Some(pre)),
         post: row(None),
         requests,
+        withdraw: vec![],
     };
     Net::new(
         4,
@@ -126,12 +130,14 @@ fn drain_net(source: bool) -> Net {
         pre: vec![1],
         post: vec![0],
         requests: vec![],
+        withdraw: vec![],
     }];
     if source {
         transitions.push(Transition {
             pre: vec![0],
             post: vec![0],
             requests: vec![],
+            withdraw: vec![],
         });
     }
     Net::new(1, vec![], transitions).unwrap()
@@ -157,7 +163,7 @@ fn fire<S: Store + ?Sized>(
         transition,
         binding,
         effects: description.effects(transition).to_vec(),
-        writes: Data::new(),
+        writes: Default::default(),
     };
     store.fire(net, &description.schema, id, &args)
 }
@@ -336,7 +342,7 @@ fn a_complete_instance_accepts_no_write() {
                         consumed: vec![vec![]; 4],
                     },
                     effects: vec![],
-                    writes: Data::new(),
+                    writes: Default::default(),
                 };
                 match store.fire(&net, &d.schema, id, &args) {
                     Err(StoreError::Completed(c)) => assert_eq!(c, id),

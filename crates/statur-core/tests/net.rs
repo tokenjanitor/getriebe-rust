@@ -234,6 +234,7 @@ fn constructors_check_their_input() {
         pre: vec![1],
         post: vec![0, 1],
         requests: vec![],
+        withdraw: vec![],
     }];
     assert_eq!(
         Net::new(2, vec![], bad).unwrap_err(),
@@ -305,6 +306,7 @@ mod effects {
             pre,
             post,
             requests,
+            withdraw: vec![],
         };
         vec![
             t(
@@ -472,6 +474,7 @@ fn a_firing_without_inputs_takes_the_start_time() {
             place: 1,
             duration: 5,
         }],
+        withdraw: vec![],
     }];
     let net = Net::new(2, vec![1], ts).unwrap();
     let mut m = Marking::initial(&net, &[0, 0], T0).unwrap();
@@ -542,6 +545,7 @@ fn outputs_do_not_depend_on_binding_order() {
             place: 1,
             duration: 7,
         }],
+        withdraw: vec![],
     }];
     let net = Net::new(2, vec![1], ts).unwrap();
     let tokens = vec![
@@ -625,4 +629,214 @@ fn replay_rejects_an_inbox_entry_for_a_place_out_of_range() {
         Marking::replay(&net(), &counts(), T0, &journal),
         Err(ReplayError::DoesNotFit { index: 0 })
     );
+}
+
+/// A race between two timers, as at an event-based gateway: `GATE` asks for both timers, and whichever branch takes
+/// its timer withdraws the place of the other one.
+mod race {
+    use super::*;
+
+    pub const START: usize = 0;
+    pub const WAITING: usize = 1;
+    pub const TIMER_A: usize = 2;
+    pub const TIMER_B: usize = 3;
+    pub const DONE_A: usize = 4;
+    pub const DONE_B: usize = 5;
+
+    pub const GATE: usize = 0;
+    pub const TAKE_A: usize = 1;
+    pub const TAKE_B: usize = 2;
+
+    fn places(ps: &[usize]) -> Vec<usize> {
+        let mut v = vec![0; 6];
+        for &p in ps {
+            v[p] = 1;
+        }
+        v
+    }
+
+    pub fn transitions() -> Vec<Transition> {
+        vec![
+            Transition {
+                pre: places(&[START]),
+                post: places(&[WAITING]),
+                requests: vec![
+                    Request::Timer {
+                        place: TIMER_A,
+                        duration: 10,
+                    },
+                    Request::Timer {
+                        place: TIMER_B,
+                        duration: 20,
+                    },
+                ],
+                withdraw: vec![],
+            },
+            Transition {
+                pre: places(&[WAITING, TIMER_A]),
+                post: places(&[DONE_A]),
+                requests: vec![],
+                withdraw: vec![TIMER_B],
+            },
+            Transition {
+                pre: places(&[WAITING, TIMER_B]),
+                post: places(&[DONE_B]),
+                requests: vec![],
+                withdraw: vec![TIMER_A],
+            },
+        ]
+    }
+
+    pub fn net() -> Net {
+        Net::new(6, vec![TIMER_A, TIMER_B], transitions()).unwrap()
+    }
+
+    pub fn counts() -> Vec<usize> {
+        places(&[START])
+    }
+}
+
+// NET-010, FIRE-004
+#[test]
+fn withdraw_empties_the_named_inbox_places() {
+    use race::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    let mut journal = vec![fire_lowest(&net, &mut m, GATE).entry];
+    for (p, time) in [(TIMER_B, T0 + 20), (TIMER_A, T0 + 10), (TIMER_B, T0 + 25)] {
+        journal.push(m.write_inbox(&net, p, time).unwrap().entry);
+    }
+    assert_eq!(place(&m, TIMER_B), vec![2, 4]);
+    let f = fire_lowest(&net, &mut m, TAKE_A);
+    assert_eq!(
+        f.withdrawn,
+        vec![
+            Token {
+                id: 2,
+                place: TIMER_B,
+                time: T0 + 20
+            },
+            Token {
+                id: 4,
+                place: TIMER_B,
+                time: T0 + 25
+            }
+        ]
+    );
+    // The time of the firing comes from the consumed tokens only, and withdrawing issues no id.
+    assert_eq!(
+        f.produced,
+        vec![Token {
+            id: 5,
+            place: DONE_A,
+            time: T0 + 10
+        }]
+    );
+    assert!(f.outputs.is_empty());
+    assert_eq!(m.next_id(), 6);
+    assert!(place(&m, TIMER_A).is_empty() && place(&m, TIMER_B).is_empty());
+    assert_eq!(place(&m, DONE_A), vec![5]);
+    assert!(!m.is_enabled(&net, TAKE_B));
+    journal.push(f.entry);
+    // Replay empties the place again.
+    let r = Marking::replay(&net, &counts(), T0, &journal).unwrap();
+    assert_eq!(r, m);
+}
+
+// NET-010
+#[test]
+fn withdrawing_an_empty_place_removes_nothing() {
+    use race::*;
+    let net = net();
+    let mut m = Marking::initial(&net, &counts(), T0).unwrap();
+    fire_lowest(&net, &mut m, GATE);
+    m.write_inbox(&net, TIMER_A, T0 + 10).unwrap();
+    let f = fire_lowest(&net, &mut m, TAKE_A);
+    assert!(f.withdrawn.is_empty());
+    assert_eq!(m.token_slice().len(), 1);
+    assert_eq!(place(&m, DONE_A), vec![3]);
+}
+
+// NET-010
+#[test]
+fn a_withdrawn_place_that_is_also_an_input_reports_only_the_unconsumed_tokens() {
+    let ts = vec![Transition {
+        pre: vec![1, 0],
+        post: vec![0, 1],
+        requests: vec![],
+        withdraw: vec![0],
+    }];
+    let net = Net::new(2, vec![0], ts).unwrap();
+    let mut m = Marking::initial(&net, &[0, 0], T0).unwrap();
+    for time in [T0 + 3, T0 + 1, T0 + 2] {
+        m.write_inbox(&net, 0, time).unwrap();
+    }
+    let b = Binding {
+        consumed: vec![vec![1], vec![]],
+    };
+    let f = m.fire(&net, 0, b).unwrap();
+    assert_eq!(
+        f.withdrawn,
+        vec![
+            Token {
+                id: 0,
+                place: 0,
+                time: T0 + 3
+            },
+            Token {
+                id: 2,
+                place: 0,
+                time: T0 + 2
+            }
+        ]
+    );
+    assert_eq!(
+        m.token_slice(),
+        &[Token {
+            id: 3,
+            place: 1,
+            time: T0 + 1
+        }]
+    );
+}
+
+// NET-010
+#[test]
+fn net_checks_withdrawn_places() {
+    use race::*;
+    let with_withdraw = |t: usize, ws: Vec<usize>| {
+        let mut ts = transitions();
+        ts[t].withdraw = ws;
+        Net::new(6, vec![TIMER_A, TIMER_B], ts).map(|_| ())
+    };
+    let bad = |transition, index| Err(NetError::Withdraw { transition, index });
+    // Not an inbox place, or not a place at all.
+    assert_eq!(with_withdraw(TAKE_A, vec![TIMER_B, DONE_B]), bad(TAKE_A, 1));
+    assert_eq!(with_withdraw(TAKE_A, vec![6]), bad(TAKE_A, 0));
+    // Listed twice.
+    assert_eq!(
+        with_withdraw(TAKE_A, vec![TIMER_B, TIMER_B]),
+        bad(TAKE_A, 1)
+    );
+    // A place that a request of the same transition answers into.
+    assert_eq!(with_withdraw(GATE, vec![TIMER_A]), bad(GATE, 0));
+    assert_eq!(with_withdraw(GATE, vec![TIMER_B]), bad(GATE, 0));
+    // Both timer places, and its own input place, are fine for a transition without requests.
+    assert_eq!(with_withdraw(TAKE_A, vec![TIMER_A, TIMER_B]), Ok(()));
+    // The result and the failure place of an effect of the same transition.
+    let effect = |ws: Vec<usize>| {
+        let ts = vec![Transition {
+            pre: vec![1, 0, 0],
+            post: vec![0, 0, 0],
+            requests: vec![Request::Effect {
+                result: 1,
+                failure: 2,
+            }],
+            withdraw: ws,
+        }];
+        Net::new(3, vec![1, 2], ts).map(|_| ())
+    };
+    assert_eq!(effect(vec![1]), bad(0, 0));
+    assert_eq!(effect(vec![2]), bad(0, 0));
+    assert_eq!(effect(vec![]), Ok(()));
 }

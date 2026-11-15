@@ -9,7 +9,8 @@
 //! (STORE-010, FIRE-011). The store thread may commit several writes in one transaction, each under its own savepoint
 //! (group commit), and replies only after the commit (STORE-004).
 //!
-//! - `data`: instance data, their schema and the errors of their check;
+//! - `data`: instance data, their schema with domains, the writes of a firing and the errors of their check;
+//! - `expr`: expressions over instance data, guards and data functions as lists of assignments;
 //! - `store`: the store interface and its types;
 //! - `sqlite`: the SQLite store, its reading connections and its rules for outbox entries;
 //! - `thread`: the store thread with its bounded queue and group commit;
@@ -20,6 +21,7 @@
 
 pub mod data;
 pub mod driver;
+pub mod expr;
 pub mod fault;
 pub mod model;
 pub mod profile;
@@ -27,7 +29,7 @@ pub mod sqlite;
 pub mod store;
 pub mod thread;
 
-pub use data::{Data, DataError, DataSchema, Limits, Type, Value};
+pub use data::{Data, DataError, DataSchema, Domain, Limits, Type, Value, Variable, Writes};
 pub use fault::{Fault, Faulty};
 pub use model::ModelStore;
 pub use profile::Profile;

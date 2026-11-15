@@ -22,11 +22,14 @@ pub enum SpecRequest {
 }
 
 /// A transition: `pre[p]` is the weight of the arc from place `p`, `post[p]` the weight of the arc to place `p`
-/// (0 means no arc), and `requests` the requests a firing hands to the shell, in order.
+/// (0 means no arc), `requests` the requests a firing hands to the shell, in order, and `withdraw` the inbox places
+/// that a firing empties.
 pub struct SpecTransition {
     pub pre: Seq<nat>,
     pub post: Seq<nat>,
     pub requests: Seq<SpecRequest>,
+    /// The inbox places that a firing empties. NET-010
+    pub withdraw: Seq<nat>,
 }
 
 /// A net with the places `0..places` and the transitions `0..transitions.len()`; `inbox` holds the inbox places.
@@ -70,8 +73,19 @@ pub open spec fn request_ok(net: SpecNet, r: SpecRequest) -> bool {
     }
 }
 
+/// Whether request `r` answers into place `p`: the result or failure place of an effect, the place of a timer.
+/// NET-007, NET-010
+pub open spec fn answers_into(r: SpecRequest, p: nat) -> bool {
+    match r {
+        SpecRequest::Effect { result, failure } => p == result || p == failure,
+        SpecRequest::Timer { place, .. } => p == place,
+    }
+}
+
 /// Every transition has one weight per place, every inbox place is a place, no transition has an arc into an inbox
-/// place, and every request names inbox places only. NET-006, NET-007
+/// place, and every request names inbox places only. A transition withdraws inbox places only, each once, and none
+/// that one of its own requests answers into (a firing does not take back what it asks for). NET-006, NET-007,
+/// NET-010
 pub open spec fn well_formed(net: SpecNet) -> bool {
     &&& forall|p: nat| #[trigger] net.inbox.contains(p) ==> p < net.places
     &&& forall|t: int|
@@ -84,6 +98,17 @@ pub open spec fn well_formed(net: SpecNet) -> bool {
                 0 <= i < net.transitions[t].requests.len() ==> request_ok(
                     net,
                     #[trigger] net.transitions[t].requests[i],
+                )
+            &&& forall|k: int|
+                0 <= k < net.transitions[t].withdraw.len() ==> net.inbox.contains(
+                    #[trigger] net.transitions[t].withdraw[k],
+                )
+            &&& net.transitions[t].withdraw.no_duplicates()
+            &&& forall|i: int, k: int|
+                0 <= i < net.transitions[t].requests.len() && 0 <= k < net.transitions[t].withdraw.len()
+                    ==> !answers_into(
+                    #[trigger] net.transitions[t].requests[i],
+                    #[trigger] net.transitions[t].withdraw[k],
                 )
         }
 }
@@ -213,6 +238,17 @@ pub open spec fn fire(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> S
     }
 }
 
+/// `m` without the tokens of the places in `ws`, and without their timestamps. NET-010
+pub open spec fn withdraw(m: SpecMarking, ws: Set<nat>) -> SpecMarking {
+    let tokens = Seq::new(m.tokens.len(), |p: int| if ws.contains(p as nat) { Set::empty() } else { m.tokens[p] });
+    SpecMarking { tokens, time: m.time.restrict(union_all(tokens)), start: m.start, next: m.next }
+}
+
+/// A firing with its withdrawn places emptied. NET-003, NET-010
+pub open spec fn fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking {
+    withdraw(fire(net, m, t, b), net.transitions[t as int].withdraw.to_set())
+}
+
 /// The output for request `r` at index `i` of a firing at time `now`. NET-007, NET-008
 pub open spec fn output_for(r: SpecRequest, i: nat, now: Time) -> SpecOutput {
     match r {
@@ -245,12 +281,12 @@ pub open spec fn initial(counts: Seq<nat>, start: Time) -> SpecMarking {
     SpecMarking { tokens, time: Map::new(union_all(tokens), |id: TokenId| start), start, next: total(counts) }
 }
 
-/// One change of either kind: `fire` for a `Fire` entry that is enabled, `write_inbox` for an `Inbox` entry into an
-/// inbox place, otherwise `None` (the entry does not fit the net or the marking).
+/// One change of either kind: `fire_withdraw` for a `Fire` entry that is enabled, `write_inbox` for an `Inbox` entry
+/// into an inbox place, otherwise `None` (the entry does not fit the net or the marking).
 pub open spec fn step(net: SpecNet, m: SpecMarking, e: SpecEntry) -> Option<SpecMarking> {
     match e {
         SpecEntry::Fire { transition, binding } => if enabled_by(net, m, transition, binding) {
-            Some(fire(net, m, transition, binding))
+            Some(fire_withdraw(net, m, transition, binding))
         } else {
             None
         },

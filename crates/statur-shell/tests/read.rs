@@ -69,7 +69,12 @@ fn a_complete_instance_has_nothing_to_fire() {
     );
     let p = read::prepare(&mut store, &net, &description, id, Last::Unknown, None).unwrap();
     assert_eq!((p.version, p.plan), (5, Plan::Complete));
-    assert!(read::scan(&mut store, &net, true).unwrap().ready.is_empty());
+    assert!(
+        read::scan(&mut store, &net, &description, true)
+            .unwrap()
+            .ready
+            .is_empty()
+    );
 
     let net = countdown();
     let mut store = ModelStore::new();
@@ -103,5 +108,10 @@ fn an_instance_complete_from_its_creation_is_reported_by_its_read() {
     )
     .unwrap();
     assert_eq!((p.version, p.last, p.plan), (1, None, Plan::Complete));
-    assert!(read::scan(&mut store, &net, true).unwrap().ready.is_empty());
+    assert!(
+        read::scan(&mut store, &net, &waiting_description(), true)
+            .unwrap()
+            .ready
+            .is_empty()
+    );
 }

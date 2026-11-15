@@ -261,7 +261,8 @@ fn the_firing_path_takes_no_clock() {
     let _start: fn(machine::Config, Scan) -> (Machine, Vec<Command>) = Machine::start;
     let _handle: fn(&mut Machine, Event) -> Vec<Command> = Machine::handle;
     let _prepare: Prepare = read::prepare::<Reader>;
-    let _scan: fn(&mut Reader, &Net, bool) -> Result<Scan, StoreError> = read::scan::<Reader>;
+    let _scan: fn(&mut Reader, &Net, &Description, bool) -> Result<Scan, StoreError> =
+        read::scan::<Reader>;
 }
 
 /// A clock that counts how often it is read.

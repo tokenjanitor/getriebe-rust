@@ -67,13 +67,15 @@ pub fn prepare<V: View + ?Sized>(
             version: instance.version,
             last: None,
             plan: Plan::Complete,
+            failed: Vec::new(),
         });
     }
     let last = match last {
         Last::Known(t) => t,
         Last::Unknown => choice::last_fired(&view.journal(id)?),
     };
-    let plan = match choice::prepare(net, description, &instance, last, refused) {
+    let choice = choice::prepare(net, description, &instance, last, refused);
+    let plan = match choice.fire {
         Some(fire) => Plan::Fire(fire),
         None => Plan::Idle,
     };
@@ -81,18 +83,23 @@ pub fn prepare<V: View + ?Sized>(
         version: instance.version,
         last,
         plan,
+        failed: choice.failed,
     })
 }
 
-/// The scan of the instances (ADR 0004, CONC-009): the instances that have an enabled transition, in id order; a
-/// complete instance has none (FIRE-008). With `outbox`, also the open outbox entries of all instances (the outbox scan
-/// at start, FIRE-006).
-pub fn scan<V: View + ?Sized>(view: &mut V, net: &Net, outbox: bool) -> Result<Scan, StoreError> {
+/// The scan of the instances (ADR 0004, CONC-009): the instances that may have a firing, in id order: a transition
+/// enabled in the net whose guard holds or cannot be evaluated (`choice::may_fire`); a complete instance has none
+/// (FIRE-008). With `outbox`, also the open outbox entries of all instances (the outbox scan at start, FIRE-006).
+pub fn scan<V: View + ?Sized>(
+    view: &mut V,
+    net: &Net,
+    description: &Description,
+    outbox: bool,
+) -> Result<Scan, StoreError> {
     let mut ready = Vec::new();
     for id in view.instances()? {
         let instance = view.load(net, id)?;
-        if !instance.completed && choice::choose(net, &instance.marking, None, |_| false).is_some()
-        {
+        if !instance.completed && choice::may_fire(net, description, &instance) {
             ready.push(id);
         }
     }

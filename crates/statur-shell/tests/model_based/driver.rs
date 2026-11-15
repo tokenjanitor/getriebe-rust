@@ -133,7 +133,8 @@ pub fn description() -> Description {
                 inputs: Default::default(),
                 results: Default::default(),
             }],
-            data: None,
+            guard: None,
+            data: vec![],
         }],
     }
 }
@@ -920,12 +921,21 @@ impl<S: Store> Driver<S> {
                     Last::Known(t) => t,
                     Last::Unknown => choice::last_fired(&journal),
                 };
+                // The net has no guards and no data functions; the writes are those of `choice::prepare`.
+                let writes = match self.description.evaluate(t, &instance.data) {
+                    Ok(Some(writes)) => writes,
+                    other => {
+                        return Err(
+                            self.mismatch(step, format!("transition {t} evaluates to {other:?}"))
+                        );
+                    }
+                };
                 let fire = FireArgs {
                     version: instance.version,
                     transition: t,
                     binding,
                     effects: self.description.effects(t).to_vec(),
-                    writes: self.description.writes(t, &instance.data),
+                    writes,
                 };
                 self.event(Event::Prepared {
                     id,
@@ -933,6 +943,7 @@ impl<S: Store> Driver<S> {
                         version: instance.version,
                         last,
                         plan: Plan::Fire(fire),
+                        failed: vec![],
                     }),
                 });
             }
@@ -1200,7 +1211,8 @@ impl<S: Store> Driver<S> {
     fn crash(&mut self) {
         let store = self.store.take().expect("the store").into_inner();
         let mut store = Faulty::new((self.reopen)(store));
-        let scan = read::scan(&mut Reads(&mut store), &self.net, true).expect("the scan at start");
+        let scan = read::scan(&mut Reads(&mut store), &self.net, &self.description, true)
+            .expect("the scan at start");
         self.store = Some(store);
         let (machine, commands) = Machine::start(self.config, scan);
         self.machine = machine;
