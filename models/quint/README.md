@@ -61,8 +61,8 @@ The model describes the design, not the Rust code. Model-based tests (below) con
   hand-off to the outside. A crash loses all volatile state (computed firings, ready hints, watched leases, leases not
   yet handed out, pending closes); the restart scans the outbox and the instances. A commit or sync error
   has an unknown outcome (the transaction is durable or lost) and stops the engine until the restart (STORE-005).
-- **Ghost state** (not part of the system) records every committed journal record, the replies and the attempts handed
-  to external workers.
+- **Ghost state** (not part of the system) records every committed journal record, the replies, the attempts handed
+  to external workers and the effects whose last attempt a crash or a store error kept from its hand-out.
 
 Requirements on the shell that the model assumes and that its tests must cover:
 
@@ -80,7 +80,7 @@ it takes the reply to the lease, before it watches the expiry, so in the model a
 was handed out or held back. A machine thread that lags by more than the margin at every attempt thus still hands out
 the last attempt, and `EffectHandedOutBeforeFailure` (FIRE-006) holds. What can still keep an effect from every worker
 is a crash or a store error between the lease of the last attempt and its hand-out: the restart only watches that lease
-(scenario `heldBackThenCrashTest`).
+(scenario `heldBackThenCrashTest`). A shutdown of the shell is a crash to the model.
 
 Not modelled: the `dev` profile (which may lose the last commits on a power loss by design), the scheduling policy and
 fairness between instances (CONC-004, CONC-005; tested in the shell), messages to unknown instances, message start,
@@ -173,12 +173,14 @@ named property to fail.
 ## Scenarios
 
 [scenarios.qnt](scenarios.qnt) holds fixed runs for known failure patterns, several after the races that the
-[Belay](https://github.com/b-erdem/belay/tree/main/verify) workflow engine models in TLA+: the happy path; a
-crash between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is
-handed out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a machine thread that lags behind at every attempt, so only the last attempt is handed out, and
-that attempt cannot be held back; a version conflict between two shell workers; a message delivered
-twice after a crash; two messages of one sender delivered in reverse order; a message sent after a timer, numbered per receiver; a wake-up race in which the ready hint is
-lost; a store error with either outcome; a timer that fires once and not early.
+[Belay](https://github.com/b-erdem/belay/tree/main/verify) workflow engine models in TLA+: the happy path; a crash
+between commit and dispatch (durable step replay); a crash after the lease is written but before the effect is handed
+out; a zombie worker whose expired attempt reports after the re-issue; a duplicate report; retries exhausted; a machine
+thread that lags behind at every attempt, so only the last attempt is handed out, and that attempt cannot be held back;
+a held-back attempt followed by a crash before the hand-out of the last attempt, so the effect fails without a hand-out;
+a version conflict between two shell workers; a message delivered twice after a crash; two messages of one sender
+delivered in reverse order; a message sent after a timer, numbered per receiver; a wake-up race in which the ready hint
+is lost; a store error with either outcome; a timer that fires once and not early.
 
 ## Running the checks
 
