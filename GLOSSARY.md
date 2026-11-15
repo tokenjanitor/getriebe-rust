@@ -33,9 +33,15 @@ A place into which only the environment puts tokens, for external events (effect
 expirations, messages). No transition has an arc into it.
 _Avoid_: Queue, mailbox
 
+**Reset**:
+The removal, by a firing, of every token of some places that its transition names, together with the closing of the open
+outbox entries that answer into the inbox places among them. The places are fixed when the net is built, a reset adds no
+token, and it leaves the instance data alone. A reset of inbox places only is a withdraw; a reset of the places of a
+scope is a scope cancel.
+_Avoid_: Clear, flush
+
 **Withdraw**:
-The removal, by a firing, of every token of some inbox places that its transition names, together with the closing of
-the open outbox entries that answer into them. It takes back a timer or an effect that is no longer awaited.
+A reset of inbox places only. It takes back a timer or an effect that is no longer awaited.
 _Avoid_: Cancel (reserved for scope cancel), reset (alone)
 
 **Request**:
@@ -127,12 +133,50 @@ duplicates are dropped and optional values. (Messages between instances and corr
 _Avoid_: Event (alone), signal
 
 **Scope**:
-A properly nested part of a process model (a sub-process or the process itself) that can be cancelled as a whole.
+A properly nested part of a process model (a sub-process, a called process, an event sub-process, or the process
+itself) that can be cancelled as a whole. Its place set is the set of places that the translation creates for the nodes
+and edges inside it, message places excepted.
 
 **Scope cancel**:
-The removal of all tokens that lie inside one scope. It is the only form of cancelling a scope in the core; withdraw
-only takes back requests.
-_Avoid_: Reset (reserved for the net-level mechanism), abort
+A firing that resets the place set of one scope: every token inside the scope goes, and so do the open requests that
+answer into it. It is the only form of cancelling a scope in the core; withdraw only takes back requests.
+_Avoid_: Abort, kill
+
+**Active place**:
+The place of a scope whose token says that the scope runs. Its entry puts the token there and every ordinary end takes
+it away; whatever reacts to something from outside the scope (a boundary event, an event sub-process) consumes it, so
+it can fire only while the scope runs.
+
+**Armed token, done token**:
+The two tokens of a non-interrupting trigger. The start of its host or scope puts the armed token; the trigger
+consumes it, which is why it fires at most once per run; the done token marks that it has fired (and, for an event
+sub-process, that its handler has ended). The end of the run takes one of the two away.
+
+**Settle**:
+What every end of a run of a host does besides ending it: withdraw the timers of the host's boundary events and take
+away the armed or done tokens of its non-interrupting boundary events.
+
+**Host**:
+The task, sub-process or call activity that a boundary event is attached to.
+
+**Boundary event**:
+An event attached to a host that fires while the host runs: a timer, a message or an error. It is interrupting (the
+default: it ends the host and goes on from the event) or non-interrupting (the host goes on and the event starts a
+second path, at most once per run of the host).
+_Avoid_: Escalation
+
+**Catcher**:
+A boundary event or event sub-process for errors. It is found by the walk outward from the node that throws the error or
+from the task that fails, innermost level first. A catcher with the thrown code comes before the catch-all of its level.
+
+**Catch-all**:
+A catcher without a code: it catches every error whose code no other catcher of its level names and, as the only catcher
+that does, the failure of a task.
+
+**Event sub-process**:
+A block inside a sub-process that starts on a timer, a message or an error while the sub-process runs. Interrupting, it
+cancels the rest of its sub-process and then runs; non-interrupting, it runs next to it, at most once per run, and the
+sub-process ends only after it.
 
 **Partial join**:
 A join that fires once a given number of its incoming branches have arrived and ignores the later ones.
