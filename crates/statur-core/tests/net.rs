@@ -921,6 +921,7 @@ fn a_reset_empties_ordinary_places_and_leaves_the_others() {
     assert!(place(&m, A).is_empty() && place(&m, B).is_empty() && place(&m, LATE).is_empty());
     assert_eq!(place(&m, OTHER), vec![4]);
     assert_eq!(place(&m, DONE), vec![6]);
+    assert_eq!(m.token_slice().len(), 2);
     assert!(m.token_slice().len() <= before + f.produced.len());
     // The ids of the removed tokens stay used: the next token is a new one.
     assert_eq!(m.next_id(), 7);
@@ -990,4 +991,45 @@ fn an_ordinary_reset_place_that_is_also_an_input_reports_only_the_unconsumed_tok
     );
     assert_eq!(place(&m, 0), Vec::<u64>::new());
     assert_eq!(place(&m, 1), vec![3]);
+}
+
+// NET-010, NET-011, FIRE-004: a reset place that is an input with weight 2 and is fed by another transition; replay
+// repeats the reset and a later firing may fill the place again.
+#[test]
+fn a_reset_place_may_be_fed_by_another_transition_and_replay_repeats_the_reset() {
+    // Places: 0 is reset by transition 0 (and consumes two tokens from it), 1 is a source, 2 a sink.
+    let ts = vec![
+        Transition {
+            pre: vec![2, 0, 0],
+            post: vec![0, 0, 1],
+            requests: vec![],
+            withdraw: vec![0],
+        },
+        Transition {
+            pre: vec![0, 1, 0],
+            post: vec![1, 0, 0],
+            requests: vec![],
+            withdraw: vec![],
+        },
+    ];
+    let net = Net::new(3, vec![], ts).unwrap();
+    let counts = [4, 1, 0];
+    let mut m = Marking::initial(&net, &counts, T0).unwrap();
+    let b = Binding {
+        consumed: vec![vec![3, 1], vec![], vec![]],
+    };
+    let f = m.fire(&net, 0, b).unwrap();
+    let mut journal = vec![f.entry.clone()];
+    // Two tokens consumed, the other two removed by the reset; the sink gets a new token with a new id.
+    assert_eq!(
+        f.withdrawn.iter().map(|k| k.id).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert!(place(&m, 0).is_empty());
+    assert_eq!(place(&m, 2), vec![5]);
+    // The other transition fills the reset place again; the id is a new one.
+    let g = m.fire(&net, 1, m.lowest_binding(&net, 1).unwrap()).unwrap();
+    journal.push(g.entry);
+    assert_eq!(place(&m, 0), vec![6]);
+    assert_eq!(Marking::replay(&net, &counts, T0, &journal).unwrap(), m);
 }

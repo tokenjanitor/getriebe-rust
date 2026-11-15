@@ -93,7 +93,8 @@ pub enum Output {
 }
 
 /// What a firing changed: its journal entry (with the consumed tokens), the produced tokens in id order, one output
-/// per request of the transition, in order, and the tokens it removed from its reset places, in id order (NET-010, NET-011).
+/// per request of the transition, in order, and the tokens it removed from its reset places, in id order (NET-010,
+/// NET-011).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Firing {
     pub entry: JournalEntry,
@@ -1742,8 +1743,8 @@ impl Marking {
         removed
     }
 
-    /// NET-010: the tokens that a firing removes from its reset places in terms of the marking `m0` before it; see `fire`. `m1` is the
-    /// marking after `fire`, and `r` the tokens that `apply_withdraw` returned from it.
+    /// NET-010: the tokens that a firing removes from its reset places in terms of the marking `m0` before it; see
+    /// `fire`. `m1` is the marking after `fire`, and `r` the tokens that `apply_withdraw` returned from it.
     proof fn lemma_withdrawn(
         net: SpecNet,
         m0: SpecMarking,
@@ -1784,9 +1785,9 @@ impl Marking {
         crate::proofs::lemma_fire_spares_unfed(net, m0, t, b);
         crate::proofs::lemma_fire_effect(net, m0, t, b);
         crate::proofs::lemma_fire_times(net, m0, t, b);
-        assert forall|p: int| 0 <= p < net.places && #[trigger] ws.contains(p as nat) implies m1.tokens[p] == m0.tokens[p].difference(
-            b[p].to_set(),
-        ) by {
+        assert forall|p: int|
+            0 <= p < net.places && #[trigger] ws.contains(p as nat) implies m1.tokens[p]
+            == m0.tokens[p].difference(b[p].to_set()) by {
             let k = choose|k: int| 0 <= k < ws.len() && ws[k] == p as nat;
             assert(net.transitions[t as int].post[ws[k] as int] == 0);
         }
