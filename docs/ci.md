@@ -74,7 +74,7 @@ the exit code is 1 if anything did.
 | `model-based-fresh` | 3 min | the fixed traces in `crates/statur-shell/tests/traces`, which run with the tests of S0, are current with the model (`models/quint/traces.sh check`); fresh traces with a random seed are replayed against the shell |
 | `quint-apalache` | 10 min | bounded model checking with Apalache |
 | `quint-tlc` | 30 min | TLC on the configuration `effects`, with liveness; weekly on all configurations (2 h) |
-| `quint-mutants` | 15 min | every mutant violates its property under TLC |
+| `quint-mutants` | 25 min | every mutant violates its property under TLC |
 | `bench` | 2 min | `scripts/bench.sh --quick`, for the trend only; the reference numbers come from the full run in S3 |
 
 ## S3: checkpoints
