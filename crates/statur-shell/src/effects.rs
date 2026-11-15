@@ -52,7 +52,8 @@ pub struct Config {
     /// The share of its lease, in percent, that must be left when an attempt would be handed out; with less, the
     /// attempt is not handed out and its lease expires (CONC-010). The last attempt is handed out regardless. Values
     /// above 100 count as 100, and 100 hands an attempt out only if the clock has not moved since its lease was
-    /// written.
+    /// written. The engine rejects a deployment with a lease that is not longer than this share of it, rounded up to a
+    /// millisecond (LANG-009, `engine::lease_margin`); at 100 that is every lease.
     pub margin: u64,
     /// How many attempts may be with handlers at a time; the engine runs as many handler threads. 0 counts as 1.
     pub handlers: usize,

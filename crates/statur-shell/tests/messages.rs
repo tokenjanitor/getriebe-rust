@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use statur_shell::engine::{Config, Delivery, Embedding, Engine, Rejection};
+use statur_shell::engine::{Config, Delivery, Embedding, Engine, Rejection, Start};
 use statur_shell::handler::Handlers;
 use statur_shell::machine::{self, Command, Notice};
 use statur_shell::{TestClock, outbox, timers};
@@ -221,15 +221,7 @@ fn engine(
             let _ = tx.send(n);
         }),
     };
-    let engine = Engine::start(
-        store,
-        reader,
-        two,
-        Arc::new(clock.clone()),
-        config,
-        embedding,
-    )
-    .unwrap();
+    let engine = Engine::start(store, reader, Arc::new(clock.clone()), config, embedding).unwrap();
     (engine, rx, two, stuck)
 }
 
@@ -244,7 +236,7 @@ fn the_engine_tells_what_became_of_a_message() {
     let scratch = Scratch::new("the_engine_tells_what_became_of_a_message");
     let clock = TestClock::new(1_000);
     let (engine, notices, two, stuck) = engine(&scratch, &clock);
-    let id = engine.create(two, Data::new()).unwrap();
+    let id = engine.create(Start::Version(two), Data::new()).unwrap();
     engine.wait_idle().unwrap();
     clock.set(1_010);
     let amount = |v| {
@@ -287,7 +279,7 @@ fn the_engine_tells_what_became_of_a_message() {
     assert_eq!(message(G_NAME, "m1", amount(3)), Delivery::AlreadyAccepted);
 
     // A message waits where no gateway takes it, and keeps the next one out.
-    let other = engine.create(stuck, Data::new()).unwrap();
+    let other = engine.create(Start::Version(stuck), Data::new()).unwrap();
     engine.wait_idle().unwrap();
     assert!(matches!(
         engine.message(other, G_NAME, "m1", amount(1)).unwrap(),
