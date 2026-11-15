@@ -154,16 +154,24 @@ tlc() {
   done
 }
 
+# mutant_file <module>: write _tlc/<module>.qnt with only that module of mutants.qnt. Quint hands the whole parsed
+# file to Apalache as one JSON string, and for all mutants together that string is longer than Node.js allows.
+mutant_file() {
+  sed -n "/^module $1 {\$/,/^}\$/p" mutants.qnt | sed 's|from "\./protocol"|from "../protocol"|' > "_tlc/$1.qnt"
+  grep -q "^module $1 {" "_tlc/$1.qnt" || fail "no module $1 in mutants.qnt"
+}
+
 mutants() {
   tla2tools; tla_library
   while read -r name expected config; do
     local module="${config}_$name"
+    mutant_file "$module"
     if [[ "$expected" == terminal ]]; then
-      compile mutants.qnt "$module" Safety
+      compile "_tlc/$module.qnt" "$module" Safety
       out=$(run_tlc "$module")
       grep -q 'Error: Deadlock reached' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: no unresolved terminal state"; }
     else
-      compile mutants.qnt "$module" "$expected"
+      compile "_tlc/$module.qnt" "$module" "$expected"
       out=$(run_tlc "$module" -deadlock)
       grep -q 'Error: Invariant q_inv is violated' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name: $expected holds"; }
     fi

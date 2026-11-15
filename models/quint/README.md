@@ -281,23 +281,23 @@ table when the model changes.
 
 | Check | Configuration | Result |
 |---|---|---|
-| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios` | 22, 15 and 1 pass, all of them |
-| simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers` | no violation of `Safety` |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 25 min |
-| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 24 min |
-| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 50 min |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,029,120 distinct states, depth 34 |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 1,372,054 distinct states, depth 27; with `withdraw` 5.5 min |
-| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 27, 24 s |
-| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 71 s, 29 s, 103 s. `full` takes about 20 min for 4 steps and is not checked by default; 6 steps of `effects` take more than 10 min |
-| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 28 of 28 invariant mutants detected; the six terminal-state mutants need TLC |
-| mutants, TLC | as named in `mutations.txt` | 32 of 32 detected (all but `withdraw_closes_all` and `busy_answered_as_already`, which the simulator detects); counterexamples of 2 to 22 states; 22 min |
+| scenarios (`quint test`) | `scenarios`, `workflowScenarios`, `messageScenarios` | 22, 18 and 1 pass, all of them |
+| simulation (`quint run`, 40 steps, 2000 runs each) | `full`, `effects`, `messages`, `mixed`, `withdraw`, `gateway`, `timers`, `names` | no violation of `Safety` |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `effects`: one instance, two shell workers, one effect with two attempts, one timer, one crash, one store error | no error; 11,914,410 distinct states, depth 39, 47 min |
+| TLC, exhaustive: invariants, terminal states | `messages`: two instances, two messages in each direction, one shell worker, one crash, one store error | no error; 48,141,933 distinct states, depth 48, 59 min |
+| TLC, exhaustive: invariants, terminal states | `mixed`: two instances, one effect and two messages from one of them, two shell workers, one crash | no error; 102,456,969 distinct states, depth 49, 75 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `withdraw`: one instance, one effect with two attempts and one timer, both withdrawable, one shell worker, one crash, one store error | no error; 2,029,120 distinct states, depth 34, 7 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `gateway`: one instance, one timer it may withdraw, one catch, two messages from outside of one name, each sent up to twice, one shell worker, one crash, one store error | no error; 996,442 distinct states, depth 27, 3 min |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `timers`: one instance, two timers that firings may withdraw, two shell workers, one crash, one store error | no error; 137,517 distinct states, depth 26, 32 s |
+| TLC, exhaustive: invariants, terminal states, `EventuallyResolved` | `names`: one instance with two catches, two message names, three messages from outside of which two share an id under different names, each sent up to twice, one shell worker, one crash, one store error | no error; 343,222 distinct states, depth 27, 56 s |
+| Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 172 s for the three. `full` takes about 20 min for 4 steps and is not checked by default; 6 steps of `effects` take more than 10 min |
+| mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 31 of 31 invariant mutants detected; the six terminal-state mutants need TLC |
+| mutants, TLC | as named in `mutations.txt` | 37 of 37 detected; counterexamples of 2 to 22 states; 6 min |
 | model-based tests of the shell (fixed set, seed 1) | `scenarios`, `shell` | 16 scenarios and 10 simulated runs replay against the shell; the counterexamples of 15 of 15 invariant mutants of `shell` part from it |
 
-The rows of `effects`, `messages` and `mixed` come from the run before withdraw and messages from outside were added:
-in those configurations the new parts are switched off, so their behaviour is unchanged. The rows of `withdraw`,
-`gateway` and `timers` were measured before the last additions to `WithdrawTakesBack` and `InboxConsumedInCommitOrder`.
-The next weekly run of S2 checks everything on the current model.
+The times of this run were measured while other work kept all cores busy (load average 20 to 44 on 12 cores),
+and are 1.5 to 2.5 times those of an idle machine: there, with the same state counts, `effects` took 25 min, `messages`
+24 min and `mixed` 50 min.
 
 TLC carries the exhaustive check. Apalache adds a symbolic check of short runs; its cost grows steeply with the depth
 for this model (records, maps and lists in every state), so it is not the main evidence.
@@ -311,6 +311,9 @@ for this model (records, maps and lists in every state), so it is not the main e
 - The output uses the standard modules `Apalache` (for `:=`) and `Variants`. They ship inside the Apalache jar;
   `check.sh` extracts them for TLC.
 - The compiler writes log lines of the Apalache server to standard output before the module; `check.sh` cuts them off.
+- The compiler hands the whole parsed file to the Apalache server as one JSON string. For all mutants in one file
+  that string grows past the limit of Node.js (`RangeError: Invalid string length`), so `check.sh` compiles each
+  mutant from a file holding only its module.
 - Names are prefixed with the module path (`effects_protocol_...`), so TLC counterexamples are readable but long.
 - Sum types are avoided in the model (records with a `kind` field instead), so the `Variants` module is not exercised.
 
