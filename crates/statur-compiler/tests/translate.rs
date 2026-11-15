@@ -856,7 +856,8 @@ fn the_examples_compile_and_deploy() {
     }
     files.sort();
     // the intro examples form one bundle; the main examples are separate models, compiled one by one
-    // (the collaboration example is a draft that waits for messages between instances, and is checked on its own)
+    // (the collaboration example is a draft that waits for messages between instances; examples.rs checks it with the
+    // other drafts)
     let draft = |n: &str| ["intro/ordering.statur", "intro/payment.statur"].contains(&n);
     let intro: Vec<(&str, &str)> = files
         .iter()

@@ -61,7 +61,7 @@ names is checked in review.
 | DATA-004 | data.md | open | crates/statur-store/src/driver.rs::check, crates/statur-store/tests/driver.rs, crates/statur-store/tests/differential.rs, crates/statur-store/tests/crash.rs, crates/statur-shell/tests/crash_recovery.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/messages.rs |
 | DATA-005 | data.md | tested | crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-store/src/driver.rs::check, crates/statur-shell/tests/guards.rs, crates/statur-store/src/expr.rs, crates/statur-store/tests/deploy.rs |
 | DATA-006 | data.md | tested | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type, crates/statur-store/src/expr.rs, crates/statur-store/tests/data.rs, crates/statur-store/tests/differential.rs, crates/statur-compiler/tests/translate.rs::conditions_compare_enum_values |
-| DATA-007 | data.md | open | crates/statur-compiler/tests/diagnostics.rs::msg_out, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-compiler/tests/translate.rs::messages_agree_after_the_naming_of_calls, crates/statur-store/tests/exec.rs, crates/statur-store/tests/messages.rs, crates/statur-shell/tests/messages.rs |
+| DATA-007 | data.md | open | crates/statur-compiler/tests/diagnostics.rs::msg_out, crates/statur-store/tests/deploy.rs, crates/statur-store/tests/differential.rs, crates/statur-compiler/tests/translate.rs::messages_agree_after_the_naming_of_calls, crates/statur-store/tests/exec.rs, crates/statur-store/tests/messages.rs, crates/statur-shell/tests/messages.rs, crates/statur-compiler/tests/diagnostics.rs::msg_data |
 | DATA-008 | data.md | open | - |
 | DATA-009 | data.md | open | - |
 | NET-001 | net.md | proven | crates/statur-core/src/proofs.rs::lemma_initial_is_marking, crates/statur-core/src/net.rs::Net::new, crates/statur-core/src/proofs.rs::lemma_fire_fresh, crates/statur-core/src/rows.rs::lemma_rows_marking, crates/statur-core/tests/net.rs |
@@ -91,7 +91,7 @@ names is checked in review.
 | TRANS-013 | translation.md | open | crates/statur-compiler/src/translate.rs, crates/statur-compiler/tests/translate.rs::a_timer_catch_waits_for_its_timer, crates/statur-compiler/tests/translate.rs::message_catches_share_the_place_of_their_name, crates/statur-compiler/tests/translate.rs::several_incoming_edges_get_one_transition_each |
 | TRANS-014 | translation.md | open | crates/statur-compiler/src/translate.rs, crates/statur-compiler/tests/translate.rs::an_event_based_gateway_takes_the_timer_when_no_message_comes, crates/statur-compiler/tests/translate.rs::the_first_timer_withdraws_the_others, crates/statur-compiler/tests/translate.rs::several_incoming_edges_get_one_transition_each, crates/statur-compiler/tests/diagnostics.rs::eventgw_target |
 | TRANS-015 | translation.md | open | crates/statur-compiler/src/translate.rs, crates/statur-compiler/tests/translate.rs::an_embedded_sub_process_runs_in_place, crates/statur-compiler/tests/translate.rs::a_standard_loop_tests_after_each_run |
-| TRANS-016 | translation.md | open | crates/statur-compiler/tests/diagnostics.rs::call_missing, crates/statur-compiler/tests/diagnostics.rs::call_data, crates/statur-compiler/src/translate.rs, crates/statur-compiler/tests/translate.rs::a_call_activity_copies_its_data_in_and_out, crates/statur-compiler/tests/translate.rs::a_call_starts_from_unset_variables, crates/statur-compiler/tests/translate.rs::messages_agree_after_the_naming_of_calls, crates/statur-compiler/tests/translate.rs::a_call_keeps_its_names |
+| TRANS-016 | translation.md | open | crates/statur-compiler/tests/diagnostics.rs::call_missing, crates/statur-compiler/tests/diagnostics.rs::call_data, crates/statur-compiler/src/translate.rs, crates/statur-compiler/tests/translate.rs::a_call_activity_copies_its_data_in_and_out, crates/statur-compiler/tests/translate.rs::a_call_starts_from_unset_variables, crates/statur-compiler/tests/translate.rs::messages_agree_after_the_naming_of_calls, crates/statur-compiler/tests/translate.rs::a_call_keeps_its_names, crates/statur-compiler/tests/diagnostics.rs::msg_target, crates/statur-compiler/tests/diagnostics.rs::message_start_name, crates/statur-compiler/tests/diagnostics.rs::msg_data |
 | TRANS-017 | translation.md | open | - |
 | TRANS-018 | translation.md | open | - |
 | TRANS-019 | translation.md | open | - |
@@ -99,7 +99,7 @@ names is checked in review.
 | TRANS-021 | translation.md | open | - |
 | TRANS-022 | translation.md | open | - |
 | TRANS-023 | translation.md | open | - |
-| TRANS-024 | translation.md | open | - |
+| TRANS-024 | translation.md | open | crates/statur-compiler/tests/diagnostics.rs::msg_target, crates/statur-compiler/tests/diagnostics.rs::message_start_name_and_other_starts |
 | TRANS-025 | translation.md | open | - |
 | TRANS-026 | translation.md | open | - |
 | TRANS-027 | translation.md | open | - |
@@ -140,7 +140,7 @@ names is checked in review.
 | LANG-005 | notation.md | open | crates/statur-compiler/src/check.rs::exhaustive, crates/statur-compiler/tests/diagnostics.rs::xor_without_default, crates/statur-compiler/tests/diagnostics.rs::edge_cond |
 | LANG-006 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::flow_cross_scope |
 | LANG-007 | notation.md | tested | crates/statur-compiler/src/diag.rs, crates/statur-compiler/tests/diagnostics.rs::every_diagnostic_has_code_file_line_sentence_and_hint, crates/statur-compiler/tests/diagnostics.rs::several_diagnostics_per_run, crates/statur-compiler/tests/examples.rs::staturc_checks_files |
-| LANG-008 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::call_cycle |
+| LANG-008 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::call_cycle, crates/statur-compiler/tests/diagnostics.rs::messages_into_a_cycle_of_calls |
 | LANG-009 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::duration, crates/statur-compiler/tests/diagnostics.rs::attr, crates/statur-compiler/tests/translate.rs::effects_take_their_settings_from_the_task_the_process_and_the_defaults |
 | LANG-010 | notation.md | tested | crates/statur-compiler/src/graph.rs, crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/examples.rs::examples_round_trip, crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::syntax, crates/statur-compiler/tests/diagnostics.rs::node_unknown, crates/statur-compiler/tests/examples.rs::checks_work_on_graphs, crates/statur-compiler/tests/examples.rs::introductory_examples_pass_the_checks, crates/statur-compiler/tests/translate.rs::the_translation_works_on_graphs |
 | LANG-011 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::not_yet, crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/examples.rs::drafts_wait_for_their_constructs |
@@ -148,9 +148,9 @@ names is checked in review.
 | LANG-013 | notation.md | open | - |
 | LANG-014 | notation.md | open | - |
 | LANG-015 | notation.md | open | - |
-| LANG-016 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |
-| LANG-017 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |
-| LANG-018 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet |
+| LANG-016 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet, crates/statur-compiler/tests/diagnostics.rs::corr_type, crates/statur-compiler/tests/diagnostics.rs::corr_many, crates/statur-compiler/tests/diagnostics.rs::corr_write, crates/statur-compiler/tests/diagnostics.rs::corr_write_only_where_out_is_taken, crates/statur-compiler/tests/examples.rs::drafts_wait_for_their_constructs |
+| LANG-017 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet, crates/statur-compiler/tests/diagnostics.rs::message_attributes, crates/statur-compiler/tests/diagnostics.rs::msg_target, crates/statur-compiler/tests/diagnostics.rs::msg_key, crates/statur-compiler/tests/diagnostics.rs::msg_data, crates/statur-compiler/tests/examples.rs::drafts_wait_for_their_constructs, crates/statur-compiler/tests/diagnostics.rs::msg_target_behind_a_broken_call, crates/statur-compiler/tests/diagnostics.rs::messages_into_a_cycle_of_calls, crates/statur-compiler/tests/diagnostics.rs::msg_key_after_corr_type, crates/statur-compiler/tests/diagnostics.rs::msg_data_once_per_variable |
+| LANG-018 | notation.md | open | crates/statur-compiler/tests/examples.rs::whole_grammar_round_trips, crates/statur-compiler/tests/diagnostics.rs::not_yet, crates/statur-compiler/tests/diagnostics.rs::corr_write, crates/statur-compiler/tests/diagnostics.rs::corr_missing, crates/statur-compiler/tests/diagnostics.rs::message_start_name, crates/statur-compiler/tests/diagnostics.rs::messages_into_a_cycle_of_calls, crates/statur-compiler/tests/diagnostics.rs::message_start_name_and_other_starts, crates/statur-compiler/tests/examples.rs::drafts_wait_for_their_constructs |
 | LANG-019 | notation.md | open | - |
 | LANG-020 | notation.md | open | - |
 | LANG-021 | notation.md | open | - |

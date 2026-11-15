@@ -100,21 +100,32 @@ fn introductory_examples_pass_the_checks() {
     assert_eq!(processes.len(), files.len());
 }
 
-// LANG-011: a draft reads, and only the constructs that are not translated yet stand in its way.
+// LANG-011: the drafts read, and only the constructs that are not translated yet stand in their way. They are checked
+// as one bundle, so that the messages between them pass the checks of LANG-016 to LANG-018.
 #[test]
 fn drafts_wait_for_their_constructs() {
     let files = examples();
+    let sources: Vec<Source> = DRAFTS
+        .iter()
+        .map(|draft| {
+            let (file, text) = files
+                .iter()
+                .find(|(f, _)| f == draft)
+                .unwrap_or_else(|| panic!("{draft} is missing"));
+            Source { file, text }
+        })
+        .collect();
+    let diagnostics = check(&sources).expect_err("the drafts use constructs of later milestones");
     for draft in DRAFTS {
-        let (file, text) = files
-            .iter()
-            .find(|(f, _)| f == draft)
-            .unwrap_or_else(|| panic!("{draft} is missing"));
-        let diagnostics = check(&[Source { file, text }]).expect_err(draft);
         assert!(
-            diagnostics.iter().all(|d| d.code == Code::NotYet),
-            "{draft}: {diagnostics:?}"
+            diagnostics.iter().any(|d| d.file == *draft),
+            "{draft} has no E-NOT-YET"
         );
     }
+    assert!(
+        diagnostics.iter().all(|d| d.code == Code::NotYet),
+        "{diagnostics:?}"
+    );
 }
 
 // LANG-010: the checks take graphs from any reader; here, a graph changed after reading.
