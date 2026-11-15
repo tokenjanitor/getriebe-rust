@@ -402,7 +402,7 @@ impl Marking {
 
 impl Net {
     /// A net with `places` places, the inbox places `inbox` and the transitions `transitions`, if it is well formed.
-    /// NET-001, NET-006, NET-007
+    /// NET-001, NET-006, NET-007, NET-010
     pub fn new(places: usize, inbox: Vec<usize>, transitions: Vec<Transition>) -> (r: Result<Net, NetError>)
         ensures
             r matches Ok(n) ==> n@ == spec_net(places, inbox@, transitions@),
@@ -476,7 +476,7 @@ impl Net {
         ensures
             r == self@.inbox.contains(p as nat),
     {
-        is_inbox(self.inbox.as_slice(), p)
+        contains_place(self.inbox.as_slice(), p)
     }
 }
 
@@ -536,11 +536,11 @@ fn check_transition(
     {
         assert(tr@.requests[i as int] == tr.requests@[i as int]@);
         let ok = match tr.requests[i] {
-            Request::Effect { result, failure } => is_inbox(inbox.as_slice(), result) && is_inbox(
+            Request::Effect { result, failure } => contains_place(inbox.as_slice(), result) && contains_place(
                 inbox.as_slice(),
                 failure,
             ) && result != failure,
-            Request::Timer { place, .. } => is_inbox(inbox.as_slice(), place),
+            Request::Timer { place, .. } => contains_place(inbox.as_slice(), place),
         };
         if !ok {
             return Err(NetError::Request { transition: index, index: i });
@@ -552,10 +552,12 @@ fn check_transition(
 
 /// Checks the withdrawn places of transition `tr`, number `index`, of the net `n` with the inbox places `inbox`: each
 /// is an inbox place, listed once, and no request of `tr` answers into it. NET-010
-fn check_withdraw(inbox: &Vec<usize>, tr: &Transition, index: usize, Ghost(n): Ghost<SpecNet>) -> (r: Result<
-    (),
-    NetError,
->)
+fn check_withdraw(
+    inbox: &Vec<usize>,
+    tr: &Transition,
+    index: usize,
+    Ghost(n): Ghost<SpecNet>,
+) -> (r: Result<(), NetError>)
     requires
         n.inbox == place_set(inbox@),
     ensures
@@ -579,7 +581,7 @@ fn check_withdraw(inbox: &Vec<usize>, tr: &Transition, index: usize, Ghost(n): G
     {
         let p = tr.withdraw[k];
         assert(w[k as int] == p as nat);
-        if !is_inbox(inbox.as_slice(), p) {
+        if !contains_place(inbox.as_slice(), p) {
             return Err(NetError::Withdraw { transition: index, index: k });
         }
         let mut c: usize = 0;
@@ -1049,7 +1051,7 @@ impl Marking {
             use_type_invariant(net);
             self.lemma_marking(net@);
         }
-        if self.places != net.places || p >= net.places || !is_inbox(net.inbox.as_slice(), p) {
+        if self.places != net.places || p >= net.places || !contains_place(net.inbox.as_slice(), p) {
             return Err(InboxError::NotInbox);
         }
         match self.apply_inbox(Ghost(net@), p, time) {
@@ -1679,7 +1681,7 @@ impl Marking {
             decreases self.tokens.len() - i,
         {
             let k = self.tokens[i];
-            let gone = is_inbox(ws, k.place);
+            let gone = contains_place(ws, k.place);
             let ghost before = tokens@;
             let ghost before_removed = removed@;
             if gone {
@@ -1741,8 +1743,8 @@ impl Marking {
         removed
     }
 
-    /// The withdrawn tokens of a firing in terms of the marking before it; see `fire`. `m1` is the marking after
-    /// `fire`, `self` the marking after withdrawing, and `r` the tokens `apply_withdraw` returned.
+    /// NET-010: the withdrawn tokens of a firing in terms of the marking `m0` before it; see `fire`. `m1` is the
+    /// marking after `fire`, and `r` the tokens that `apply_withdraw` returned from it.
     proof fn lemma_withdrawn(
         net: SpecNet,
         m0: SpecMarking,
@@ -1918,8 +1920,8 @@ impl Marking {
         Ok(k)
     }
 
-    /// FIRE-004: replays journal `j` from the initial marking with `counts[p]` tokens in place `p` and the start time
-    /// `start`.
+    /// FIRE-004, NET-010: replays journal `j` from the initial marking with `counts[p]` tokens in place `p` and the
+    /// start time `start`; every firing empties its withdrawn places.
     pub fn replay(
         net: &Net,
         counts: &[usize],
@@ -2005,7 +2007,7 @@ impl Marking {
                     }
                 },
                 JournalEntry::Inbox { place, time } => {
-                    if *place >= net.places || !is_inbox(net.inbox.as_slice(), *place) {
+                    if *place >= net.places || !contains_place(net.inbox.as_slice(), *place) {
                         proof {
                             assert(step(net@, before, jj[i as int]) is None);
                             assert(replay(net@, w, start as nat, jj.subrange(0, i + 1)) is None);
@@ -2204,25 +2206,25 @@ fn outputs_at(requests: &[Request], now: Timestamp) -> (r: Option<Vec<Output>>)
     Some(v)
 }
 
-/// Whether `p` is one of the places `inbox`.
-fn is_inbox(inbox: &[usize], p: usize) -> (r: bool)
+/// Whether `p` is one of the places `v` (the inbox places of a net, or the withdrawn places of a transition).
+fn contains_place(v: &[usize], p: usize) -> (r: bool)
     ensures
-        r == place_set(inbox@).contains(p as nat),
+        r == place_set(v@).contains(p as nat),
 {
     proof {
-        lemma_place_set(inbox@);
+        lemma_place_set(v@);
     }
     let mut i: usize = 0;
-    while i < inbox.len()
+    while i < v.len()
         invariant
-            i <= inbox@.len(),
-            forall|k: int| 0 <= k < i ==> inbox@[k] != p,
-        decreases inbox.len() - i,
+            i <= v@.len(),
+            forall|k: int| 0 <= k < i ==> v@[k] != p,
+        decreases v.len() - i,
     {
-        if inbox[i] == p {
+        if v[i] == p {
             proof {
-                lemma_place_set(inbox@);
-                assert(inbox@[i as int] as nat == p as nat);
+                lemma_place_set(v@);
+                assert(v@[i as int] as nat == p as nat);
             }
             return true;
         }

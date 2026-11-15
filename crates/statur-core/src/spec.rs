@@ -245,10 +245,7 @@ pub open spec fn withdraw(m: SpecMarking, ws: Set<nat>) -> SpecMarking {
 }
 
 /// A firing with its withdrawn places emptied. NET-003, NET-010
-pub open spec fn fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking
-    recommends
-        enabled_by(net, m, t, b),
-{
+pub open spec fn fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking {
     withdraw(fire(net, m, t, b), net.transitions[t as int].withdraw.to_set())
 }
 

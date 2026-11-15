@@ -823,4 +823,20 @@ fn net_checks_withdrawn_places() {
     assert_eq!(with_withdraw(GATE, vec![TIMER_B]), bad(GATE, 0));
     // Both timer places, and its own input place, are fine for a transition without requests.
     assert_eq!(with_withdraw(TAKE_A, vec![TIMER_A, TIMER_B]), Ok(()));
+    // The result and the failure place of an effect of the same transition.
+    let effect = |ws: Vec<usize>| {
+        let ts = vec![Transition {
+            pre: vec![1, 0, 0],
+            post: vec![0, 0, 0],
+            requests: vec![Request::Effect {
+                result: 1,
+                failure: 2,
+            }],
+            withdraw: ws,
+        }];
+        Net::new(3, vec![1, 2], ts).map(|_| ())
+    };
+    assert_eq!(effect(vec![1]), bad(0, 0));
+    assert_eq!(effect(vec![2]), bad(0, 0));
+    assert_eq!(effect(vec![]), Ok(()));
 }

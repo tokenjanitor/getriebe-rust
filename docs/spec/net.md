@@ -53,14 +53,13 @@ All statements are proven in [proofs.rs](../../crates/statur-core/src/proofs.rs)
 - Inbox tokens (NET-009): `write_inbox` adds one token, `lemma_write_inbox` shows its effect, and
   `lemma_ids_never_reused` covers the ids that inbox entries issue together with those of firings (NET-005).
 - Withdraw (NET-010): `SpecTransition.withdraw` lists the withdrawn places, and `well_formed` requires inbox places,
-  each listed once, none of them a place that a request of the same transition answers into (`answers_into`), so a
-  firing does not take back what it asks for. `fire_withdraw` is `fire` followed by `withdraw`, which empties those
-  places and drops their timestamps. `lemma_fire_without_withdraw` shows that a transition without withdrawn
-  places fires exactly as `fire`, and `lemma_fire_withdraw` relates the result to `fire` for the others, so the
-  statements about `fire` (NET-003 to NET-008) carry over. `step`, and so replay, fires with `fire_withdraw`, and so
-  does the executable `Marking::fire`; `Net::new` checks the conditions. `Firing::withdrawn` reports the removed
-  tokens in id order with their timestamps: for each withdrawn place, the tokens it held before the firing that the
-  binding does not consume, so that the store can delete them without a scan.
+  each listed once, none of them a place that a request of the same transition answers into (`answers_into`).
+  `fire_withdraw` is `fire` followed by `withdraw`, which empties those places. `lemma_fire_without_withdraw` shows
+  that a transition without withdrawn places fires exactly as `fire`, and `lemma_fire_withdraw` relates the result to
+  `fire` for the others, so the proofs of NET-001 to NET-009 and FIRE-004 carry over. `step`, and so replay, and the
+  executable `Marking::fire` fire with `fire_withdraw`; `Net::new` checks the conditions. `Firing::withdrawn` holds
+  the removed tokens in id order with their timestamps: per withdrawn place, its tokens before the firing that the
+  binding does not consume.
 - Replay (FIRE-004): a journal entry is a firing or an inbox token, `step` applies either, and `lemma_replay_extends`
   and `lemma_replay_extends_inbox` show that the journal extended by an entry replays to the new live marking.
 

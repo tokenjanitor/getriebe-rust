@@ -711,9 +711,10 @@ pub proof fn lemma_fire_without_withdraw(net: SpecNet, m: SpecMarking, t: nat, b
 
 // ---- FIRE-004 ----
 
-/// FIRE-004: if the journal of an instance replays to its live marking `m`, then after a firing the journal extended
-/// by the entry of that firing replays to the new live marking. With `replay(net, counts, start, [])` equal to
-/// `Some(initial(counts, start))`, every live marking reached by firings and inbox writes is the replay of its journal.
+/// FIRE-004, NET-010: if the journal of an instance replays to its live marking `m`, then after a firing (with its
+/// withdrawn places emptied) the journal extended by the entry of that firing replays to the new live marking. With
+/// `replay(net, counts, start, [])` equal to `Some(initial(counts, start))`, every live marking reached by firings and
+/// inbox writes is the replay of its journal.
 pub proof fn lemma_replay_extends(
     net: SpecNet,
     counts: Seq<nat>,
