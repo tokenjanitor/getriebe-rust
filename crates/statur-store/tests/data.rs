@@ -358,7 +358,7 @@ fn the_firing_step_respects_guards() {
                 guard: Some(expr::ge(expr::var("level"), expr::int(0))),
                 ..TransitionSpec::default()
             },
-            // 1: holds until `flag` is set, and sets it; its data function reads `state` once that is set.
+            // 1: holds while `flag` is false, and sets it to true.
             TransitionSpec {
                 guard: Some(expr::not(expr::eq(expr::var("flag"), expr::boolean(true)))),
                 data: vec![Assignment::set("flag", expr::boolean(true))],

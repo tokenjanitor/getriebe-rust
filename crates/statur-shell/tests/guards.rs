@@ -177,8 +177,8 @@ fn approval_description() -> Description {
 }
 
 // DATA-005, EXEC-003, CONC-009, FIRE-011: the guard of transition 1 reads `approved`, which is unset until the result
-// of the effect writes it. Until then the guard cannot be evaluated: the machine reports it once at that version and
-// does not evaluate it again, not even for the periodic scan. The result changes the instance and writes `approved`;
+// of the effect writes it. Until then the guard cannot be evaluated: the machine reports it once at that version, and
+// the read that the periodic scan causes passes over it and reports nothing again. The result changes the instance and writes `approved`;
 // then the guard holds, transition 1 fires, and the instance completes.
 #[test]
 fn a_guard_that_a_result_makes_true_lets_its_transition_fire() {

@@ -39,7 +39,8 @@ impl Refused {
 
 /// The first enabled transition of `net` in `m` in cyclic order after `last` (from 0 if `last` is `None`), with the
 /// binding of the lowest token ids, skipping the transitions in `skip`. `None` if no other transition is enabled.
-/// Enabled here means enabled in the net; `prepare` adds the guards and data functions. CONC-003, CONC-004
+/// Enabled here means enabled in the net; `prepare` goes through the same cyclic order and adds the guards and data
+/// functions. CONC-003, CONC-004
 pub fn choose(
     net: &Net,
     m: &Marking,
@@ -106,7 +107,9 @@ pub fn prepare(
 }
 
 /// Whether instance `instance` may have a firing: a transition enabled in the net whose guard holds or cannot be
-/// evaluated, so that a read reports it. Used by the scans (CONC-009).
+/// evaluated, so that a read reports it. Used by the scans (CONC-009). The scans evaluate guards without reporting
+/// them and know nothing of refusals: an instance whose guard was reported at its version gets a read from every
+/// periodic scan, which passes over the refused transition and reports nothing again.
 pub fn may_fire(net: &Net, description: &Description, instance: &Instance) -> bool {
     (0..net.transition_count()).any(|t| {
         instance.marking.is_enabled(net, t) && description.guard(t, &instance.data) != Ok(false)

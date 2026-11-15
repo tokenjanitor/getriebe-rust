@@ -19,7 +19,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 /// Version of the schema below, kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// The schema.
 ///
@@ -594,7 +594,6 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
             )));
         }
         let written = values.remove(&seq).unwrap_or_default();
-        let unset = written.values().any(Option::is_none);
         let record = match (kind.as_str(), transition, binding, place, time) {
             ("fire", Some(transition), Some(binding), None, None) => Record::Fire {
                 transition: index_of(transition, "transition")?,
@@ -606,7 +605,7 @@ fn read_journal(conn: &mut Connection, id: InstanceId) -> Result<Vec<Record>, St
             {
                 Record::Complete
             }
-            ("inbox", None, None, Some(place), Some(time)) if !unset => Record::Inbox {
+            ("inbox", None, None, Some(place), Some(time)) => Record::Inbox {
                 place: index_of(place, "place")?,
                 time: unsigned(time, "journal time")?,
                 answers: answered(id, position, index)?.ok_or_else(|| {

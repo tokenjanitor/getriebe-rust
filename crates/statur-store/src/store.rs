@@ -312,10 +312,9 @@ pub trait Store {
     /// and the other variables keep theirs, one outbox entry per request is stored with the id
     /// `(id, version + 1, index)` (FIRE-009), open, and for an effect at attempt 0 with the handler, attempt limit,
     /// lease duration and result variables of its spec and the copy of its input variables after the writes
-    /// (FIRE-010); the journal has the record with `seq = version + 1` and the writes
-    /// (DATA-004), and the instance has version `version + 1`. If the instance is complete then, the same transaction
-    /// completes it: the completion record follows with `seq = version + 2`, and the instance has version `version + 2`
-    /// (FIRE-008, STORE-011).
+    /// (FIRE-010); the journal has the record with `seq = version + 1` and the writes (DATA-004), and the instance has
+    /// version `version + 1`. If the instance is complete then, the same transaction completes it: the completion
+    /// record follows with `seq = version + 2`, and the instance has version `version + 2` (FIRE-008, STORE-011).
     ///
     /// Fails, in this order: `NoInstance`; `Completed`; `Stale`; `WrongNet`; the errors of the net core (`NotEnabled`,
     /// `IdsExhausted`, `DeadlineOverflow`); `OutOfRange` if a new id is above `MAX_STORED`; `WrongEffects` if
