@@ -44,9 +44,10 @@ decide ==> reject                          // default edge
   e message "name"`; `boundary id timer "PT30M" on host_id [nonint]` (interrupting unless `nonint`), whose outgoing edge
   is a normal edge; the other triggers are `boundary id message "stop" on host_id [out=a]` and `boundary id error "code"
   on host_id`, and an `error` without a text catches every error and every failure of a task (TRANS-006, TRANS-021). The
-  outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks.
+  outgoing edges of an `eventgw` must lead to `catch` nodes or `receive` tasks, which have no other incoming edge.
 - **Durations.** A subset of ISO 8601: `PnW`, or `PnDTnHnMnS` with any of the parts left out, in whole numbers (for
   example `P7D`, `PT30M`, `P1DT12H`). Years and months are not allowed, since their length depends on the calendar.
+  A duration is at most 2^63 - 1 milliseconds, the range of the store.
 - **Loops and multi-instance.** `[loop while=(expr)]` (compiled to a cycle, TRANS-012; explicit cycles through an
   `xor` remain allowed); `[multi=parallel over=collection]`, `[multi=sequential over=collection]`,
   `[multi=parallel count=3]`. Inside the node the current element is `item`. An expression as an attribute value is
@@ -148,8 +149,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
   gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
   sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
-  every node except an end node and an event sub-process has an outgoing edge, and a node with `loop` has exactly one
-  outgoing edge.
+  every node except an end node and an event sub-process has an outgoing edge, a start node has no incoming edge and an
+  end node no outgoing edge, every node except a start node, a boundary event and an event sub-process has an incoming
+  edge, and a node with `loop` has exactly one outgoing edge.
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than `receive`, a
   sub-process that is not an event sub-process, or a call activity (`E-BOUNDARY-HOST` otherwise). It names one trigger,
   `timer`, `message` or `error`. `nonint` makes it non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An
@@ -175,7 +177,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-XOR-NODEFAULT` | conditional split without default and not exhaustive | LANG-005, TRANS-003 |
 | `E-OR-CYCLE` | inclusive join inside a cycle | TRANS-004 |
 | `E-FLOW-CROSS-SCOPE` | edge crosses a sub-process boundary | LANG-006 |
-| `E-EVENTGW-TARGET` | event-based gateway leads to a node other than `catch` or `receive` | LANG-001 |
+| `E-EVENTGW-TARGET` | event-based gateway leads to a node other than `catch` or `receive`, or to one with another incoming edge | LANG-001, TRANS-014 |
 | `E-ERROR-NOCATCH` | error end without a catcher in an enclosing level | TRANS-006, LANG-015 |
 | `E-ERROR-AMBIGUOUS` | two catchers of one level with the same code, or two catch-alls | LANG-015 |
 | `E-CALL-CYCLE` | cycle of call activities | LANG-008 |
@@ -188,7 +190,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-DATA-TYPE` | `control` on a type without a finite domain, an empty range, an enum value listed twice | DATA-001 |
 | `E-MSG-OUT` | catch nodes, message boundary events and message starts of one message name (after the naming of TRANS-016) declare different `out` variables | DATA-007 |
 | `E-ATTR` | unknown attribute, a value of the wrong form, a missing required attribute, or an event the kind does not take | LANG-001 |
-| `E-DURATION` | duration outside the allowed subset of ISO 8601 | LANG-009 |
+| `E-DURATION` | duration outside the allowed subset of ISO 8601, or longer than 2^63 - 1 milliseconds | LANG-009 |
 | `E-BOUNDARY-HOST` | boundary event attached to something other than a task (not `receive`), sub-process or call activity | LANG-013 |
 | `E-EVENTSUB-EDGE` | edge into or out of an event sub-process | LANG-014 |
 | `E-START-MISSING` | process or block without a start node | LANG-001 |
@@ -198,6 +200,8 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-HOST-PARALLEL` | parallel branches reach a node with boundary events, or a scope with an event sub-process, without a join | LANG-012 |
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
+| `E-FLOW-START-END` | edge into a start node or out of an end node | LANG-012 |
+| `E-FLOW-ORPHAN` | node other than a start node, boundary event or event sub-process without an incoming edge | LANG-012 |
 | `E-LOOP-OUT` | node with `loop` and more than one outgoing edge | LANG-012 |
 | `E-SOUND-STUCK` | model check: a reachable state from which completion is not reachable, with a shortest run | SOUND-005 |
 | `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than the bound, with a shortest run | SOUND-006 |

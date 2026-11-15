@@ -232,6 +232,14 @@ pub fn duration_seconds(text: &str) -> Option<u64> {
     any.then_some(total)
 }
 
+/// The length of a duration in milliseconds, the unit of timers and leases, or `None` if it is outside the allowed
+/// subset of ISO 8601 or above the range of the store (`i64::MAX` milliseconds).
+pub fn duration_millis(text: &str) -> Option<u64> {
+    duration_seconds(text)?
+        .checked_mul(1000)
+        .filter(|&ms| ms <= i64::MAX as u64)
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
