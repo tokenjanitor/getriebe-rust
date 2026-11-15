@@ -10,11 +10,7 @@ use statur_compiler::{Code, Source, check, check_graphs, parse};
 
 /// Drafts that use constructs the compiler does not translate yet. They stay out of the bundle of the example files;
 /// `drafts_wait_for_their_constructs` shows that `E-NOT-YET` is all that the checks have against them.
-const DRAFTS: &[&str] = &[
-    "intro/ordering.statur",
-    "intro/payment.statur",
-    "main/timeout-cancel.statur",
-];
+const DRAFTS: &[&str] = &["intro/ordering.statur", "intro/payment.statur"];
 
 fn examples() -> Vec<(String, String)> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -1,10 +1,10 @@
-//! The checks of boundary events (LANG-013) and of the error catchers at one host (LANG-015): the host is a task, a
-//! sub-process or a call activity of the same block (`E-BOUNDARY-HOST`), the trigger fits the host and the event
-//! (`E-ATTR`), and no two catchers of the host catch the same (`E-ERROR-AMBIGUOUS`). Boundary events at sub-processes
-//! and call activities are not translated yet (`E-NOT-YET`). A non-interrupting boundary event stands at the top level
-//! of a process that no call activity calls (`E-NOT-YET` elsewhere), its branch meets no other path of the process and
-//! its host lies on no cycle (`E-NONINT-BRANCH`). Parallel branches into a host (`E-HOST-PARALLEL`, LANG-012) are
-//! checked with the other branches, and an edge into a boundary event with the other edges (`E-FLOW-START-END`).
+//! The checks of boundary events (LANG-013) and of error catchers (LANG-015): the host is a task, a sub-process or a
+//! call activity of the same block (`E-BOUNDARY-HOST`), the trigger fits the host and the event (`E-ATTR`), no two
+//! catchers of the host catch the same (`E-ERROR-AMBIGUOUS`), and every error end finds a catcher (`E-ERROR-NOCATCH`).
+//! A non-interrupting boundary event stands at the top level of a process that no call activity calls (`E-NOT-YET`
+//! elsewhere), its branch meets no other path of the process and its host lies on no cycle (`E-NONINT-BRANCH`).
+//! Parallel branches into a host (`E-HOST-PARALLEL`, LANG-012) are checked with the other branches, and an edge into a
+//! boundary event with the other edges (`E-FLOW-START-END`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -87,13 +87,7 @@ impl Checker<'_> {
             }
             let nonint = n.attr("nonint").is_some()
                 && matches!(n.event, Some(Event::Timer(_) | Event::Message(_)));
-            if scope {
-                self.not_yet(
-                    p,
-                    n.line,
-                    "The boundary event at a sub-process or call activity",
-                );
-            } else if nonint && nested {
+            if nonint && nested {
                 self.not_yet(
                     p,
                     n.line,
@@ -126,6 +120,52 @@ impl Checker<'_> {
                     self.report(p, n.line, Code::ErrorAmbiguous, message, hint);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// LANG-015: every error end node of block `b` finds a catcher by the walk of TRANS-006, inside the process that
+    /// throws it. `hosts` holds the sub-processes around `b`, innermost last, each with the block it lies in, where its
+    /// boundary events are. The walk stops at the top level of the process: every process of a bundle is also
+    /// translated on its own, where no call activity is around it, so an error that leaves its process would have no
+    /// catcher there. Event sub-processes are not translated yet (`E-NOT-YET`); their blocks are left out.
+    pub(super) fn error_ends<'b>(
+        &mut self,
+        p: &Process,
+        b: &'b Block,
+        hosts: &mut Vec<(&'b Node, &'b Block)>,
+    ) {
+        for n in &b.nodes {
+            if let Some(inner) = &n.block
+                && n.kind == Kind::Subprocess
+            {
+                hosts.push((n, b));
+                self.error_ends(p, inner, hosts);
+                hosts.pop();
+            }
+            let (Kind::End, Some(Event::Error(code))) = (n.kind, &n.event) else {
+                continue;
+            };
+            let caught = hosts.iter().rev().any(|&(host, block)| {
+                block.nodes.iter().any(|m| {
+                    m.kind == Kind::Boundary
+                        && m.host.as_deref() == Some(host.id.as_str())
+                        && matches!(&m.event, Some(Event::Error(c)) if c.is_none() || c == code)
+                })
+            });
+            if !caught {
+                let thrown = match code {
+                    Some(c) => format!("the error `{c}`"),
+                    None => "an error".to_string(),
+                };
+                let message = format!(
+                    "Error end `{}` throws {thrown}, but no enclosing sub-process catches it.",
+                    n.id
+                );
+                let hint = "Attach `boundary <id> error \"<code>\" on <sub-process>` (or `error` without a code) to a \
+                            sub-process around the end node. An error does not leave the process that throws it, \
+                            since every process of a deployment can also run on its own.";
+                self.report(p, n.line, Code::ErrorNocatch, message, hint);
             }
         }
     }

@@ -1,5 +1,6 @@
 //! The translation of the process graphs of a bundle into deployed processes (TRANS-001, TRANS-003, TRANS-008 to
-//! TRANS-016, LANG-009; boundary events at tasks, TRANS-017, TRANS-019, TRANS-021, in `boundary`; partial joins,
+//! TRANS-016, LANG-009; boundary events, TRANS-017 to TRANS-019, in `boundary`; scopes and their cancel, TRANS-005,
+//! TRANS-006, TRANS-020, TRANS-021, in `scope`; partial joins,
 //! TRANS-031 to TRANS-033, in `partial_join`; inclusive gateways, TRANS-004, TRANS-025 to TRANS-027, in `inclusive`;
 //! multi-instance nodes, TRANS-028 to TRANS-030, DATA-008, in `multi`): per process a net with its
 //! initial counts, its capacities and its description (EXEC-001), the kind of every inbox place, and the origin of every
@@ -8,7 +9,8 @@
 //!
 //! The translation works on graphs that pass the checks; it relies on them (one start node per block, no edge into a
 //! start node or a boundary event or out of an end node, known nodes, call targets in the bundle, no cycle of calls,
-//! boundary events only at task hosts, constructs of later milestones rejected). It reports only what shows after
+//! boundary events only at hosts that take them, a catcher for every error end, constructs of later milestones
+//! rejected). It reports only what shows after
 //! inlining: two catch nodes or message boundary events of one message name that declare different variables
 //! (`E-MSG-OUT`).
 //!
@@ -26,11 +28,13 @@
 //! | parallel gateway `a` | | `a` |
 //! | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, `q.<source>` per input |
 //! | event-based gateway `g` | `g.waiting`, and `c.timer` for every timer catch `c` after it | `g` |
-//! | end `e` | | `e` |
-//! | sub-process `b` | | `b.entry` |
-//! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
+//! | end `e`, also with `terminate` or `error` | | `e` |
+//! | sub-process `b` | `b.active` (with boundary events) | `b.entry` |
+//! | call `c` | `c.exit`, `c.active` (with boundary events), and every name of the called process under `c.` | `c.entry`, `c.return` |
 //! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
+//! | boundary event `b` at sub-process or call | `b.timer`, `b.armed`, `b.done` | `b` (timer and message only) |
+//! | task `t` whose failure a catch-all further out catches | | `t.caught` |
 //! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
 //! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
 //! | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out` (not behind a partial join), the places of copy `k` under `m.k.` | `m.split`, `m.join` (not behind a partial join), the transitions of copy `k` under `m.k.`, `m.k.skip` (count from a variable) |
@@ -52,6 +56,7 @@ mod boundary;
 mod inclusive;
 mod multi;
 mod partial_join;
+mod scope;
 
 use statur_core::net::{Request, Transition};
 use statur_store::EffectSpec;
@@ -297,6 +302,8 @@ struct Builder<'a> {
     messages: HashMap<String, (usize, BTreeSet<String>, String)>,
     variables: BTreeMap<String, Variable>,
     diagnostics: Vec<Diagnostic>,
+    /// The scopes being translated, the process first (TRANS-005).
+    frames: Vec<scope::Frame>,
 }
 
 impl<'a> Builder<'a> {
@@ -309,6 +316,7 @@ impl<'a> Builder<'a> {
             messages: HashMap::new(),
             variables: BTreeMap::new(),
             diagnostics: Vec::new(),
+            frames: Vec::new(),
         }
     }
 
@@ -413,11 +421,13 @@ impl<'a> Builder<'a> {
     fn process(&mut self, p: &'a Process) {
         let sc = Scope::new(p, String::new(), String::new());
         self.declare(&sc);
+        self.open(&sc, None, scope::Kind::Process);
         let layout = self.layout(&sc, &p.body);
         for &s in &layout.start {
             self.places[s].count += 1;
         }
         self.nodes(&sc, &p.body, &layout, &[]);
+        self.close();
     }
 
     /// The places of the edges of block `b` and of its event-based gateways (TRANS-008, TRANS-014). The edges that
@@ -546,12 +556,8 @@ impl<'a> Builder<'a> {
             }
             match n.kind {
                 Kind::Start => {}
-                // TRANS-008, TRANS-015, TRANS-016
-                Kind::End => {
-                    for input in &ins {
-                        self.transition(sc, n, &[&from(input)], vec![input.place], exit.to_vec());
-                    }
-                }
+                // TRANS-008, TRANS-015, TRANS-016, TRANS-018, and terminate and error ends, TRANS-020, TRANS-006
+                Kind::End => self.end(sc, n, &ins, exit),
                 // TRANS-009, TRANS-010, LANG-009, with its boundary events TRANS-017
                 k if k.is_handler_task() => {
                     self.task(sc, n, (&b.nodes, layout, &attached[i]), &[], &ins, &outs)
@@ -685,12 +691,16 @@ impl<'a> Builder<'a> {
                             .collect();
                     }
                 }
-                // TRANS-015
-                Kind::Subprocess => self.subprocess(sc, sc, n, &[], &ins, &outs),
-                // TRANS-016
+                // TRANS-015, with its boundary events TRANS-018
+                Kind::Subprocess => {
+                    let host = (&b.nodes[..], layout, &attached[i][..]);
+                    self.subprocess(sc, sc, n, host, &[], &ins, &outs)
+                }
+                // TRANS-016, with its boundary events TRANS-018
                 Kind::Call => {
                     let alias = format!("{}{}.", sc.alias, n.id);
-                    self.call(sc, n, alias, None, &[], &ins, &outs);
+                    let host = (&b.nodes[..], layout, &attached[i][..]);
+                    self.call(sc, n, alias, None, host, &[], &ins, &outs);
                 }
                 // Built with its host.
                 Kind::Boundary => {}
@@ -750,41 +760,57 @@ impl<'a> Builder<'a> {
             failure,
         };
         self.task_boundaries(sc, host, &task);
+        // TRANS-021: without a catch-all at the task, the nearest one further out catches its failure.
+        if !host.has_catch_all() {
+            self.failure(sc, n, failure);
+        }
     }
 
-    /// The scheme of sub-process `n` (TRANS-015): its entry transitions are named in `sc` and write `entry`, the nodes
-    /// of its block are named in `inner`, and its end nodes produce a token on every place of `outs`.
+    /// The scheme of sub-process `n` (TRANS-015) with its boundary events (TRANS-018), given as the nodes and layout
+    /// of its block and their indices: its entry transitions are named in `sc` and write `entry`, the nodes of its
+    /// block are named in `inner`, and its end nodes produce a token on every place of `outs`. Its block is a scope
+    /// (TRANS-005).
     #[allow(clippy::too_many_arguments)]
     fn subprocess(
         &mut self,
         sc: &Scope,
         inner: &Scope,
         n: &Node,
+        (nodes, layout, attached): (&[Node], &Layout, &[usize]),
         entry: &[Assignment],
         ins: &[Input],
         outs: &[usize],
     ) {
         let many = ins.len() > 1;
         let block = n.block.as_ref().expect("a sub-process has a block");
-        let layout = self.layout(inner, block);
+        let host = self.host(sc, nodes, layout, attached);
+        let kind = scope::Kind::Subprocess {
+            ends: outs.to_vec(),
+        };
+        let active = self.open(sc, Some((n, &host)), kind);
+        let inner_layout = self.layout(inner, block);
         for input in ins {
             let from = if many { input.from.as_str() } else { "" };
-            let t = self.transition(
-                sc,
-                n,
-                &["entry", from],
-                vec![input.place],
-                layout.start.clone(),
-            );
+            let mut post = inner_layout.start.clone();
+            post.extend(active);
+            post.extend(host.armed());
+            let t = self.transition(sc, n, &["entry", from], vec![input.place], post);
+            t.requests = host.requests();
             t.spec.data = entry.to_vec();
         }
-        self.nodes(inner, block, &layout, outs);
+        self.nodes(inner, block, &inner_layout, outs);
+        let set = self.close();
+        if let Some(active) = active {
+            self.scope_boundaries(sc, &host, active, &set);
+        }
     }
 
     /// The scheme of call activity `n` (TRANS-016), with the called process named under `<n>.`, its aliases under
     /// `alias`, and as the body of a copy of a multi-instance node with the copy `copy` around it, so that its `index`
-    /// and `count` are those of the copy (DATA-008). The entry also writes `extra`, after the rest. Copies between a
-    /// variable and itself are left out, and a variable of the copy that is not the called process's own is not unset.
+    /// and `count` are those of the copy (DATA-008), and with its boundary events (TRANS-018) given as for a
+    /// sub-process. The entry also writes `extra`, after the rest. Copies between a variable and itself are left out,
+    /// and a variable of the copy that is not the called process's own is not unset. The called process is a scope
+    /// (TRANS-005) that holds the exit place.
     #[allow(clippy::too_many_arguments)]
     fn call(
         &mut self,
@@ -792,6 +818,7 @@ impl<'a> Builder<'a> {
         n: &Node,
         alias: String,
         layer: Option<CopyOf>,
+        (nodes, layout, attached): (&[Node], &Layout, &[usize]),
         extra: &[Assignment],
         ins: &[Input],
         outs: &[usize],
@@ -801,6 +828,11 @@ impl<'a> Builder<'a> {
         let mut callee = Scope::new(target, sc.name(&format!("{}.", n.id)), alias);
         callee.copies.extend(layer);
         self.declare(&callee);
+        let host = self.host(sc, nodes, layout, attached);
+        let kind = scope::Kind::Call {
+            ends: outs.to_vec(),
+        };
+        let active = self.open(sc, Some((n, &host)), kind);
         let exit_place = self.node_place(sc, n, "exit", None);
         let inner_layout = self.layout(&callee, &target.body);
         let mut entry: Vec<Assignment> = target
@@ -819,23 +851,30 @@ impl<'a> Builder<'a> {
         entry.extend(extra.iter().cloned());
         for input in ins {
             let from = if many { input.from.as_str() } else { "" };
-            let t = self.transition(
-                sc,
-                n,
-                &["entry", from],
-                vec![input.place],
-                inner_layout.start.clone(),
-            );
+            let mut post = inner_layout.start.clone();
+            post.extend(active);
+            post.extend(host.armed());
+            let t = self.transition(sc, n, &["entry", from], vec![input.place], post);
+            t.requests = host.requests();
             t.spec.data = entry.clone();
         }
-        // the return before the nodes of the called process, so that it keeps its name
-        let t = self.transition(sc, n, &["return"], vec![exit_place], outs.to_vec());
+        // the return before the nodes of the called process, so that it keeps its name; it is the ordinary end of the
+        // scope (TRANS-018)
+        let (more, settle) = self.ordinary_end();
+        let mut pre = vec![exit_place];
+        pre.extend(more);
+        let t = self.transition(sc, n, &["return"], pre, outs.to_vec());
+        t.withdraw = settle;
         t.spec.data = n
             .words("out")
             .iter()
             .filter_map(|v| copy(sc.var(v), callee.var(v)))
             .collect();
         self.nodes(&callee, &target.body, &inner_layout, &[exit_place]);
+        let set = self.close();
+        if let Some(active) = active {
+            self.scope_boundaries(sc, &host, active, &set);
+        }
     }
 
     /// The timer places of the gateway `gw` that a catch at node `catch` withdraws: those of every other timer catch.

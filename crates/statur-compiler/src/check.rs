@@ -291,6 +291,7 @@ impl<'a> Checker<'a> {
             self.block(p, b, owner, &owner_of);
         }
         self.messages(p, &blocks);
+        self.error_ends(p, &p.body, &mut Vec::new());
         self.correlation(p);
         self.copy_writes(p);
         self.body_calls(p);
@@ -540,16 +541,14 @@ impl<'a> Checker<'a> {
             (Kind::Catch, Some(Event::Timer(_) | Event::Message(_)))
             | (Kind::Receive | Kind::Throw, Some(Event::Message(_)))
             | (Kind::Boundary, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_)))
-            | (Kind::Start | Kind::End, None) => {}
+            // TRANS-020, TRANS-006: the catcher of an error is resolved in `boundary` (LANG-015).
+            | (Kind::End, None | Some(Event::Terminate | Event::Error(_)))
+            | (Kind::Start, None) => {}
             (Kind::Start, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_))) => {
                 if !in_event_sub {
                     self.not_yet(p, n.line, "The start event with a trigger (message start)");
                 }
             }
-            (Kind::End, Some(Event::Terminate)) => {
-                self.not_yet(p, n.line, "The terminate end event")
-            }
-            (Kind::End, Some(Event::Error(_))) => self.not_yet(p, n.line, "The error end event"),
             (Kind::End, Some(Event::Message(_))) => {
                 self.not_yet(p, n.line, "The message end event")
             }

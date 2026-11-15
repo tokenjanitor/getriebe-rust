@@ -338,9 +338,10 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 `E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE`, `E-HOST-PARALLEL` and `E-NONINT-BRANCH`
 belong to boundary events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and
 `E-MSG-DATA` belong to messages between instances. They are reported once those constructs are translated; until then
-the construct itself gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for
-boundary events at every host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages
-between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start.
+the construct itself gives `E-NOT-YET`. Boundary events and error ends are translated, so their codes are reported;
+`E-EVENTSUB-EDGE` comes with event sub-processes. Codes are reported already, next to the `E-NOT-YET` of the construct,
+for messages between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the
+message start.
 A model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from

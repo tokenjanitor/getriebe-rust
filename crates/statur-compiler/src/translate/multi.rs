@@ -188,6 +188,13 @@ impl Builder<'_> {
             place: input,
             gateway: None,
         }];
+        // A multi-instance node has no boundary events (LANG-013).
+        let empty = Layout {
+            ins: Vec::new(),
+            outs: Vec::new(),
+            gateways: HashMap::new(),
+            start: Vec::new(),
+        };
         match n.kind {
             Kind::Call => {
                 // The called process is named `m.k` and sees `index` and `count` of the copy (DATA-008); its aliases
@@ -199,7 +206,8 @@ impl Builder<'_> {
                     ..copy
                 };
                 let alias = inner.alias.clone();
-                self.call(&inner, &body, alias, Some(layer), &entry, &ins, exit);
+                let none = (&[][..], &empty, &[][..]);
+                self.call(&inner, &body, alias, Some(layer), none, &entry, &ins, exit);
                 // The called process may declare `index` itself; in the copy it is the index of the copy.
                 let decl = crate::graph::DataDecl {
                     name: index.clone(),
@@ -213,17 +221,10 @@ impl Builder<'_> {
             Kind::Subprocess => {
                 let mut block = inner.clone();
                 block.prefix = format!("{}.", inner.name(&body.id));
-                self.subprocess(&inner, &block, &body, &entry, &ins, exit);
+                let none = (&[][..], &empty, &[][..]);
+                self.subprocess(&inner, &block, &body, none, &entry, &ins, exit);
             }
-            _ => {
-                let empty = Layout {
-                    ins: Vec::new(),
-                    outs: Vec::new(),
-                    gateways: HashMap::new(),
-                    start: Vec::new(),
-                };
-                self.task(&inner, &body, (&[], &empty, &[]), &entry, &ins, exit);
-            }
+            _ => self.task(&inner, &body, (&[], &empty, &[]), &entry, &ins, exit),
         }
         for p in &mut self.places[places..] {
             if p.origin.node == body.id {
