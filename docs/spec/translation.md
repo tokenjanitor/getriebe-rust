@@ -19,7 +19,8 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
 ## Schemes
 
 - **TRANS-008** Every edge of the model is a place of the net, except an edge that leaves an event-based gateway
-  (TRANS-014). A process and every block have exactly one start node, which no edge enters; the initial marking holds
+  (TRANS-014) and the edge from a parallel multi-instance node to the partial join that follows it, whose places are
+  the counters of the join (TRANS-031). A process and every block have exactly one start node, which no edge enters; the initial marking holds
   one token in the place of every edge that leaves the start node of the process, so several such edges start parallel
   branches. A none end node is one transition per incoming edge that consumes its token and produces nothing. Every node
   has incoming and outgoing edges, with the exceptions that LANG-012 states (start and end nodes among them). Where a
@@ -42,7 +43,8 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   merge is one transition per incoming edge, each moving the token to the outgoing edge.
 - **TRANS-011** A parallel split is one transition that consumes the token of the incoming edge and produces one token
   on every outgoing edge. A parallel join is one transition that consumes one token of every incoming edge and
-  produces a token on the outgoing edge.
+  produces a token on the outgoing edge. A join with `wait` smaller than its number of branches is a partial join
+  (TRANS-031).
 - **TRANS-012** Cycles through exclusive gateways need no scheme of their own. A node with `[loop while=(condition)]`
   has exactly one outgoing edge; it runs, and then its token goes back to the node while the condition holds and to the
   outgoing edge otherwise, as an exclusive split after the node. The condition is tested after each run, as for a BPMN
@@ -91,8 +93,9 @@ LANG-012 rejects a host that could hold two.
 - **TRANS-005** A scope is the block of an embedded sub-process, of an event sub-process or of the called process of a
   call activity (TRANS-015, TRANS-016, TRANS-022), or the process itself. The *place set* of a scope holds every place
   that the translation creates for the nodes and edges inside its block: edge, busy, result, failure, timer, waiting
-  (TRANS-013), gateway, exit, active, armed and done places, with those of nested scopes, with the inbox places among
-  them, and with the scope's own active place. It holds no message place (TRANS-023), no place of an edge that enters or
+  (TRANS-013), gateway, exit, active, armed and done places, the places of copies, counters, gates and skip edges
+  (TRANS-025 to TRANS-031), with those of nested scopes, with the inbox places among them, and with the scope's own
+  active place. It holds no message place (TRANS-023), no place of an edge that enters or
   leaves the block, and no timer, armed or done place of a boundary event of the node of the scope, which lie outside.
   The compiler computes the place set from the nodes of the block when it translates the scope, so a construct that adds
   places inside a block adds them to the place sets of all enclosing scopes. A scope has an *active place* if its node
@@ -225,10 +228,103 @@ wait; the engine delivers the message in order per stream and tells the sender n
 Names of messages that a called process sends (`message "name"` at a throw, send or end node) are those of the receiver
 and stay as they are; names that a called process receives are named under its call node (TRANS-016).
 
-## Later constructs
+## Multi-instance, partial join and inclusive gateway
 
-Constructs of later milestones (inclusive gateway, multi-instance with the `list` type, partial join) are rejected by
-the compiler for now (LANG-011). The following applies when they arrive.
+The three constructs share one idea: a count in a place. Each branch puts one token into a counter place, and one
+transition with a weighted arc (NET-001) consumes the right number of them at once, so the net core needs nothing new;
+the schemes are ordinary transitions with guards and data functions (EXEC-003). Where a branch does not run, an *empty
+token* takes its place, so that a join sees one arrival from every branch (*dead-path elimination*). A *block* is a
+split *S* of kind `and` or `or`, a join *J* and the branches between them: every outgoing edge of *S* starts a branch
+that ends at an incoming edge of *J*, so that *J* has as many incoming edges as *S* has outgoing edges (the *width* of
+the block), every node on a path from *S* to *J* lies in exactly one branch, and no edge enters or leaves a branch from
+outside. The places of these schemes belong to the place set of the enclosing scope (TRANS-005), so that a scope
+cancel leaves no counter or gate token behind. The constructs are not in the model check's way: it explores their
+transitions like any other (SOUND-002), with the capacities of TRANS-032 as its bound (SOUND-006).
 
-- **TRANS-004** An inclusive join is translated only in acyclic blocks, by dead-path elimination. Otherwise translation
-  fails with a compile error.
+- **TRANS-004** An inclusive split and join are translated as a block, by dead-path elimination (TRANS-025 to
+  TRANS-027), and only if the block lies on no cycle and meets the rules of LANG-021; otherwise translation fails
+  (`E-OR-CYCLE`, `E-OR-WIDE`, `E-OR-BLOCK`). The join is local: it waits for one arrival from each branch of its own
+  split, real or empty, and for nothing that comes from elsewhere. The exact, non-local join that waits for every token
+  that can still arrive is not part of the translation (ADR 0002).
+- **TRANS-025** An inclusive split is one transition for every set of its conditional edges that can hold together,
+  and one for the default edge, if it has one. Each consumes the token of the incoming edge, real or empty
+  (TRANS-026). The transition for a non-empty set *C* has the guard "the conditions of the edges in *C* hold and those
+  of the other conditional edges do not"; the transition of the default edge has the guard "no condition holds". It
+  produces a real token on every edge of *C* (on the default edge alone, for the default) and an empty token on every
+  other outgoing edge. So all conditions are evaluated in one firing on the same data (DATA-005), exactly one
+  transition is enabled, and no transition has an effect of its own. Conditions that read only control data are
+  evaluated for every combination of values as LANG-005 does, and a set that no combination satisfies gets no
+  transition (TRANS-033). A split with *n* conditional edges has at most 2^*n* − 1 transitions for sets plus the default.
+- **TRANS-026** Every edge that lies in a branch of an inclusive block, at any depth and also inside an `and` block
+  in the branch, has a twin place, its *skip edge* (`a->b.skip`), which holds the empty token of the edge; a branch
+  that has no node is one edge from *S* to *J*. Every node in a branch has, for each incoming edge, a *skip
+  transition*: it consumes the empty token of the incoming edge and produces an empty token on every outgoing edge of
+  the node. For a task that is one place to the next; for an `and` split one empty token on each branch; for an `and`
+  join the transition consumes the empty tokens of all incoming edges; for a nested inclusive split the empty case of
+  TRANS-025, and for a nested inclusive join the empty case of TRANS-027. A skip transition has no guard, no data
+  function and no request: nothing is written, requested or run. A branch that was not chosen is thus emptied node by
+  node and still gives the join its arrival. An `and` block in a branch is entirely real or entirely empty.
+- **TRANS-027** An inclusive join of width *b* has two counter places, `real` and `skip`, and an arrival transition for
+  every incoming edge and each of its two kinds of token, which consumes the token of the edge, or of its skip edge,
+  and produces a token in `real`, or in `skip`. For every number *a* of real arrivals that the split can produce (from
+  1 to *b*, and at most *b* − 1 if the split has a default edge, since the default is taken alone) a transition
+  consumes *a* tokens of `real` and *b* − *a* of `skip` with weighted arcs and produces a real token on the outgoing
+  edge. If the block lies in a branch of another inclusive block, one more transition consumes *b* tokens of `skip`
+  and produces an empty token on the outgoing skip edge. Since the *b* arrivals fix *a*, exactly one of these
+  transitions is enabled once every branch has arrived, and none before. Afterwards both counters are empty again,
+  and they never hold more than *b* tokens.
+- **TRANS-028** A node *m* with `multi=parallel` (LANG-019) is translated into a *split*, *K* copies of its body and a
+  *join*, with *K* at most 16 (`E-MULTI-SIZE`; the limit keeps the net and the state space of the model check in bounds,
+  and is a constant of the translation). Copy *k* is the scheme of the body (TRANS-009 for a task, TRANS-016 for a call
+  activity, TRANS-015 for a sub-process) with all its places, transitions and variables named under `m.k.` (for
+  example `m.2.busy`, TRANS-001, DATA-008); its incoming edge is a place `m.k.in` and its outgoing edge a place
+  `m.k.out`, and every copy has the origin of the node. The split is one transition per incoming edge: it consumes the
+  incoming token, produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all copies
+  (DATA-008). The entry of copy *k* (the start transition of a task, the entry transition of a call activity or
+  sub-process) writes `m.k.index` (DATA-008). The effect request of a task copy has the handler, attempt limit and lease
+  of the node and gives the handler its inputs and results under the aliases of DATA-009. With a count that is a number
+  all *K* copies run, without guards. The join is one transition that consumes a token of every `m.k.out` and produces
+  a token on the outgoing edge of the node; if a partial join follows, there is no such transition and the copies
+  deliver to the join instead (TRANS-031).
+- **TRANS-029** A node with `multi=sequential` is a chain of *K* copies of the body, named as in TRANS-028: the outgoing
+  edge `m.k.out` of copy *k* is the incoming edge of copy *k* + 1, and the outgoing edge of copy *K* is the outgoing
+  edge of the node. The node has an entry transition per incoming edge that consumes the incoming token, produces a
+  token in `m.1.in`, writes `m.count` and unsets the variables of all copies. The entry of copy *k* writes `m.k.index`.
+  There is no join and no counter: a copy starts when the one before it has ended, so a sequential multi-instance
+  holds one token at a time.
+- **TRANS-030** A node whose `count` names a variable *v* with the range `lo..K` (LANG-019) is built as TRANS-028 or
+  TRANS-029 say, with *K* copies, and decides when it starts how many of them run. Its split or entry transition
+  copies *v* into `m.count` (DATA-008); that copy never changes, so every copy decides on the same *n* even if *v* is
+  written meanwhile. Copies 1 to *lo* run in any case. For *k* > *lo*, every transition that starts copy *k* has the
+  guard `m.count >= k`, and a transition `m.k.skip` with the guard `m.count < k` consumes `m.k.in` and produces
+  what the end of the copy would produce: a token in `m.k.out`, or, in a parallel node followed by a partial join, a
+  token in the `skip` counter of the join (TRANS-031). The variables of a skipped copy stay unset. The join of a
+  parallel node thus gets one arrival from each of the *K* copies, *n* real ones and *K* − *n* skipped ones, and for
+  *n* = 0 (possible if *lo* = 0) it fires at once. A copy with *k* ≤ *lo* has no guard and no skip transition
+  (TRANS-033).
+- **TRANS-031** A partial join *q* with `wait=w` (LANG-020) of width *m* has the places `q.gate` (capacity 1), `q.real`
+  (*m*), `q.late` (*m* − *w*) and, if copies can be skipped, `q.skip` (*m* − *lo*). The transition that opens the block,
+  the split of the `and` block or of the multi-instance node, puts a token in `q.gate`. Each branch puts one token in
+  `q.real` when it ends: for a branch of an `and` block, an arrival transition per incoming edge of the join, which
+  consumes the token of the edge; for a copy of a multi-instance node, the last transition of the copy (the completion
+  of the task, the exit of the call activity, an end of the sub-process), which produces it there instead of in
+  `m.k.out`. A skipped copy puts its token in `q.skip` (TRANS-030). The join *q* consumes the gate token and *w* tokens
+  of `q.real` with one weighted arc and produces a token on the outgoing edge and *m* − *w* tokens in `q.late`: it
+  fires once *w* branches have arrived, and the gate token makes it fire once, however many tokens arrive afterwards.
+  Every later arrival is consumed without effect, with one `late` token: a transition `q.drop.real` consumes a token
+  of `q.real` and one of `q.late`, and `q.drop.skip` one of `q.skip` and one of `q.late`. `q.late` is empty until the
+  join has fired, so no arrival is consumed before. After exactly *m* arrivals every counter is empty and no token
+  remains. A later branch is not cancelled: it runs on, writes its results, and the instance completes only after its
+  token has been consumed. A join with `wait` equal to *m* is a parallel join (TRANS-011) without any of these places.
+- **TRANS-032** The translation gives every place a capacity (EXEC-010). It is 1 for every place of the other schemes
+  and for the gate, copy and skip-edge places of these; the counters have *b* for `real` and `skip` of an inclusive
+  join of width *b*, *m* for `real` and *m* − *lo* for `skip` of a partial join (*lo* = 0 where a branch of an `and`
+  block is no copy), and *m* − *w* for `late`.
+- **TRANS-033** The translation produces no transition that is dead by its own construction: no guard and no skip
+  transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
+  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
+  that no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the
+  split cannot produce (TRANS-027), and no empty case of a join outside a branch. What the model check reports as dead
+  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model.
+
+`over` and `item`, the multi-instance over a list, are rejected by the compiler for now (LANG-011).

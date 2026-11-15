@@ -45,3 +45,24 @@ workflow layer become guards on transitions, which are evaluated on the instance
   (FIRE-010); a variable that the receiver does not declare with that type fails the check. A message start writes,
   besides its values, the correlation variable of the new instance from the key of the message (LANG-016). A message
   or a start whose values fail the check is rejected with the reason, and nothing changes.
+- **DATA-008** A multi-instance node *m* (LANG-019) has variables of its own, which the translation declares in the data
+  schema as it does for the variables of a called process (TRANS-016). `m.count` has the type and range of the count
+  variable (an `int` with the range *n*..*n* for a number) and is `control` as that variable is; the split or entry
+  transition writes it as a copy of the variable (TRANS-030) and nothing writes it again. For every copy *k*,
+  `m.k.index` is an `int` with the range *k*..*k*, written with the number *k* by the entry of the copy. The *body
+  variables* of *m* are the variables that its body writes: the `out` variables of a task or a call activity (a call
+  writes them back under the names of the copy, TRANS-016) and, for a sub-process, the variables named in the `out`
+  lists of the nodes of its block at any depth. Every copy has its own variable `m.k.v` for each body variable *v*,
+  declared like *v* and unset when the split or entry transition fires; inside copy *k*, `v` means `m.k.v`, `index` means
+  `m.k.index` and `count` means `m.count`. The plain *v* stays declared with its type, and *m* never writes it. Outside
+  the body the variables of copies are read by their full names, in conditions and `in` lists (`m.2.v`); a read of the
+  plain *v* outside the body, where no node outside the body writes *v*, is `E-MULTI-OUT`. A nested multi-instance node
+  adds its own parts to the names (`m.2.n.3.v`).
+- **DATA-009** The description of an effect request gives each of its input variables and each of its result variables
+  (FIRE-010, FIRE-011) an *alias*: the name under which the handler gets the input and answers with the result. The
+  store hands an input out under its alias, and writes a result that comes back under an alias into the variable
+  behind it; a result under a name that is no alias of the request is dropped like a result outside its variables.
+  The alias of a variable is the name written in the model, so it is the name of the variable except in a copy of a
+  multi-instance node, where the alias of `m.k.v` is `v`, that of `m.k.index` is `index` and that of `m.count` is
+  `count`. A handler thus sees the same names in every copy and learns which copy it serves by `index`. The aliases of
+  one request differ.

@@ -53,9 +53,11 @@ written with the token (FIRE-011, DATA-007), so replay rebuilds the token and th
   (counted from 0). It is unique among the outbox entries of the engine and
   never reused, and it appears to the outside as text of the form `instance-position-index`, for example `17-42-0`.
 - **FIRE-010** The inputs of an effect are a copy of the instance data variables that its request names, taken after
-  the writes of the firing and stored in the outbox entry. Every attempt of the effect receives the same inputs.
+  the writes of the firing and stored in the outbox entry. Every attempt of the effect receives the same inputs, under
+  their aliases (DATA-009).
 - **FIRE-011** The transaction that accepts the result of an effect writes the result values into the instance data,
-  under result variables that the request declares (a result may leave some of them unset), and the token into the
+  under result variables that the request declares, which the handler names by their aliases (DATA-009; a result may
+  leave some of them unset), and the token into the
   result place; the journal record of the
   token holds the values. A result whose values fail the check of DATA-002 is dropped like the result of a stale
   attempt. When the last attempt expires, a failure token without data enters the failure place instead.
@@ -143,7 +145,10 @@ on SQLite and the platform (see below).
   `instance-position-index` for its own ids.
 - **STORE-013** A deployment is stored in one transaction: all process versions of its bundle, each with its net, its
   description and its source, or none. A stored process version never changes, and every instance names the process
-  version it was created from.
+  version it was created from. The description that is stored holds, besides what EXEC-001 lists, the capacity of every
+  place (EXEC-010) and the alias of every input and result variable of every effect request (DATA-009); a store reads
+  them back as it wrote them. A store written before these two fields existed is not read (the specification keeps no
+  old data until the first release).
 - **STORE-014** A process whose versions declare a correlation variable (LANG-016) has at most one instance per key
   value, over all the versions that declare it. The key index maps the name of the process and the key value (a `text`
   of at most 1 KiB, or an `int`) to the instance. Every creation of an instance of such a process, a start with data

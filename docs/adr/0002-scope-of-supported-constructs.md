@@ -5,9 +5,9 @@ drops the rest. Rarely used features may be deferred to later work rather than c
 
 **Core:** the basic control flow (sequence, parallel and exclusive split and merge, multi-choice, multi-merge, deferred
 choice, cycles, loops); all task kinds; embedded and called sub-processes (no recursion); scope cancel; event
-sub-processes (interrupting and non-interrupting); multi-instance (sequential, fixed count, count known at run time);
-inclusive split, and inclusive join in acyclic blocks only (via dead-path elimination, a compile error otherwise);
-partial join; message, timer and error events, with the catching scope of an error resolved statically at compile
+sub-processes (interrupting and non-interrupting); multi-instance (sequential, fixed count, count known at run time up
+to a bound of 16 copies); inclusive split, and inclusive join in acyclic blocks only (via dead-path elimination, a
+compile error otherwise); partial join in acyclic blocks; message, timer and error events, with the catching scope of an error resolved statically at compile
 time.
 
 **Deferred:**
@@ -42,5 +42,15 @@ Milestone, interleaved routing and critical section have no BPMN construct and a
   visible), and whether a deployment requires soundness is the policy of the caller.
 - A cancel does not recall external work: the entries of the cancelled requests are closed and a late answer is
   rejected, but a running effect may have happened (FIRE-012). Compensation stays deferred.
-- Multi-instance with a run-time count is unbounded; it is checked with a bound or an abstraction of the count, which
-  enters the model check with its step in the stepper.
+- Multi-instance with a run-time count is bounded, not unbounded. The count is a `control` variable with a range, and
+  the translation unfolds the body as many times as the upper bound of the range, at most 16, and skips the copies above
+  the number that runs (TRANS-030). The count is therefore known exactly to the model check, which needs neither an
+  abstraction of it nor a step of its own; the net grows with the bound times the size of the body. No instance has
+  data of its own and the collection of a BPMN multi-instance is missing: a copy knows its number, and the application
+  finds its element. An unbounded number of copies, lists, and data per instance are left to a later project, since
+  they need tokens or instances that carry an identity (ADR 0008).
+- The counters of partial and inclusive joins are places with more than one token, so the bound of one token per place
+  of the model check becomes a capacity per place that the translation sets (EXEC-010, SOUND-006).
+- A partial join does not cancel the branches that arrive late; stopping them is the completion condition of
+  multi-instance, which stays deferred. Neither join is allowed in a cycle: late tokens of one round would be counted
+  in the next.
