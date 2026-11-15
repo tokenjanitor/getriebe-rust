@@ -91,22 +91,22 @@ names is checked in review.
 | EXEC-006 | execution.md | open | - |
 | EXEC-007 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs, crates/statur-store/tests/differential.rs |
 | EXEC-008 | execution.md | open | crates/statur-store/src/exec.rs, crates/statur-store/tests/exec.rs |
-| SOUND-001 | soundness.md | open | - |
-| SOUND-002 | soundness.md | open | - |
-| SOUND-003 | soundness.md | open | - |
-| SOUND-004 | soundness.md | open | - |
-| SOUND-005 | soundness.md | open | - |
-| SOUND-006 | soundness.md | open | - |
-| SOUND-007 | soundness.md | open | - |
-| SOUND-008 | soundness.md | open | - |
-| SOUND-009 | soundness.md | open | - |
-| SOUND-010 | soundness.md | open | - |
-| SOUND-011 | soundness.md | open | - |
-| SOUND-012 | soundness.md | open | - |
+| SOUND-001 | soundness.md | open | crates/statur-check/src/lib.rs, crates/statur-check/tests/model_check.rs::the_report_is_deterministic, crates/statur-check/tests/model_check.rs::input_the_check_cannot_take_is_an_error |
+| SOUND-002 | soundness.md | open | crates/statur-check/src/explore.rs, crates/statur-check/tests/model_check.rs |
+| SOUND-003 | soundness.md | open | crates/statur-check/src/explore.rs, crates/statur-check/tests/model_check.rs::the_environment_answers_effects_and_expires_timers_in_any_order |
+| SOUND-004 | soundness.md | open | crates/statur-check/src/guard.rs, crates/statur-check/tests/model_check.rs::control_data_are_exact_and_other_data_are_free, crates/statur-check/tests/model_check.rs::a_control_variable_written_from_unknown_data_takes_every_value, crates/statur-check/tests/model_check.rs::a_guard_on_an_unset_control_variable_is_not_enabled, crates/statur-check/tests/model_check.rs::a_known_write_outside_the_domain_is_not_enabled, crates/statur-check/tests/model_check.rs::every_combination_of_start_values_is_an_initial_state |
+| SOUND-005 | soundness.md | open | crates/statur-check/src/properties.rs, crates/statur-check/tests/model_check.rs::an_xor_split_into_an_and_join_is_stuck, crates/statur-check/tests/model_check.rs::a_loop_without_exit_is_stuck, crates/statur-check/tests/model_check.rs::the_counterexample_is_the_shortest_run_to_a_hang |
+| SOUND-006 | soundness.md | tested | crates/statur-check/src/properties.rs, crates/statur-check/tests/model_check.rs::an_and_split_into_an_xor_merge_is_unsafe, crates/statur-check/tests/model_check.rs::two_tokens_in_a_place_are_a_finding, crates/statur-check/tests/model_check.rs::an_unsafe_state_and_a_hang_are_both_findings |
+| SOUND-007 | soundness.md | tested | crates/statur-check/src/properties.rs, crates/statur-check/tests/model_check.rs::an_xor_split_into_an_and_join_is_stuck, crates/statur-check/tests/model_check.rs::control_data_are_exact_and_other_data_are_free |
+| SOUND-008 | soundness.md | tested | crates/statur-check/src/properties.rs, crates/statur-check/tests/model_check.rs::the_budget_makes_verdicts_unknown_and_keeps_certain_findings, crates/statur-check/tests/model_check.rs::a_budget_that_just_suffices_decides, crates/statur-check/tests/model_check.rs::an_and_split_into_an_xor_merge_is_unsafe, crates/statur-check/tests/model_check.rs::a_small_budget_decides_nothing |
+| SOUND-009 | soundness.md | open | crates/statur-check/src/config.rs, crates/statur-check/tests/model_check.rs::the_budget_makes_verdicts_unknown_and_keeps_certain_findings |
+| SOUND-010 | soundness.md | open | crates/statur-check/src/config.rs, crates/statur-check/tests/model_check.rs::a_skipped_property_is_not_checked |
+| SOUND-011 | soundness.md | open | crates/statur-check/src/explore.rs, crates/statur-check/tests/model_check.rs::an_xor_split_into_an_and_join_is_stuck, crates/statur-check/tests/model_check.rs::a_counterexample_records_its_start_data |
+| SOUND-012 | soundness.md | open | crates/statur-check/src/report.rs, crates/statur-check/tests/model_check.rs::the_report_names_assumptions_properties_and_text, crates/statur-check/tests/model_check.rs::the_report_is_deterministic |
 | SOUND-013 | soundness.md | open | - |
-| SOUND-014 | soundness.md | open | - |
+| SOUND-014 | soundness.md | open | crates/statur-check/src/config.rs, crates/statur-check/tests/model_check.rs::the_report_names_assumptions_properties_and_text |
 | LANG-001 | notation.md | open | crates/statur-compiler/tests/diagnostics.rs::eventgw_target, crates/statur-compiler/tests/diagnostics.rs::id_dup, crates/statur-compiler/tests/diagnostics.rs::attr |
-| LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type |
+| LANG-002 | notation.md | open | crates/statur-compiler/src/expr.rs, crates/statur-compiler/tests/diagnostics.rs::expr_type, crates/statur-check/src/guard.rs |
 | LANG-003 | notation.md | tested | crates/statur-compiler/src/diagram.rs, crates/statur-compiler/tests/diagram.rs, scripts/diagrams.sh, examples/README.md |
 | LANG-004 | notation.md | tested | crates/statur-compiler/tests/diagnostics.rs::gateway_mixed |
 | LANG-005 | notation.md | tested | crates/statur-compiler/src/check.rs::exhaustive, crates/statur-compiler/tests/diagnostics.rs::xor_without_default, crates/statur-compiler/tests/diagnostics.rs::edge_cond |

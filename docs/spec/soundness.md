@@ -46,9 +46,9 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   places. It leaves out all other data, the ids of accepted messages, versions, attempts and leases. Its moves are the
   firings of transitions with a binding (EXEC-004) and the moves of the environment (SOUND-003). Two moves that lead to
   the same abstract state are one edge of the explored graph. The abstraction enables a superset of what the stepper
-  enables: enabling depends on the marking and the guard (EXEC-003), not on timestamps or ids, but the check does not
-  evaluate data functions, so it does not see a firing that fails (EXEC-003, DATA-003), and it does not keep the ids of
-  accepted messages (EXEC-006).
+  enables: enabling depends on the marking and the guard (EXEC-003), not on timestamps or ids, and a data function that
+  reads an unset control variable fails as in the stepper (EXEC-003, DATA-003); but the check does not see a failure on
+  other data, and it does not keep the ids of accepted messages (EXEC-006).
 - **SOUND-003** The moves of the environment are the answer steps and message steps of execution.md (EXEC-005,
   EXEC-006). The assumptions are: every open effect entry may be answered with a result; every open timer entry may
   expire, in any order of the open timers (the check computes with no durations); a message may arrive for every message
@@ -69,9 +69,10 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   in the net and its guard is true or unknown; a move fires it in both cases. The rule of TRANS-003 (a condition holds
   and no earlier condition holds) is applied to the three values, so a branch behind an unknown condition and the
   default branch are both possible. Where a data function or an effect result or message writes a control variable from
-  values that are not known, the environment chooses any value of its domain or unset (DATA-002, DATA-003), and each
-  choice is a move. The abstraction is an over-approximation: every run of the transition system, with the environment
-  of SOUND-003, is a run of the abstract one.
+  values that are not known, the environment chooses any value of its domain, and each choice is a move; it may also
+  choose unset where a run can produce that: a copy of a variable that may be unset (DATA-003), and an effect result
+  that does not write the variable and so leaves it as it was (FIRE-011). The abstraction is an over-approximation:
+  every run of the transition system, with the environment of SOUND-003, is a run of the abstract one.
 
 ## Properties
 
@@ -79,9 +80,12 @@ A property is a named evaluation on the explored graph. Each reports one verdict
 
 - **SOUND-005** `P-COMPLETE` (option to complete): from every reachable state a complete state (EXEC-007, in which no
   transition is possibly enabled) is reachable. A reachable state from which none is reachable is a *stuck state*; the
-  counterexample is the shortest run to a stuck state, and the diagnosis names the node at which it waits
-  (`E-SOUND-STUCK`). Where no node waits, because steps remain possible but none leads to completion (a loop without an
-  exit), it names the nodes that take part in the loop; the run may then be the creation alone.
+  counterexample is the shortest run to a stuck state in which the instance hangs, one without a move, and the diagnosis
+  names the node at which it waits (`E-SOUND-STUCK`). The report also gives the length of the shortest run to any stuck
+  state, the point from which completion is lost; where the whole model is doomed that is the creation, and a run to
+  it would show nothing. Where no state hangs, because steps remain possible but none leads to completion (a loop
+  without an exit), the counterexample is the shortest run to a stuck state, the diagnosis names the nodes that take
+  part in the loop, and the run may be the creation alone.
 - **SOUND-006** `P-SAFE`: in no reachable state does a place other than a message place hold more tokens than the bound,
   which is a parameter of the configuration with the default 1 (a message place holds at most one by EXEC-006). More
   tokens than one in a place make the schemes of the translation unsound (TRANS-014, TRANS-015) and may make the state
@@ -99,6 +103,13 @@ hold two tokens in the abstraction cannot in reality; a transition dead in the a
 `P-COMPLETE` is a statement about the model under free choice of the conditions that are not control data: a stuck state
 may be unreachable for the real data, or an order of timers may be fixed by their durations. The counterexample shows
 the choices it relies on, so that a person can judge it.
+
+One consequence deserves a note. An effect result may leave a result variable unset (FIRE-011), and a guard that reads
+an unset control variable enables nothing (DATA-005). A task that writes a control variable, followed by a branch on
+it, therefore has a run in which the instance hangs in front of the branch, however reliably the handler writes the
+variable in practice. The check reports that run as a stuck state. It is a finding about an assumption the model
+makes, that the handler returns the variable, and the check neither changes the description nor asks the store for
+more; a person reads the counterexample, whose answer step shows the result that writes nothing, and decides.
 
 ## Verdicts, budget and profiles
 

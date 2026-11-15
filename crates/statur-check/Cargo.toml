@@ -1,0 +1,15 @@
+[package]
+name = "statur-check"
+description = "Model check of Statur: explores every run of a deployed process and reports its soundness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+statur-core = { path = "../statur-core" }
+statur-store = { path = "../statur-store" }
+
+[lints]
+workspace = true

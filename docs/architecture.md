@@ -39,6 +39,12 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox places
   ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
   also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
+- **Model check** (crate `statur-check`): a pure function from a deployed process and a configuration to a report
+  ([soundness.md](spec/soundness.md), [ADR 0011](adr/0011-model-check-by-explicit-state-exploration.md)). It explores the
+  states of the reference stepper, abstracted to the marking, the control variables and the open requests, with the
+  environment's answers and timers as moves and guards evaluated on three values, in breadth-first order up to a budget;
+  the properties are evaluations on the graph. It reads no store and no clock; callers decide when it runs. Tested, not
+  proven.
 - **Server** (crate `statur-server`, planned): runs the engine as its own process with an HTTP API, remote handlers
   and operation tools; it adds no engine logic of its own ([ADR 0009](adr/0009-standalone-server.md),
   [server.md](server.md)).

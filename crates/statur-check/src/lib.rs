@@ -1,0 +1,104 @@
+//! The model check of Statur (`docs/spec/soundness.md`): it explores every run of a deployed process and reports, for
+//! each property, whether it holds, with a shortest run that shows a violation.
+//!
+//! The check is a pure function, [`check`], from a [`Process`] and a [`Configuration`] to a [`Report`] (SOUND-001): no
+//! store, no engine, no clock, no input or output, and equal inputs give equal reports. It takes the moves from the
+//! reference stepper of `statur-store` (`exec`), so that the execution semantics is written once; what the check adds
+//! is the abstraction of the state (SOUND-002), the moves of the environment (SOUND-003), the three-valued guards
+//! (SOUND-004), the breadth-first search with a budget (SOUND-008) and the properties as evaluations on the graph
+//! (SOUND-005 to SOUND-007).
+//!
+//! The explorer is tested, not proven; a `Holds` rests on its completeness (ADR 0005, trusted base).
+
+mod config;
+mod explore;
+mod guard;
+mod process;
+mod properties;
+mod report;
+
+pub use config::{Configuration, Cost, Maturity, Mode, Policy, Profile, Property};
+pub use explore::CheckError;
+pub use guard::{Abstract, Tri, Val, Write};
+pub use process::{Names, Process};
+pub use report::{
+    Assumption, Counterexample, EndState, Exploration, Finding, Hint, OpenRequest, PropertyReport,
+    Reason, Report, Step, StepKind, Verdict, Waiting,
+};
+
+use statur_core::net::Request;
+
+/// Checks `process` under `configuration` (SOUND-001). Findings about the model are in the report; an error means
+/// that the input is not a process the explorer can take, or that the explorer failed.
+///
+/// A property under the policy `Skip` is not evaluated and has the verdict `NotChecked`; if every property is
+/// skipped, nothing is explored.
+pub fn check(process: &Process, configuration: &Configuration) -> Result<Report, CheckError> {
+    let hints = hints(process);
+    if configuration.all_skipped() {
+        return Ok(Report {
+            configuration: configuration.clone(),
+            exploration: Exploration {
+                states: 0,
+                edges: 0,
+                exhaustive: false,
+                budget_reached: false,
+                unsafe_states: 0,
+            },
+            assumptions: Assumption::ALL.to_vec(),
+            properties: Property::ALL
+                .iter()
+                .map(|&property| PropertyReport {
+                    property,
+                    maturity: property.maturity(),
+                    cost: property.cost(),
+                    policy: Policy::Skip,
+                    verdict: Verdict::NotChecked,
+                    findings: Vec::new(),
+                })
+                .collect(),
+            hints,
+        });
+    }
+    let explorer = explore::Explorer::new(process, configuration)?;
+    let graph = explorer.explore()?;
+    let properties = properties::evaluate(&explorer, &graph, configuration)?;
+    Ok(Report {
+        configuration: configuration.clone(),
+        exploration: Exploration {
+            states: graph.nodes.len(),
+            edges: graph.edges.len(),
+            exhaustive: graph.exhaustive(),
+            budget_reached: graph.budget_reached,
+            unsafe_states: graph.unsafe_nodes,
+        },
+        assumptions: Assumption::ALL.to_vec(),
+        properties,
+        hints,
+    })
+}
+
+/// `I-SOUND-FAILURE` (SOUND-003): an effect whose failure place no transition takes a token from leaves the instance
+/// stuck when the effect fails (TRANS-010).
+fn hints(process: &Process) -> Vec<Hint> {
+    let caught = |place: usize| {
+        process
+            .transitions
+            .iter()
+            .any(|t| t.pre.get(place).is_some_and(|w| *w > 0))
+    };
+    let mut hints = Vec::new();
+    for (transition, t) in process.transitions.iter().enumerate() {
+        for (request, r) in t.requests.iter().enumerate() {
+            if let Request::Effect { failure, .. } = r
+                && !caught(*failure)
+            {
+                hints.push(Hint::Failure {
+                    transition,
+                    request,
+                });
+            }
+        }
+    }
+    hints
+}
