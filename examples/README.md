@@ -82,11 +82,13 @@ reached the receiver under its effect id, and the receiver has carried out each 
 are complete because every commit of the engine and every hand-over passes through the hooks that count them (only the
 schema is created before, when the store is first opened), and stable because every killed run passes the same crash
 points as the run it repeats up to the kill. For that, the receiver takes a call and the time moves only when the
-engine has nothing else under way, and the store commits one write at a time, without group commit: the two branches
-of the order would otherwise race each other, the hand-over of the payment or its next attempt against the firing that
-starts the deadline (kills in a full group are tested with the store). The gates run a short selection on the dev
-profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every crash
-point and every pair (36 single and 676 double crashes) runs on the durable profile with
+engine has nothing else under way, and the test runs the store thread without group commit (by default it commits
+several writes together). Otherwise the two branches of the order would race each other: the lease of the payment and
+the firing that starts the deadline would land in one transaction or in two, and the hand-over or the next attempt of
+the payment would race that firing. With group commit a kill leaves the state before or after a group, which is one of
+the states tested here; that a group is all or nothing is tested with the store. The gates run a short selection on
+the dev profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every
+crash point and every pair (36 single and 676 double crashes) runs on the durable profile with
 `cargo test -p statur-shell --test crash_recovery -- --ignored`.
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at

@@ -465,6 +465,7 @@ impl Store for Gate {
     }
 }
 
+// `Engine::start` needs a `GroupStore`; without group commit the store thread of the child never calls `write_group`.
 impl GroupStore for Gate {
     fn write_group(
         &mut self,
@@ -560,10 +561,12 @@ fn crash_recovery_child() {
             seen.lock().unwrap().push(format!("{notice:?}"));
         }
     });
-    // The store thread commits one write at a time. With group commit, whether two writes that the engine issues
-    // together (after a crash, the lease of an open effect and the firing in the other branch) land in one transaction
-    // or in two would depend on how soon the store thread takes them, and the crash points would differ between runs.
-    // Kills in a full group are the business of the store's crash tests (`crates/statur-store/tests/crash.rs`).
+    // The store thread runs without group commit and commits one write at a time. With group commit, the lease of the
+    // payment and the firing that starts the deadline, which the engine queues one right after the other (after
+    // `charge.start`, and at the start after a crash before the lease), may land in one transaction or in two,
+    // depending on how soon the store thread takes the lease; the crash points would then differ between runs. A kill
+    // with group commit leaves the state before or after a group, one of the states tested here; that a group is all or
+    // nothing is the business of the store's crash tests (`crates/statur-store/tests/crash.rs`).
     let config = Config {
         scan_interval: None,
         store: store_thread::Config {
