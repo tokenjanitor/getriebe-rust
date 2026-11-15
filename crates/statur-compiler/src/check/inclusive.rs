@@ -271,7 +271,20 @@ pub(crate) fn analyse(b: &Block) -> Analysis {
                     nested: false,
                 });
             }
-            Err(f) => faults.push(f),
+            Err(f) => {
+                faults.push(f);
+                // The joins after a split that breaks are no orphans: the fault of the split says what is wrong.
+                let mut stack = vec![s];
+                let mut after = HashSet::new();
+                while let Some(i) = stack.pop() {
+                    for &k in &g.outs[i] {
+                        if after.insert(g.target[k]) {
+                            stack.push(g.target[k]);
+                        }
+                    }
+                }
+                reached.extend(after.into_iter().filter(|&i| b.nodes[i].kind == Kind::Or));
+            }
         }
     }
     for blk in &mut blocks {
@@ -300,7 +313,7 @@ pub(crate) fn analyse(b: &Block) -> Analysis {
                 "Inclusive join `{}` closes the block of no `or` split.",
                 n.id
             )
-        } else if ins < 2 && outs < 2 {
+        } else if ins < 2 && outs < 2 && !faults.iter().any(|f| f.node == i) {
             format!("Inclusive gateway `{}` neither splits nor joins.", n.id)
         } else {
             continue;

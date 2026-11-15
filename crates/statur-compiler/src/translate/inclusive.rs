@@ -4,10 +4,11 @@
 //! the checks having passed. The nodes of a branch keep the schemes of their kinds, which carry the real token. This
 //! module adds, for one graph block, after its nodes:
 //!
-//! - a *skip edge* (`a->b.skip`, [`Builder::skip_edge`]) next to every edge in a branch, which carries the empty token;
-//! - a *skip transition* for every task and `and` gateway in a branch ([`Builder::skip_transition`]): it consumes the
-//!   empty token of its incoming edges and produces one on its outgoing edges, with no guard, no data function and no
-//!   request;
+//! - a *skip edge* (`a->b.skip`, [`Builder::skip_edge`]) next to every edge in a branch that the split can leave
+//!   empty, which carries the empty token;
+//! - a *skip transition* for every task and `and` gateway in such a branch ([`Builder::skip_transition`]): it consumes
+//!   the empty token of its incoming edges and produces one on its outgoing edges, with no guard, no data function and
+//!   no request;
 //! - per split, a transition for every set of conditions that can hold together (`x.a+b`), the default (`x.default`)
 //!   and, in a branch of another block, the empty case (`x.skip`);
 //! - per join, the counters `j.real` and `j.skip` with their capacities (`Builder::counter`), an arrival per incoming
@@ -258,7 +259,7 @@ impl Builder<'_> {
         let most = plan.arrivals.last().copied().unwrap_or(1);
         let real = self.counter(sc, n, "real", most);
         let empty = if ins.iter().any(|k| skip.contains_key(k)) {
-            let capacity = if blk.nested { width } else { width - 1 };
+            let capacity = if plan.skipped { width } else { width - 1 };
             Some(self.counter(sc, n, "skip", capacity))
         } else {
             None

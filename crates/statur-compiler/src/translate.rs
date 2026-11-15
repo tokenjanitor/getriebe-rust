@@ -30,7 +30,7 @@
 //! | call `c` | `c.exit`, and every name of the called process under `c.` | `c.entry`, `c.return` |
 //! | `[loop while=…]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
 //! | boundary event `b` at task `t` | `b.timer`, `b.armed`, `b.done` | `b`, `b.<ids>`, `t.done.<ids>` |
-//! | inclusive split `x` | `a->b.skip` for every edge in a branch | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in a branch |
+//! | inclusive split `x` | `a->b.skip` per edge in a branch that can be left empty | `x.<targets>` per set of edges (`x.a+b`), `x.default`, `x.skip`; `n.skip` per node in such a branch |
 //! | inclusive join `j` | `j.real`, `j.skip` | `j.<source>`, `j.<source>.skip`, `j.fire.<a>`, `j.none` |
 //!
 //! A transition that exists once per input (an incoming edge, the loop of the node, or the event-based gateway before

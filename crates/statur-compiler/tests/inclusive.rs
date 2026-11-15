@@ -288,6 +288,14 @@ fn a_nested_block_runs_or_is_skipped() {
             "{edge}"
         );
     }
+    // a nested block in a branch that is taken in every case has no empty case, and one real arrival is certain
+    let always = NESTED
+        .replace("x -[c1]-> y", "x -[true]-> y")
+        .replace("x ==> d", "x -[c1]-> d");
+    let p = &bundle(&[("p.statur", &always)]).processes[0];
+    assert!(!names(p).contains("y.skip") && !names(p).contains("k.none"));
+    assert_eq!(capacity(p, "k.skip"), 2);
+    assert!(!p.places.iter().any(|o| o.name == "x->y.skip"));
 }
 
 const PARALLEL: &str = "process p
@@ -464,6 +472,15 @@ fn e_or_block() {
         "{:?}",
         diagnose(two)
     );
+    // a fault inside a nested block is reported once, at its cause, and the joins after it are no orphans
+    let nested = "process p\ndata c1: bool control\ndata c2: bool control\nstart s\nor x\nor y\nxor q\n\
+                  service f\nor k\nservice d\nor j\nend e\n\
+                  s -> x\nx -[c1]-> y\nx ==> d -> j\ny -[c2]-> q\ny ==> f\nq -[c1]-> k\nq ==> f\nf -> k\n\
+                  k -> j\nj -> e\n";
+    assert_eq!(diagnose(nested), [Code::OrBlock], "{nested}");
+    let pass = "process p\ndata c: bool control\nstart s\nor x\nor z\nservice a\nservice d\nor j\nend e\n\
+                s -> x\nx -[c]-> z -> a -> j\nx ==> d -> j\nj -> e\n";
+    assert_eq!(diagnose(pass), [Code::OrBlock], "{pass}");
     // an `and` join that closes no `and` block in a branch
     let and = "process p\ndata c: bool control\nstart s\nor x\nservice a\nand g\nor j\nend e\n\
                s -> x\nx -[c]-> a -> g\nx ==> g\ng -> j\nj -> e\n";
