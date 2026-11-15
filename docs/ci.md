@@ -69,7 +69,7 @@ the exit code is 1 if anything did.
 | `verify-seeds` | 5 min | verification of `statur-core` again with solver seeds 1 to 5 (`--seeds <n>`); a failure where the default seed passed is an unstable proof |
 | `trusted` | 10 s | counts the trusted shortcuts of the net core (`scripts/trusted.sh`) |
 | `diagrams` | 30 s | the diagrams in `examples/README.md` match the example files (`scripts/diagrams.sh --check`) |
-| `slow-tests` | 10 min | `cargo test --release -- --ignored`: the long crash and differential tests |
+| `slow-tests` | 10 min | `cargo test --release -- --ignored`: the long crash and differential tests, and the cross-check of the model check against a second reachability checker |
 | `quint-quick` | 2 min | `models/quint/check.sh quick` |
 | `model-based-fresh` | 3 min | the fixed traces in `crates/statur-shell/tests/traces`, which run with the tests of S0, are current with the model (`models/quint/traces.sh check`); fresh traces with a random seed are replayed against the shell |
 | `quint-apalache` | 10 min | bounded model checking with Apalache |
