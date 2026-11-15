@@ -23,3 +23,14 @@ check_then_clear          terminal                    effects
 discard_on_conflict       terminal                    effects
 hold_back_last            EffectHandedOutBeforeFailure effects
 close_without_hint        terminal                    mixed
+withdraw_keeps_entries    WithdrawTakesBack           withdraw
+timer_after_withdraw      WithdrawTakesBack           withdraw
+no_message_dedup          MessageAcceptedOnce         gateway
+dedup_in_memory           MessageAcceptedOnce         gateway
+no_busy_check             OneMessageWaits             gateway
+message_after_complete    CompleteMeansQuiet          gateway
+complete_drops_messages   MessageKeptUntilConsumed    gateway
+complete_blocked_by_message terminal                  gateway
+message_without_hint      terminal                    gateway
+withdraw_closes_all       WithdrawTakesBack           withdraw
+busy_answered_as_already  MessageAnswersTrue          gateway

@@ -22,14 +22,14 @@ pub enum SpecRequest {
 }
 
 /// A transition: `pre[p]` is the weight of the arc from place `p`, `post[p]` the weight of the arc to place `p`
-/// (0 means no arc), `requests` the requests a firing hands to the shell, in order, and `withdraw` the inbox places
-/// that a firing empties.
+/// (0 means no arc), `requests` the requests a firing hands to the shell, in order, and `reset` the places that a
+/// firing empties.
 pub struct SpecTransition {
     pub pre: Seq<nat>,
     pub post: Seq<nat>,
     pub requests: Seq<SpecRequest>,
-    /// The inbox places that a firing empties. NET-010
-    pub withdraw: Seq<nat>,
+    /// The places that a firing empties: inbox places, ordinary places or both. NET-010
+    pub reset: Seq<nat>,
 }
 
 /// A net with the places `0..places` and the transitions `0..transitions.len()`; `inbox` holds the inbox places.
@@ -82,10 +82,24 @@ pub open spec fn answers_into(r: SpecRequest, p: nat) -> bool {
     }
 }
 
+/// A transition's reset places: places of the net, named once, none with an arc from the transition, none answered
+/// into by one of its requests. Inbox places satisfy the arc condition already (NET-006). NET-010
+pub open spec fn reset_ok(net: SpecNet, tr: SpecTransition) -> bool {
+    &&& forall|k: int| 0 <= k < tr.reset.len() ==> #[trigger] tr.reset[k] < net.places
+    &&& forall|k: int|
+        0 <= k < tr.reset.len() && tr.post.len() == net.places ==> tr.post[#[trigger] tr.reset[k] as int] == 0
+    &&& tr.reset.no_duplicates()
+    &&& forall|i: int, k: int|
+        0 <= i < tr.requests.len() && 0 <= k < tr.reset.len() ==> !answers_into(
+            #[trigger] tr.requests[i],
+            #[trigger] tr.reset[k],
+        )
+}
+
 /// Every transition has one weight per place, every inbox place is a place, no transition has an arc into an inbox
-/// place, and every request names inbox places only. A transition withdraws inbox places only, each once, and none
-/// that one of its own requests answers into (a firing does not take back what it asks for). NET-006, NET-007,
-/// NET-010
+/// place, and every request names inbox places only. The reset places of a transition satisfy `reset_ok`: they are
+/// places of the net, named once, without an arc from the transition, and none that one of its own requests answers
+/// into (a firing does not take back what it asks for). NET-006, NET-007, NET-010
 pub open spec fn well_formed(net: SpecNet) -> bool {
     &&& forall|p: nat| #[trigger] net.inbox.contains(p) ==> p < net.places
     &&& forall|t: int|
@@ -99,17 +113,7 @@ pub open spec fn well_formed(net: SpecNet) -> bool {
                     net,
                     #[trigger] net.transitions[t].requests[i],
                 )
-            &&& forall|k: int|
-                0 <= k < net.transitions[t].withdraw.len() ==> net.inbox.contains(
-                    #[trigger] net.transitions[t].withdraw[k],
-                )
-            &&& net.transitions[t].withdraw.no_duplicates()
-            &&& forall|i: int, k: int|
-                0 <= i < net.transitions[t].requests.len() && 0 <= k < net.transitions[t].withdraw.len()
-                    ==> !answers_into(
-                    #[trigger] net.transitions[t].requests[i],
-                    #[trigger] net.transitions[t].withdraw[k],
-                )
+            &&& reset_ok(net, net.transitions[t])
         }
 }
 
@@ -239,14 +243,19 @@ pub open spec fn fire(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> S
 }
 
 /// `m` without the tokens of the places in `ws`, and without their timestamps. NET-010
-pub open spec fn withdraw(m: SpecMarking, ws: Set<nat>) -> SpecMarking {
+pub open spec fn reset_marking(m: SpecMarking, ws: Set<nat>) -> SpecMarking {
     let tokens = Seq::new(m.tokens.len(), |p: int| if ws.contains(p as nat) { Set::empty() } else { m.tokens[p] });
     SpecMarking { tokens, time: m.time.restrict(union_all(tokens)), start: m.start, next: m.next }
 }
 
-/// A firing with its withdrawn places emptied. NET-003, NET-010
-pub open spec fn fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking {
-    withdraw(fire(net, m, t, b), net.transitions[t as int].withdraw.to_set())
+/// A firing with its reset places emptied. NET-003, NET-010
+pub open spec fn fire_reset(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding) -> SpecMarking {
+    reset_marking(fire(net, m, t, b), net.transitions[t as int].reset.to_set())
+}
+
+/// The number of tokens of a marking. NET-011
+pub open spec fn token_count(m: SpecMarking) -> nat {
+    union_all(m.tokens).len()
 }
 
 /// The output for request `r` at index `i` of a firing at time `now`. NET-007, NET-008
@@ -281,12 +290,12 @@ pub open spec fn initial(counts: Seq<nat>, start: Time) -> SpecMarking {
     SpecMarking { tokens, time: Map::new(union_all(tokens), |id: TokenId| start), start, next: total(counts) }
 }
 
-/// One change of either kind: `fire_withdraw` for a `Fire` entry that is enabled, `write_inbox` for an `Inbox` entry
+/// One change of either kind: `fire_reset` for a `Fire` entry that is enabled, `write_inbox` for an `Inbox` entry
 /// into an inbox place, otherwise `None` (the entry does not fit the net or the marking).
 pub open spec fn step(net: SpecNet, m: SpecMarking, e: SpecEntry) -> Option<SpecMarking> {
     match e {
         SpecEntry::Fire { transition, binding } => if enabled_by(net, m, transition, binding) {
-            Some(fire_withdraw(net, m, transition, binding))
+            Some(fire_reset(net, m, transition, binding))
         } else {
             None
         },

@@ -629,25 +629,26 @@ pub proof fn lemma_write_inbox(net: SpecNet, m: SpecMarking, p: nat, time: Time)
     }
 }
 
-// ---- NET-010 ----
+// ---- NET-010, NET-011 ----
 
-/// NET-010: withdrawing the places `ws` from a marking yields a marking in which those places are empty, the others
-/// keep their tokens and the remaining tokens keep their timestamps.
-pub proof fn lemma_withdraw(net: SpecNet, m: SpecMarking, ws: Set<nat>)
+/// NET-010: resetting the places `ws` of a marking yields a marking in which those places are empty, the others keep
+/// their tokens and the remaining tokens keep their timestamps.
+pub proof fn lemma_reset_marking(net: SpecNet, m: SpecMarking, ws: Set<nat>)
     requires
         is_marking(net, m),
     ensures
-        is_marking(net, withdraw(m, ws)),
-        forall|p: int| 0 <= p < net.places ==> #[trigger] withdraw(m, ws).tokens[p] == if ws.contains(p as nat) {
+        is_marking(net, reset_marking(m, ws)),
+        forall|p: int| 0 <= p < net.places ==> #[trigger] reset_marking(m, ws).tokens[p] == if ws.contains(p as nat) {
             Set::<TokenId>::empty()
         } else {
             m.tokens[p]
         },
-        forall|id: TokenId| #[trigger] withdraw(m, ws).time.contains_key(id) ==> withdraw(m, ws).time[id] == m.time[id],
-        withdraw(m, ws).start == m.start,
-        withdraw(m, ws).next == m.next,
+        forall|id: TokenId|
+            #[trigger] reset_marking(m, ws).time.contains_key(id) ==> reset_marking(m, ws).time[id] == m.time[id],
+        reset_marking(m, ws).start == m.start,
+        reset_marking(m, ws).next == m.next,
 {
-    let w = withdraw(m, ws);
+    let w = reset_marking(m, ws);
     lemma_union_all(m.tokens);
     lemma_union_all(w.tokens);
     assert forall|p: int, q: int|
@@ -664,55 +665,184 @@ pub proof fn lemma_withdraw(net: SpecNet, m: SpecMarking, ws: Set<nat>)
     }
 }
 
-/// NET-003, NET-010: a firing with withdrawn places yields a marking; the withdrawn places are empty, the others hold
-/// what `fire` puts there, the remaining tokens keep the timestamps of `fire`, and the start time and the next id are
-/// those of `fire`.
-pub proof fn lemma_fire_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+/// NET-003, NET-010: a firing with reset places yields a marking; the reset places are empty, the others hold what
+/// `fire` puts there, the remaining tokens keep the timestamps of `fire`, and the start time and the next id are those
+/// of `fire`.
+pub proof fn lemma_fire_reset(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
     requires
         well_formed(net),
         is_marking(net, m),
         enabled_by(net, m, t, b),
     ensures
-        is_marking(net, fire_withdraw(net, m, t, b)),
-        forall|p: int| 0 <= p < net.places ==> #[trigger] fire_withdraw(net, m, t, b).tokens[p] == if net.transitions[
-            t as int].withdraw.contains(p as nat) {
+        is_marking(net, fire_reset(net, m, t, b)),
+        forall|p: int| 0 <= p < net.places ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == if net.transitions[
+            t as int].reset.contains(p as nat) {
             Set::<TokenId>::empty()
         } else {
             fire(net, m, t, b).tokens[p]
         },
-        forall|id: TokenId| #[trigger] fire_withdraw(net, m, t, b).time.contains_key(id) ==> fire_withdraw(
+        forall|id: TokenId| #[trigger] fire_reset(net, m, t, b).time.contains_key(id) ==> fire_reset(
             net, m, t, b).time[id] == fire(net, m, t, b).time[id],
-        fire_withdraw(net, m, t, b).start == m.start,
-        fire_withdraw(net, m, t, b).next == fire(net, m, t, b).next,
+        fire_reset(net, m, t, b).start == m.start,
+        fire_reset(net, m, t, b).next == fire(net, m, t, b).next,
 {
-    let ws = net.transitions[t as int].withdraw;
+    let ws = net.transitions[t as int].reset;
     lemma_fire_fresh(net, m, t, b);
-    lemma_withdraw(net, fire(net, m, t, b), ws.to_set());
+    lemma_reset_marking(net, fire(net, m, t, b), ws.to_set());
     ws.to_set_ensures();
 }
 
-/// NET-010: a transition without withdrawn places fires exactly as `fire`.
-pub proof fn lemma_fire_without_withdraw(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+/// NET-010, NET-011: a transition without reset places fires exactly as `fire`.
+pub proof fn lemma_fire_without_reset(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
     requires
         well_formed(net),
         is_marking(net, m),
         enabled_by(net, m, t, b),
-        net.transitions[t as int].withdraw.len() == 0,
+        net.transitions[t as int].reset.len() == 0,
     ensures
-        fire_withdraw(net, m, t, b) == fire(net, m, t, b),
+        fire_reset(net, m, t, b) == fire(net, m, t, b),
 {
     let f = fire(net, m, t, b);
-    let g = fire_withdraw(net, m, t, b);
+    let g = fire_reset(net, m, t, b);
     lemma_fire_fresh(net, m, t, b);
-    lemma_fire_withdraw(net, m, t, b);
+    lemma_fire_reset(net, m, t, b);
     assert(g.tokens =~= f.tokens);
     assert(g.time =~= f.time);
+}
+
+/// NET-010: a firing adds no token to a place that its transition has no arc into.
+pub proof fn lemma_fire_spares_unfed(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        forall|p: int|
+            0 <= p < net.places && net.transitions[t as int].post[p] == 0 ==> #[trigger] fire(net, m, t, b).tokens[p]
+                == m.tokens[p].difference(b[p].to_set()),
+{
+    let post = net.transitions[t as int].post;
+    lemma_fresh(post, m.next);
+    assert forall|p: int| 0 <= p < net.places && post[p] == 0 implies #[trigger] fire(net, m, t, b).tokens[p]
+        == m.tokens[p].difference(b[p].to_set()) by {
+        assert(fresh(post, m.next, p) =~= Set::<TokenId>::empty());
+        assert(fire(net, m, t, b).tokens[p] =~= m.tokens[p].difference(b[p].to_set()));
+    }
+}
+
+/// NET-010, NET-011: the reset places are empty after a firing, the other places hold what `fire` puts there, and a
+/// place that the transition does not touch is unchanged.
+pub proof fn lemma_reset_places(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        is_marking(net, fire_reset(net, m, t, b)),
+        forall|p: int|
+            0 <= p < net.places && net.transitions[t as int].reset.contains(p as nat)
+                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == Set::<TokenId>::empty(),
+        forall|p: int|
+            0 <= p < net.places && !net.transitions[t as int].reset.contains(p as nat)
+                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == fire(net, m, t, b).tokens[p],
+        forall|p: int|
+            0 <= p < net.places && !net.transitions[t as int].reset.contains(p as nat)
+                && net.transitions[t as int].pre[p] == 0 && net.transitions[t as int].post[p] == 0
+                ==> #[trigger] fire_reset(net, m, t, b).tokens[p] == m.tokens[p],
+{
+    lemma_fire_reset(net, m, t, b);
+    lemma_fire_spares_unfed(net, m, t, b);
+    assert forall|p: int|
+        0 <= p < net.places && !net.transitions[t as int].reset.contains(p as nat)
+            && net.transitions[t as int].pre[p] == 0 && net.transitions[t as int].post[p]
+            == 0 implies #[trigger] fire_reset(net, m, t, b).tokens[p] == m.tokens[p] by {
+        assert(b[p].len() == 0);
+        assert(b[p].to_set() =~= Set::<TokenId>::empty());
+        assert(m.tokens[p].difference(b[p].to_set()) =~= m.tokens[p]);
+    }
+}
+
+/// NET-011: a reset never adds a token.
+pub proof fn lemma_reset_shrinks(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        token_count(fire_reset(net, m, t, b)) <= token_count(fire(net, m, t, b)),
+        token_count(fire_reset(net, m, t, b)) <= token_count(m) + total(net.transitions[t as int].post),
+{
+    broadcast use range_set_properties;
+
+    let post = net.transitions[t as int].post;
+    let f = fire(net, m, t, b);
+    let g = fire_reset(net, m, t, b);
+    lemma_fire_reset(net, m, t, b);
+    lemma_fresh(post, m.next);
+    lemma_union_all(m.tokens);
+    lemma_union_all(f.tokens);
+    lemma_union_all(g.tokens);
+    let fresh_ids = Set::range(m.next, m.next + total(post));
+    let bound = union_all(m.tokens).union(fresh_ids);
+    assert(union_all(g.tokens).subset_of(union_all(f.tokens))) by {
+        assert forall|id: TokenId| union_all(g.tokens).contains(id) implies #[trigger] union_all(f.tokens).contains(
+            id,
+        ) by {
+            let q = choose|q: int| 0 <= q < g.tokens.len() && #[trigger] g.tokens[q].contains(id);
+            assert(f.tokens[q].contains(id));
+        }
+    }
+    assert(union_all(f.tokens).subset_of(bound)) by {
+        assert forall|id: TokenId| union_all(f.tokens).contains(id) implies #[trigger] bound.contains(id) by {
+            let q = choose|q: int| 0 <= q < f.tokens.len() && #[trigger] f.tokens[q].contains(id);
+            if m.tokens[q].contains(id) {
+                assert(union_all(m.tokens).contains(id));
+            } else {
+                assert(fresh(post, m.next, q).contains(id));
+            }
+        }
+    }
+    lemma_len_subset(union_all(g.tokens), union_all(f.tokens));
+    lemma_len_subset(union_all(f.tokens), bound);
+    lemma_len_union(union_all(m.tokens), fresh_ids);
+}
+
+/// NET-005, NET-011: a reset issues no id and frees none: the next id is that of `fire`, and every token that is left
+/// is an old one or one that the firing issued.
+pub proof fn lemma_reset_ids(net: SpecNet, m: SpecMarking, t: nat, b: SpecBinding)
+    requires
+        well_formed(net),
+        is_marking(net, m),
+        enabled_by(net, m, t, b),
+    ensures
+        fire_reset(net, m, t, b).next == fire(net, m, t, b).next,
+        forall|id: TokenId|
+            union_all(fire_reset(net, m, t, b).tokens).contains(id) ==> union_all(m.tokens).contains(id)
+                || #[trigger] issued(net, m, SpecEntry::Fire { transition: t, binding: b }).contains(id),
+{
+    let post = net.transitions[t as int].post;
+    let f = fire(net, m, t, b);
+    let g = fire_reset(net, m, t, b);
+    lemma_fire_reset(net, m, t, b);
+    lemma_union_all(m.tokens);
+    lemma_union_all(g.tokens);
+    let s = Seq::new(net.places, |q: int| fresh(post, m.next, q));
+    lemma_union_all(s);
+    assert forall|id: TokenId| union_all(g.tokens).contains(id) implies union_all(m.tokens).contains(id)
+        || #[trigger] issued(net, m, SpecEntry::Fire { transition: t, binding: b }).contains(id) by {
+        let q = choose|q: int| 0 <= q < g.tokens.len() && #[trigger] g.tokens[q].contains(id);
+        assert(f.tokens[q].contains(id));
+        if !m.tokens[q].contains(id) {
+            assert(fresh(post, m.next, q).contains(id));
+            assert(s[q].contains(id));
+        }
+    }
 }
 
 // ---- FIRE-004 ----
 
 /// FIRE-004, NET-010: if the journal of an instance replays to its live marking `m`, then after a firing (with its
-/// withdrawn places emptied) the journal extended by the entry of that firing replays to the new live marking. With
+/// reset places emptied) the journal extended by the entry of that firing replays to the new live marking. With
 /// `replay(net, counts, start, [])` equal to `Some(initial(counts, start))`, every live marking reached by firings and
 /// inbox writes is the replay of its journal.
 pub proof fn lemma_replay_extends(
@@ -729,7 +859,7 @@ pub proof fn lemma_replay_extends(
         enabled_by(net, m, t, b),
     ensures
         replay(net, counts, start, j.push(SpecEntry::Fire { transition: t, binding: b })) == Some(
-            fire_withdraw(net, m, t, b),
+            fire_reset(net, m, t, b),
         ),
 {
     let j2 = j.push(SpecEntry::Fire { transition: t, binding: b });
@@ -769,7 +899,7 @@ proof fn lemma_step_is_marking(net: SpecNet, m: SpecMarking, e: SpecEntry)
         SpecEntry::Fire { transition, binding } => {
             if enabled_by(net, m, transition, binding) {
                 lemma_fire_fresh(net, m, transition, binding);
-                lemma_fire_withdraw(net, m, transition, binding);
+                lemma_fire_reset(net, m, transition, binding);
             }
         },
         SpecEntry::Inbox { place, time } => {
