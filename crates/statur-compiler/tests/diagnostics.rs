@@ -534,11 +534,9 @@ fn codes_with_receiver(text: &str) -> Vec<Code> {
 #[test]
 fn not_yet() {
     let cases = [
-        "process p\nstart s\nservice a [multi=parallel count=3]\nend e\ns -> a -> e\n",
-        "process p\nstart s\nsubprocess a\n  start x\n  end y\n  x -> y\nboundary b timer \"PT1H\" on a\nend e\nend f\ns -> a -> e\nb -> f\n",
+        "process p\ndata xs: bytes\nstart s\nservice a [multi=parallel over=xs]\nend e\ns -> a -> e\n",
+        "process p\nstart s\nsubprocess a [multi=parallel count=2]\n  start x\n  catch c message \"m\"\n  end y\n  x -> c -> y\nend e\ns -> a -> e\n",
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
-        "process p\nstart s\nend e terminate\ns -> e\n",
-        "process p\nstart s\nend e error \"failed\"\ns -> e\n",
         "process p\ndata k: text\nstart s\nend e message \"done\" [to=q key=k]\ns -> e\n",
         "process p\ndata k: text\ndata v: int\nstart s\nthrow t message \"invoice\" [to=q key=k in=v]\nend e\ns -> t -> e\n",
         "process p\ndata k: text\nstart s\nsend t message \"invoice\" [to=q key=k attempts=2 retry=PT5S]\nend e\ns -> t -> e\n",
@@ -554,13 +552,13 @@ fn not_yet() {
         [Code::NotYet, Code::NotYet]
     );
     // the diagnostic names the construct
-    let terminate = cases
+    let handler = cases
         .iter()
-        .find(|c| c.contains("terminate"))
+        .find(|c| c.contains(" event\n"))
         .expect("a case");
-    let found = diagnostics(&[("m.statur", terminate)]);
+    let found = diagnostics(&[("m.statur", handler)]);
     assert!(
-        found[0].message.contains("terminate end event"),
+        found[0].message.contains("event sub-process"),
         "{}",
         found[0]
     );
@@ -981,10 +979,90 @@ fn boundary_host() {
     let nested = "process p\nstart s\nsubprocess b\n  start bs\n  service a\n  end be\n  bs -> a -> be\n\
                   boundary x timer \"PT1H\" on a\nend e\nend f\ns -> b -> e\nx -> f\n";
     assert_eq!(codes(nested), [Code::BoundaryHost]);
-    // a boundary event at a sub-process comes with its translation
-    let sub = "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
-               boundary x timer \"PT1H\" on b\nend e\nend f\ns -> b -> e\nx -> f\n";
-    assert_eq!(codes(sub), [Code::NotYet]);
+    // a sub-process and a call activity are hosts, with every trigger (TRANS-018); an error with a code does not
+    // leave a called process (TRANS-006), so a call activity catches none
+    for (event, at_call) in [
+        ("timer \"PT1H\" on b", vec![]),
+        ("timer \"PT1H\" on b [nonint]", vec![]),
+        ("message \"stop\" on b", vec![]),
+        ("error on b", vec![]),
+        ("error \"late\" on b", vec![Code::Attr]),
+    ] {
+        let sub = format!(
+            "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
+             boundary x {event}\nend e\nend f\ns -> b -> e\nx -> f\n"
+        );
+        assert_eq!(codes(&sub), [], "{event}");
+        let call = format!(
+            "process p\nstart s\ncall b [process=q]\nboundary x {event}\nend e\nend f\ns -> b -> e\nx -> f\n"
+        );
+        let callee = "process q\nstart s\nend e\ns -> e\n";
+        assert_eq!(
+            codes_of(&[("p.statur", &call), ("q.statur", callee)]),
+            at_call,
+            "{event}"
+        );
+    }
+}
+
+// LANG-015, TRANS-006: an error end needs a catcher at a sub-process around it, inside its own process.
+#[test]
+fn error_nocatch() {
+    let nested = |end: &str, catcher: &str| {
+        format!(
+            "process p\nstart s\nsubprocess outer\n  start os\n  subprocess inner\n    start is\n    end ie {end}\n\
+             \x20   is -> ie\n  end oe\n  os -> inner -> oe\n{catcher}end e\n{}s -> outer -> e\n{}",
+            if catcher.is_empty() { "" } else { "end f\n" },
+            if catcher.is_empty() { "" } else { "x -> f\n" }
+        )
+    };
+    // at the top level of a process nothing catches
+    assert_eq!(
+        codes("process p\nstart s\nend e error \"late\"\ns -> e\n"),
+        [Code::ErrorNocatch]
+    );
+    // two levels out, with the code or as a catch-all
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x error \"late\" on outer\n"
+        )),
+        []
+    );
+    assert_eq!(
+        codes(&nested("error \"late\"", "boundary x error on outer\n")),
+        []
+    );
+    // an error end names its code (E-ATTR)
+    assert_eq!(
+        codes(&nested("error", "boundary x error on outer\n")),
+        [Code::Attr]
+    );
+    // no catcher, or another code
+    assert_eq!(codes(&nested("error \"late\"", "")), [Code::ErrorNocatch]);
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x error \"other\" on outer\n"
+        )),
+        [Code::ErrorNocatch]
+    );
+    // a timer is no catcher
+    assert_eq!(
+        codes(&nested(
+            "error \"late\"",
+            "boundary x timer \"PT1H\" on outer\n"
+        )),
+        [Code::ErrorNocatch]
+    );
+    // an error does not leave the process that throws it, also when a call activity catches it
+    let caller = "process p\nstart s\ncall c [process=q]\nboundary x error on c\nend e\nend f\n\
+                  s -> c -> e\nx -> f\n";
+    let callee = "process q\nstart s\nend e error \"late\"\ns -> e\n";
+    assert_eq!(
+        codes_of(&[("p.statur", caller), ("q.statur", callee)]),
+        [Code::ErrorNocatch]
+    );
 }
 
 // LANG-013: the trigger fits the event and the host (E-ATTR).
@@ -1013,33 +1091,107 @@ fn error_ambiguous() {
     assert_eq!(codes(&text), [Code::ErrorAmbiguous]);
 }
 
-// LANG-012: a host holds one token at a time, and a non-interrupting boundary event opens a branch.
+// LANG-012: a host holds one token at a time; the branch of a non-interrupting boundary event is none of its parallel
+// branches.
 #[test]
 fn host_parallel() {
     let split = "process p\nstart s\nand f\nservice a\nservice x\nboundary b timer \"PT1H\" on a\nend e\nend g\n\
                  s -> f\nf -> x -> a\nf -> a\na -> e\nb -> g\n";
     assert_eq!(codes(split), [Code::HostParallel]);
-    // after a non-interrupting event, the branch of the task and that of the event reach a second host
-    let after = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a [nonint]\n\
-                 boundary d timer \"PT1H\" on c\nend e\nend g\ns -> a -> c -> e\nb -> c\nd -> g\n";
-    assert_eq!(codes(after), [Code::HostParallel]);
-    // joined first, or only interrupting events: no finding (a join behind a non-interrupting event would wait for a
-    // branch that may never start, so the parallel branches here come from an `and` split)
+    // joined first, or only interrupting events: no finding
     let joined = "process p\nstart s\nand f\nservice a\nservice x\nservice c\nand j\n\
                   boundary d timer \"PT1H\" on c\nend e\nend g\ns -> f\nf -> a -> j\nf -> x -> j\nj -> c -> e\nd -> g\n";
     assert_eq!(codes(joined), []);
     let interrupting = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a\n\
                         boundary d timer \"PT1H\" on c\nend e\ns -> a -> c -> e\nb -> c\nd -> e\n";
     assert_eq!(codes(interrupting), []);
-    // in a block, the two branches of a non-interrupting event end with one token
-    let block = "process p\nstart s\nsubprocess k\n  start ks\n  service a\n  boundary b timer \"PT1H\" on a [nonint]\n\
-                 \x20 end ke\n  ks -> a -> ke\n  b -> ke\nend e\ns -> k -> e\n";
-    assert_eq!(codes(block), [Code::BlockSplit]);
     // a sub-process that holds a host counts like the host
     let nested = "process p\nstart s\nand f\nsubprocess k\n  start ks\n  service a\n\
                   \x20 boundary b timer \"PT1H\" on a\n  end ke\n  end kf\n  ks -> a -> ke\n  b -> kf\n\
                   end e\ns -> f\nf -> k -> e\nf -> k\n";
     assert_eq!(codes(nested), [Code::HostParallel]);
+    // the branch of a non-interrupting event is no parallel branch here (LANG-013): hosts after the host and in the
+    // branch are allowed
+    let after = "process p\nstart s\nservice a\nservice c\nservice r\nboundary b timer \"PT1H\" on a [nonint]\n\
+                 boundary d timer \"PT1H\" on c\nboundary x timer \"PT1H\" on r\nend e\nend g\nend h\nend i\n\
+                 s -> a -> c -> e\nb -> r -> h\nd -> g\nx -> i\n";
+    assert_eq!(codes(after), []);
+    // a host with two outgoing edges splits along them, not along its boundary events
+    let split_host = "process p\nstart s\nservice a\nservice r\nboundary b timer \"PT1H\" on a [nonint]\n\
+                      boundary d timer \"PT1H\" on r\nend e\nend e2\nend g\nend h\n\
+                      s -> a -> e\na -> e2\nb -> r -> h\nd -> g\n";
+    assert_eq!(codes(split_host), []);
+}
+
+// LANG-013, TRANS-019: a non-interrupting boundary event stands at the top level of a process that no call activity
+// calls; its branch meets no other path, and its host lies on no cycle.
+#[test]
+fn nonint_branch() {
+    let base = "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a [nonint]\nend e\nend f\n\
+                s -> a -> e\nb -> f\n";
+    assert_eq!(codes(base), []);
+    // the branch ends where the rest ends
+    let shared = base.replace("b -> f", "b -> e").replace("end f\n", "");
+    assert_eq!(codes(&shared), [Code::NonintBranch]);
+    // the branch joins the rest: the join would wait for ever when the event does not fire
+    let joined = "process p\nstart s\nservice a\nservice x\nand j\nboundary b timer \"PT1H\" on a [nonint]\n\
+                  end e\ns -> a -> j\nb -> x -> j\nj -> e\n";
+    assert_eq!(codes(joined), [Code::NonintBranch]);
+    // the branch leads back to its host
+    let back = "process p\nstart s\nxor m\nservice a\nboundary b timer \"PT1H\" on a [nonint]\nend e\n\
+                s -> m -> a -> e\nb -> m\n";
+    assert_eq!(codes(back), [Code::NonintBranch]);
+    // the host lies on a cycle, through an exclusive gateway or through an interrupting event, or loops
+    let cycle = "process p\ndata ok: bool\nstart s\nxor m\nservice a [out=ok]\nxor x\n\
+                 boundary b timer \"PT1H\" on a [nonint]\nend e\nend f\n\
+                 s -> m -> a -> x\nx -[ok]-> e\nx ==> m\nb -> f\n";
+    assert_eq!(codes(cycle), [Code::NonintBranch]);
+    let retry = base
+        .replace(
+            "end f\n",
+            "end f\nboundary late timer \"PT2H\" on a\nxor m\n",
+        )
+        .replace("s -> a -> e", "s -> m -> a -> e\nlate -> m");
+    assert_eq!(codes(&retry), [Code::NonintBranch]);
+    let looping = "process p\ndata ok: bool\nstart s\nservice a [out=ok loop while=(ok)]\n\
+                   boundary b timer \"PT1H\" on a [nonint]\nend e\nend f\ns -> a -> e\nb -> f\n";
+    assert_eq!(codes(looping), [Code::NonintBranch]);
+    // a cycle inside the branch is fine: the branch has one token
+    let inner = "process p\ndata ok: bool\nstart s\nservice a\nboundary b timer \"PT1H\" on a [nonint]\n\
+                 xor m\nservice r [out=ok]\nxor x\nend e\nend f\ns -> a -> e\nb -> m -> r -> x\n\
+                 x -[ok]-> f\nx ==> m\n";
+    assert_eq!(codes(inner), []);
+    // a message trigger, and two non-interrupting events at one host, each with a branch of its own
+    let two = "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a [nonint]\n\
+               boundary m message \"ping\" on a [nonint]\nend e\nend f\nend g\ns -> a -> e\nb -> f\nm -> g\n";
+    assert_eq!(codes(two), []);
+    let met = two.replace("m -> g", "m -> f").replace("end g\n", "");
+    // two branches that meet: each event is reported at its own line
+    assert_eq!(codes(&met), [Code::NonintBranch, Code::NonintBranch]);
+    let message = met.replace("m -> f", "m -> e");
+    assert_eq!(codes(&message), [Code::NonintBranch]);
+    // an interrupting event of the host that leads into the branch could put a second token there
+    let into = base
+        .replace(
+            "end f\n",
+            "end f\nboundary late timer \"PT2H\" on a\nservice r\n",
+        )
+        .replace("b -> f", "b -> r -> f\nlate -> r");
+    assert_eq!(codes(&into), [Code::NonintBranch]);
+    // not in a sub-process, an event sub-process or a called process yet
+    let block = "process p\nstart s\nsubprocess k\n  start ks\n  service a\n  boundary b timer \"PT1H\" on a [nonint]\n\
+                 \x20 end ke\n  end kf\n  ks -> a -> ke\n  b -> kf\nend e\ns -> k -> e\n";
+    assert_eq!(codes(block), [Code::NotYet]);
+    let handler = "process p\nstart s\nsubprocess k\n  start ks\n  end ke\n  ks -> ke\n\
+                   \x20 subprocess h event\n    start hs timer \"PT1H\"\n    service a\n\
+                   \x20   boundary b timer \"PT1M\" on a [nonint]\n    end he\n    end hf\n\
+                   \x20   hs -> a -> he\n    b -> hf\nend e\ns -> k -> e\n";
+    assert_eq!(codes(handler), [Code::NotYet, Code::NotYet]);
+    let caller = "process q\nstart s\ncall c [process=p]\nend e\ns -> c -> e\n";
+    assert_eq!(
+        codes_of(&[("q.statur", caller), ("p.statur", base)]),
+        [Code::NotYet]
+    );
 }
 
 // LANG-012, TRANS-008

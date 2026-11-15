@@ -79,8 +79,8 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
     })
 }
 
-/// `I-SOUND-FAILURE` (SOUND-003): an effect whose failure place no transition takes a token from leaves the instance
-/// stuck when the effect fails (TRANS-010).
+/// `I-SOUND-FAILURE` (SOUND-003): an effect whose failure place no transition takes a token from leaves its task
+/// waiting when the effect fails, until a boundary event at the task or a cancel takes it, if ever (TRANS-010).
 fn hints(process: &Process) -> Vec<Hint> {
     let caught = |place: usize| {
         process

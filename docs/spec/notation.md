@@ -47,7 +47,8 @@ decide ==> reject                          // default edge
   [out=total]`; `end e terminate`, `end e error "code"`, `end e message "name" [to=… key=…]`; `boundary id timer
   "PT30M" on host_id [nonint]` (interrupting unless `nonint`), whose outgoing edge is a normal edge; the other
   triggers are `boundary id message "stop" on host_id [out=a]` and `boundary id error "code" on host_id`, and an
-  `error` without a text catches every error and every failure of a task (TRANS-006, TRANS-021). The outgoing edges of
+  `error` without a text catches every error thrown inside its host and every failure of a task in it (TRANS-006,
+  TRANS-021); at a call activity, where no error comes out, only failures. The outgoing edges of
   an `eventgw` must lead to `catch` nodes or `receive` tasks, which have no other incoming edge. A message that goes
   to another instance (`throw`, `send` or `end` with a message) names the receiving process with `to`, the variable
   that holds the key of the receiving instance with `key`, and the variables it carries with `in` (LANG-017). A
@@ -166,31 +167,40 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 - **LANG-011** The parser reads the whole grammar. A construct that the compiler does not translate yet is rejected
   with the code `E-NOT-YET`, which names the construct.
 - **LANG-012** Independently of the model check, which a caller may skip, the compiler approximates on the graph that
-  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017, TRANS-018). A node with
-  several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task, any
-  other node) produces a token on each of them and opens parallel branches; so does a node with a non-interrupting
-  boundary event, whose edge leaves next to the edges of the node itself. Every path from such a node to an end node of
-  a sub-process block or a called process passes through an `and` join, and no path from it reaches an event-based
-  gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an event
-  sub-process, without passing an `and` join first. Further: a process and every block have exactly one start node,
-  every node except an end node and an event sub-process has an outgoing edge, a start node and a boundary event have no
-  incoming edge and an end node no outgoing edge, every node except a start node, a boundary event and an event
-  sub-process has an incoming edge, and a node with `loop` or `multi` has exactly one outgoing edge. A multi-instance
-  node counts as one token in and one token out: its copies join inside it, or at the partial join that follows
-  (LANG-019, LANG-020).
+  tokens do not multiply where the translation needs one token (TRANS-014, TRANS-015, TRANS-017 to TRANS-019). A node
+  with several outgoing edges that is not an `xor`, `or` or event-based gateway (an `and` split, a start node, a task,
+  any other node) produces a token on each of them and opens parallel branches. Every path from such a node to an end
+  node of a sub-process block or a called process passes through an `and` join, and no path from it reaches an
+  event-based gateway, a node with a boundary event, or a sub-process or call activity that contains one of these or an
+  event sub-process, without passing an `and` join first. The paths of a node with boundary events go on along their
+  edges. The branch of a non-interrupting boundary event must not be joined: it follows LANG-013. Further: a process and
+  every block have exactly one start node, every node except an end node and an event sub-process has an outgoing edge,
+  a start node and a boundary event have no incoming edge and an end node no outgoing edge, every node except a start
+  node, a boundary event and an event sub-process has an incoming edge, and a node with `loop` or `multi` has exactly
+  one outgoing edge. A multi-instance node counts as one token in and one token out: its copies join inside it, or at
+  the partial join that follows (LANG-019, LANG-020).
 - **LANG-013** A `boundary` node is attached with `on` to a host in the same block: a task other than a `receive` task
   and a `send` task with a message, a sub-process that is not an event sub-process, or a call activity, none of them
   with `multi` (`E-BOUNDARY-HOST` otherwise). It names one trigger, `timer`, `message` or `error`. `nonint` makes it
-  non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a
-  task (`E-ATTR`), since a task raises no error with a code (TRANS-021). A host may have several boundary events.
+  non-interrupting, which an `error` trigger cannot be (`E-ATTR`). An `error` trigger with a code is rejected at a task
+  and at a call activity (`E-ATTR`), since neither raises an error with a code: a task reports a failure (TRANS-021),
+  and an error does not leave a called process (TRANS-006). A host may have several boundary events. A non-interrupting
+  boundary event stands at the top level of a process that no call activity calls; in the block of a sub-process or of
+  an event sub-process and in a called process it is not translated yet (`E-NOT-YET`), since the end of the block would
+  have to wait for its branch. Its *branch*, the nodes that its outgoing edges lead to, runs next to the rest of the
+  process to end nodes of its own: no node of the branch is reached from the start node of the process other than
+  through the event, and the host lies on no cycle (as LANG-020 defines it, also through the edges of its boundary
+  events) and has no `loop` (`E-NONINT-BRANCH` otherwise). So the branch carries one token at most, and nothing waits
+  for it but the completion of the instance (TRANS-019). A join behind the event would wait for ever when the event does
+  not fire.
 - **LANG-014** An event sub-process (`subprocess id event`) stands in the block of a sub-process or of another event
   sub-process and has no incoming and no outgoing edge (`E-EVENTSUB-EDGE`). Its start node names `timer`, `message` or
   `error` as its trigger; `nonint` is allowed for `timer` and `message`, not for `error` (`E-ATTR`). At the top level of
   a process, also of one that other processes call, an event sub-process is not translated yet and is rejected with
   `E-NOT-YET`.
-- **LANG-015** An `end` node with `error "code"` needs a catcher that the walk of TRANS-006 finds (`E-ERROR-NOCATCH`).
-  If two catchers of one level of that walk have the same code, or two have none, the catcher is ambiguous
-  (`E-ERROR-AMBIGUOUS`). A code is a text, compared exactly.
+- **LANG-015** An `end` node with `error` names the code of its error (`E-ATTR` otherwise) and needs a catcher that the
+  walk of TRANS-006 finds inside its own process (`E-ERROR-NOCATCH`). If two catchers of one level of that walk have the
+  same code, or two have none, the catcher is ambiguous (`E-ERROR-AMBIGUOUS`). A code is a text, compared exactly.
 
 - **LANG-016** A variable declared `data name: type correlation` is the *correlation variable* of its process: its
   value, the correlation key, picks one instance of the process for messages from other instances (TRANS-007). A
@@ -223,21 +233,29 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   (LANG-014), not a message start.
 
 - **LANG-019** A node with `multi` (`parallel` or `sequential`) and `count` runs its body once per copy. The body is a
-  handler task, a call activity or an embedded sub-process (`E-ATTR` for any other kind, for `multi` without `count`
-  or `count` without `multi`, and for `loop` on the same node). A block or called process that is a body does not wait
-  for a message (message catch, `receive` task, message start of an event sub-process): the copies would share the
-  message place (`E-NOT-YET`). `count` is a whole number of at least 1, or the name of a variable of type `int` with a
-  range that is marked `control` (`E-MULTI-UNBOUNDED` for another variable, `E-DATA-UNKNOWN` if it is not declared).
-  *K*, the number of copies the translation builds, is the number, or the upper bound of the range; it is at least 1
-  and at most 16 (`E-MULTI-SIZE`, a limit of the translation, TRANS-028). *n*, the number of copies that run, is the
-  number, or the value of the variable when the node starts; it lies between the lower bound *lo* of the range, taken
-  as 0 if it is negative, and *K* (for a number, *lo* = *n* = *K*). If the variable is unset when the node starts,
-  `m.count` is unset and the guards of the copies cannot be evaluated (DATA-005): the instance is stuck, which the
-  model check shows (SOUND-004); the start data should set it. The node has exactly one outgoing edge (`E-LOOP-OUT`,
-  LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body, `index` is the number of the copy,
-  from 1, and `count` is *n*; both are implicit and hide a declared variable of the same name there. The variables
-  that the body writes are the copy's own (DATA-008): a plain read of such a variable outside the body, where no node
-  outside the body writes it, is `E-MULTI-OUT`, since the copies write no plain variable. A parallel node joins its
+  handler task, a call activity or an embedded sub-process (`E-ATTR` for any other kind, for `multi` without `count` or
+  `count` without `multi`, and for `loop` on the same node). A block or called process that is a body does not wait for
+  a message (message catch, `receive` task, message boundary event, message start of an event sub-process): the copies
+  would share the message place (`E-NOT-YET`). `count` is a whole number of at least 1, or the name of a variable of
+  type `int` with a range that is marked `control` (`E-MULTI-UNBOUNDED` for another variable, `E-DATA-UNKNOWN` if it is
+  not declared); inside the body of another multi-instance node, also in a called process that is the body, it is not
+  `index` or `count` of the copy around it (`E-MULTI-UNBOUNDED`). *K*, the number of copies the translation builds, is
+  the number, or the upper bound of the range; it is at least 1 and at most 16 (`E-MULTI-SIZE`, a limit of the
+  translation, TRANS-028). *n*, the number of copies that run, is the number, or the value of the variable when the node
+  starts; it lies between the lower bound *lo* of the range, taken as 0 if it is negative, and *K* (for a number, *lo* =
+  *n* = *K*). If the variable is unset when the node starts, `m.count` is unset and the guards of the copies above *lo*
+  cannot be evaluated (DATA-005): copies 1 to *lo* run, but the others neither start nor are skipped, so the instance
+  never completes, which the model check shows (SOUND-004); the start data should set it. The node has exactly one
+  outgoing edge (`E-LOOP-OUT`, LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body,
+  `index` is the number of the copy, from 1, and `count` is *n*; both are implicit, hide a declared variable of the same
+  name there and are not written (`E-ATTR` for an `out` that names them, also in a called process that is the body, and
+  for two names of one variable of the copy in the `in` and `out` of a task, such as `count` and `m.count`, DATA-009). A
+  called process that is the body shares them with the copy, and a call in the body gets them as `in` (DATA-008): the
+  called process declares those it gets, and a body all it declares of the two, as an `int` whose range holds the values
+  they take while a copy runs: 1 to *K* for `index`, and for `count` *n* from the larger of 1 and *lo* to *K*
+  (`E-CALL-DATA`). The variables that the body writes are the copy's own (DATA-008): a plain read of such a variable
+  outside the body, where no node outside the body writes it, is `E-MULTI-OUT` (also as the count of the node itself,
+  which its split reads before any copy runs), since the copies write no plain variable. A parallel node joins its
   copies itself or at a partial join behind it (TRANS-028, LANG-020); a sequential node needs no join (TRANS-029).
 - **LANG-020** An `and` node with `wait=w` is a partial join. It closes a *block* (TRANS-004): either an `and` split
   and the branches that end in the join, or a parallel multi-instance node, when the join has the node as its only
@@ -284,7 +302,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-JOIN-CYCLE` | partial join on a cycle | LANG-020 |
 | `E-MULTI-OUT` | read, outside the body of a multi-instance node, of a variable that only the copies write, under its plain name | LANG-019, DATA-008 |
 | `E-MULTI-SIZE` | multi-instance node with fewer than 1 or more than 16 copies (the number, or the upper bound of the range) | LANG-019, TRANS-028 |
-| `E-MULTI-UNBOUNDED` | `count` names a variable that is not an `int` with a range marked `control` | LANG-019 |
+| `E-MULTI-UNBOUNDED` | `count` names a variable that is not an `int` with a range marked `control`, or `index` or `count` of the copy around the node | LANG-019 |
 | `E-ID-DUP` | duplicate id | LANG-001 |
 | `E-EXPR-TYPE` | type error in an expression | LANG-002 |
 | `E-DATA-UNKNOWN` | variable not declared (in an expression, `in`, `out`, `key`) | DATA-001 |
@@ -306,6 +324,7 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-BLOCK-SPLIT` | parallel branches inside a block or called process reach an end node without a join | LANG-012 |
 | `E-EVENTGW-PARALLEL` | parallel branches reach an event-based gateway without a join | LANG-012 |
 | `E-HOST-PARALLEL` | parallel branches reach a node with boundary events, or a scope with an event sub-process, without a join | LANG-012 |
+| `E-NONINT-BRANCH` | the branch of a non-interrupting boundary event reaches a node that the process reaches without the event too, or its host lies on a cycle or has `loop` | LANG-013 |
 | `E-START-MANY` | process or block with more than one start node | LANG-012 |
 | `E-FLOW-DANGLING` | node other than an end node without an outgoing edge | LANG-012 |
 | `E-FLOW-START-END` | edge into a start node or a boundary event, or out of an end node | LANG-012 |
@@ -315,16 +334,17 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
 | `E-SOUND-UNSAFE` | model check: a reachable state in which a place holds more tokens than its capacity, with a shortest run | SOUND-006 |
 | `W-SOUND-DEAD` | model check: a transition that no run fires | SOUND-007 |
 | `I-SOUND-UNKNOWN` | model check: the budget was reached before a property was decided | SOUND-008 |
-| `I-SOUND-FAILURE` | model check: a task whose failure leaves the instance stuck, since no catcher exists | SOUND-003 |
+| `I-SOUND-FAILURE` | model check: a task without a catcher, whose failure leaves the instance stuck unless a cancel takes the task | SOUND-003 |
 
 `E-OR-…` and `E-JOIN-…` belong to inclusive gateways and partial joins, `E-MULTI-…` to multi-instance nodes;
-`E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE` and `E-HOST-PARALLEL` belong to boundary
-events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and `E-MSG-DATA` belong to
-messages between instances. They are reported once those constructs are translated; until then the construct itself
-gives `E-NOT-YET`. Codes are reported already, next to the `E-NOT-YET` of the construct, for boundary events at every
-host (`E-BOUNDARY-HOST`, `E-ERROR-AMBIGUOUS` at one host, `E-HOST-PARALLEL`) and for messages between instances,
-next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the message start. A model may produce several diagnostics in
-one run.
+`E-ERROR-NOCATCH`, `E-ERROR-AMBIGUOUS`, `E-BOUNDARY-HOST`, `E-EVENTSUB-EDGE`, `E-HOST-PARALLEL` and `E-NONINT-BRANCH`
+belong to boundary events, event sub-processes and error ends; `E-CORR-…` and `E-MSG-TARGET`, `E-MSG-KEY` and
+`E-MSG-DATA` belong to messages between instances. They are reported once those constructs are translated; until then
+the construct itself gives `E-NOT-YET`. Boundary events and error ends are translated, so their codes are reported;
+`E-EVENTSUB-EDGE` comes with event sub-processes. Codes are reported already, next to the `E-NOT-YET` of the construct,
+for messages between instances, next to the `E-NOT-YET` of the correlation variable, of the nodes that send and of the
+message start.
+A model may produce several diagnostics in one run.
 
 The codes `E-SOUND-…`, `W-SOUND-…` and `I-SOUND-…` come from the model check ([soundness.md](soundness.md)), not from
 the compiler's structural checks. The first letter says what the finding is (a defect, something to look at, or

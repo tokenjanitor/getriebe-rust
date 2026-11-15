@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use super::Checker;
 use crate::diag::Code;
-use crate::graph::{Block, Kind, Node, Process, Type};
+use crate::graph::{Block, Kind, Node, Process};
 
 /// What a partial join closes (LANG-020).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,15 +43,15 @@ impl Shape {
 
 /// The edges of a block by node index: the targets of the edges out of each node and of the boundary events attached
 /// to it, and the sources of the edges into each node.
-struct Edges {
-    succ: Vec<Vec<usize>>,
+pub(super) struct Edges {
+    pub(super) succ: Vec<Vec<usize>>,
     pred: Vec<Vec<usize>>,
     /// The boundary events attached to each node.
-    attached: Vec<Vec<usize>>,
+    pub(super) attached: Vec<Vec<usize>>,
 }
 
 impl Edges {
-    fn of(b: &Block) -> Edges {
+    pub(super) fn of(b: &Block) -> Edges {
         let mut local: HashMap<&str, usize> = HashMap::new();
         for (i, n) in b.nodes.iter().enumerate() {
             local.entry(n.id.as_str()).or_insert(i);
@@ -79,7 +79,7 @@ impl Edges {
     }
 
     /// Whether a path of edges leads from node `n` back to it; the edges of the boundary events of a node leave it.
-    fn on_cycle(&self, n: usize) -> bool {
+    pub(super) fn on_cycle(&self, n: usize) -> bool {
         let mut seen = vec![false; self.succ.len()];
         let mut stack = self.next(n);
         while let Some(j) = stack.pop() {
@@ -167,24 +167,10 @@ pub(crate) fn wait(n: &Node) -> Option<usize> {
     }
 }
 
-/// *K* and the lower bound *lo* of the count of multi-instance node `n` (LANG-019), if the count is a whole number or
-/// a declared `control` variable with a range.
+/// *K* and the lower bound *lo* of the count of multi-instance node `n` (LANG-019), if the count is of a form that
+/// LANG-019 allows.
 fn copies(p: &Process, n: &Node) -> Option<(usize, usize)> {
-    let [count] = n.words("count") else {
-        return None;
-    };
-    if let Ok(k) = count.parse::<usize>() {
-        return Some((k, k));
-    }
-    let d = p.data.iter().find(|d| &d.name == count)?;
-    match (&d.ty, d.control) {
-        (Type::Int(Some((lo, hi))), true) if lo <= hi && *hi >= 0 => {
-            let k = usize::try_from(*hi).ok()?;
-            let lo = usize::try_from((*lo).max(0)).ok()?;
-            Some((k, lo))
-        }
-        _ => None,
-    }
+    super::multi::multi(n, &p.data).map(|m| (m.copies as usize, m.lo as usize))
 }
 
 /// What the partial join at node index `j` of block `b` of process `p` closes, or `None` if it closes nothing that
@@ -292,6 +278,11 @@ impl Checker<'_> {
                 n.id
             );
             let hint = match shape {
+                Shape::Copies { .. } if limit == 0 => {
+                    "Raise the lower bound of the count to at least `wait`; a \
+                                                       skipped copy does not count."
+                        .to_string()
+                }
                 Shape::Copies { .. } => {
                     format!("Set `wait` to at most {limit}; a skipped copy does not count.")
                 }

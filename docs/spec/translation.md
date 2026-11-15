@@ -34,7 +34,9 @@ translation does when it runs (see [execution.md](execution.md)). The compiler w
   the task and the defaults of LANG-009. A task with boundary events does more at its start and at its completion
   (TRANS-017).
 - **TRANS-010** A failure token of a task for which no catcher exists (TRANS-021) stays in its failure place, together
-  with the busy token. The instance then does not complete, and the engine reports it as stuck on a failed effect.
+  with the busy token. The task then waits for ever: the instance does not complete unless an interrupting boundary
+  event at the task (TRANS-017) or the cancel of an enclosing scope (TRANS-005) takes both tokens, and while the token
+  lies there the engine reports the instance as stuck on a failed effect.
 - **TRANS-003** An exclusive split is one transition per outgoing edge, all consuming the token of the incoming edge.
   The transition of the `i`-th conditional edge in file order has the guard "condition `i` holds and no earlier
   condition holds"; the default edge has the guard "no condition holds". So the conditions are evaluated in order
@@ -88,7 +90,7 @@ done token of each of its non-interrupting boundary events: at a task by consumi
 task needs no reset of ordinary places, and at a sub-process or call activity by resetting those places. Every
 transition that ends a run of the host settles it. A host holds at most one token at a time, since its timer places and
 its armed, done and active places are shared by all tokens that reach it (as for an event-based gateway, TRANS-014);
-LANG-012 rejects a host that could hold two.
+LANG-012 and LANG-013 reject a host that could hold two.
 
 - **TRANS-005** A scope is the block of an embedded sub-process, of an event sub-process or of the called process of a
   call activity (TRANS-015, TRANS-016, TRANS-022), or the process itself. The *place set* of a scope holds every place
@@ -136,7 +138,9 @@ LANG-012 rejects a host that could hold two.
   takes the armed or the done token of each such trigger away (settling, TRANS-017, TRANS-018), and for an event
   sub-process it needs one of the two, so that it waits for a handler that is running (TRANS-022). A trigger that must
   fire for every occurrence, as a timer cycle or a message after message does, is not supported; a later occurrence
-  stays where it is (a message in its place, TRANS-023).
+  stays where it is (a message in its place, TRANS-023). The branch of a non-interrupting boundary event runs next to
+  the rest of the process to end nodes of its own, and nothing waits for it but the completion of the instance; it
+  exists only at the top level of a process that no call activity calls (LANG-013).
 - **TRANS-020** A terminate end node is one transition per incoming edge. It consumes the token of its incoming edge and
   cancels the nearest enclosing scope (TRANS-005): it resets the place set of that scope, and the scope then ends as
   through an ordinary end, that is, the transition settles the node of the scope and produces a token on its outgoing
@@ -145,17 +149,20 @@ LANG-012 rejects a host that could hold two.
   process the scope is the whole process: the transition resets every place of the process except the message places and
   produces nothing, and the instance completes (FIRE-008), since the reset closes the open requests. Terminate recalls
   nothing that has left the instance: an effect that runs is not stopped (FIRE-012).
-- **TRANS-006** An error is thrown by an error end node (`end … error "code"`). Its catcher is resolved statically, by
-  walking outward from the node through *levels*, innermost first: the event sub-processes of the scope that holds the
-  node (one level), then the boundary events of the node of that scope, if it has one (the next level), then the event
-  sub-processes of the next scope, and so on up to the process. At a level the catcher is the error catcher with exactly
-  the thrown code; if there is none, the catch-all of that level, an error catcher without code. The first level that
-  has a catcher decides, and translation fails if no level has one (`E-ERROR-NOCATCH`). When the walk leaves the block
-  of an event sub-process, it skips the event sub-processes of the scope that holds it (those are siblings of the
-  handler), and goes on with the boundary events of the node of that scope, if it has one, and then with the enclosing
-  scope. The error end node is one transition. It consumes the token of its incoming edge and acts as the trigger of its
-  catcher: for a boundary event it cancels the scope of the host (TRANS-018), for an event sub-process it behaves as its
-  trigger does (TRANS-022), and in both cases it produces the first token of the catcher.
+- **TRANS-006** An error is thrown by an error end node (`end … error "code"`), which names a code (LANG-015). Its
+  catcher is resolved statically, by walking outward from the node through *levels*, innermost first: the event
+  sub-processes of the scope that holds the node (one level), then the boundary events of the node of that scope, if it
+  has one (the next level), then the event sub-processes of the next scope, and so on up to the process that throws the
+  error. The walk does not go on from a called process to the boundary events of its call activity: every process of a
+  bundle is also translated on its own (TRANS-002), where nothing would catch the error, so an error never leaves the
+  process that throws it. At a level the catcher is the error catcher with exactly the thrown code; if there is none,
+  the catch-all of that level, an error catcher without code. The first level that has a catcher decides, and
+  translation fails if no level has one (`E-ERROR-NOCATCH`). When the walk leaves the block of an event sub-process, it
+  skips the event sub-processes of the scope that holds it (those are siblings of the handler), and goes on with the
+  boundary events of the node of that scope, if it has one, and then with the enclosing scope. The error end node is one
+  transition per incoming edge. Each consumes the token of its edge and acts as the trigger of its catcher: for a
+  boundary event it cancels the scope of the host (TRANS-018), for an event sub-process it behaves as its trigger does
+  (TRANS-022), and in both cases it produces the first token of the catcher.
 - **TRANS-021** When the last attempt of an effect has expired, a failure token enters the failure place of its task
   (CONC-008, FIRE-011). Its catcher is resolved as for an error (TRANS-006), starting at the task, whose boundary events
   come first, and then outward, but only a catch-all counts, since a failure has no code. If one exists, the failure
@@ -286,14 +293,15 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   `m.2.busy`, TRANS-001, DATA-008). The call activity of a copy is named `m.k`, so the variables of the called process
   are the variables of the copy: its `out` variables need no copy back, and `index` and `count`, which the call may pass
   as `in`, are `m.k.index` and `m.count` (DATA-008). The incoming edge of a copy is a place `m.k.in` and its outgoing
-  edge a place `m.k.out`, and every copy has the origin of the node. The split is one transition per incoming edge: it
-  consumes the incoming token, produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all
-  copies (DATA-008). The entry of copy *k* (the start transition of a task, the entry transition of a call activity or
-  sub-process) writes `m.k.index` (DATA-008). The effect request of a task copy has the handler, attempt limit and lease
-  of the node and gives the handler its inputs and results under the aliases of DATA-009. With a count that is a number
-  all *K* copies run, without guards. The join is one transition that consumes a token of every `m.k.out` and produces a
-  token on the outgoing edge of the node; if a partial join follows, there is no such transition and the copies deliver
-  to the join instead (TRANS-031).
+  edge a place `m.k.out`, and every copy has the origin of the node, except that the nodes in the block of a sub-process
+  body keep their own, as in TRANS-015. The split is one transition per incoming edge: it consumes the incoming token,
+  produces a token in every `m.k.in`, writes `m.count` and unsets the variables of all copies (DATA-008). The entry of
+  copy *k* (the start transition of a task, the entry transition of a call activity or sub-process) writes `m.k.index`
+  (DATA-008). The effect request of a task copy has the handler, attempt limit and lease of the node and gives the
+  handler its inputs and results under the aliases of DATA-009. With a count that is a number all *K* copies run,
+  without guards. The join is one transition that consumes a token of every `m.k.out` and produces a token on the
+  outgoing edge of the node; if a partial join follows, there is no such transition and the copies deliver to the join
+  instead (TRANS-031).
 - **TRANS-029** A node with `multi=sequential` is a chain of *K* copies of the body, named as in TRANS-028: the outgoing
   edge `m.k.out` of copy *k* is the incoming edge of copy *k* + 1, and the outgoing edge of copy *K* is the outgoing
   edge of the node. The node has an entry transition per incoming edge that consumes the incoming token, produces a
@@ -333,10 +341,13 @@ transitions like any other (SOUND-002), with the capacities of TRANS-032 as its 
   LANG-019) and *m* − *w* for `late`.
 - **TRANS-033** The translation produces no transition that is dead by its own construction: no guard and no skip
   transition for a copy with *k* ≤ *lo*, no `skip` counter and no skip transition where no copy can be skipped, no
-  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges
-  that no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the
-  split cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
+  `late` counter and no `q.drop` transitions for *w* = *m*, no transition of an inclusive split for a set of edges that
+  no combination of control values allows (TRANS-025), none of an inclusive join for a number of arrivals the split
+  cannot produce (TRANS-027), no skip edge and no skip transition in a branch that its split takes in every case
   (TRANS-026), and no empty case of a split or join outside a branch. What the model check reports as dead
-  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model.
+  (`W-SOUND-DEAD`) in a model that uses these constructs is therefore dead because of the model, with one exception: the
+  copies of a multi-instance node with a count from a variable have the same body, and copy *k* runs only with `count`
+  at least *k* (TRANS-030), so a gateway in the body whose condition reads `count` can have a transition that never
+  fires in some copies and does in others; the translation does not specialize the body per copy.
 
 `over` and `item`, the multi-instance over a list, are rejected by the compiler for now (LANG-011).

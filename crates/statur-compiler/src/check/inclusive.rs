@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::{Checker, MAX_COMBINATIONS, declared};
+use super::{Checker, MAX_COMBINATIONS};
 use crate::diag::Code;
 use crate::expr::{self, Expr, Val};
 use crate::graph::{Block, DataDecl, Kind, Node, Process, Type};
@@ -390,20 +390,25 @@ fn domain(d: &DataDecl) -> Option<Vec<Val>> {
     }
 }
 
-/// The sets of the conditions of an inclusive split of process `p` that can hold together (TRANS-025), as bit masks
+/// The sets of the conditions of an inclusive split over the data `data` that can hold together (TRANS-025), as bit masks
 /// over `conditions` in order (bit *i* for condition *i*); 0 is the case in which none holds. Conditions that read
 /// only control data are evaluated for every combination of the values of the variables they read, as LANG-005 does;
 /// a condition that reads other data, and every condition above `MAX_COMBINATIONS` combinations, can hold or not in
 /// any case.
-pub(crate) fn sets(p: &Process, conditions: &[&Expr]) -> BTreeSet<u32> {
+pub(crate) fn sets(data: &[DataDecl], conditions: &[&Expr]) -> BTreeSet<u32> {
     let mut controlled = Vec::new();
     let mut free = 0u32;
     let mut vars: Vec<(&str, Vec<Val>)> = Vec::new();
     for (i, c) in conditions.iter().enumerate() {
-        let read = expr::variables(c, &p.data);
+        let read = expr::variables(c, data);
         let domains: Option<Vec<(&str, Vec<Val>)>> = read
             .iter()
-            .map(|v| declared(p, v).and_then(domain).map(|d| (*v, d)))
+            .map(|v| {
+                data.iter()
+                    .find(|d| d.name == *v)
+                    .and_then(domain)
+                    .map(|d| (*v, d))
+            })
             .collect();
         match domains {
             Some(ds) => {

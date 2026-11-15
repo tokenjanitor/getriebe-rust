@@ -1,10 +1,12 @@
 //! The checks on the process graph of a bundle: data declarations, attributes, events, edges, gateways, types of the
 //! conditions (LANG-002), exhaustiveness over control data (LANG-005), the approximation of LANG-012, calls between
-//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`), partial
-//! joins (LANG-020, in `partial_join`), inclusive blocks (LANG-021, in `inclusive`) and the constructs of later
-//! milestones (LANG-011). Every check reads only the graph, never the text.
+//! the processes of the bundle (LANG-008), messages between instances (LANG-016 to LANG-018, in `messages`),
+//! multi-instance nodes (LANG-019, DATA-008, in `multi`), partial joins (LANG-020, in `partial_join`), inclusive blocks
+//! (LANG-021, in `inclusive`) and the constructs of later milestones (LANG-011). Every check reads only the graph, never
+//! the text.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::diag::{Code, Diagnostic};
 use crate::expr::{self, Expr, Val};
@@ -16,6 +18,7 @@ use crate::parse::is_id;
 mod boundary;
 pub(crate) mod inclusive;
 mod messages;
+pub(crate) mod multi;
 pub(crate) mod partial_join;
 
 /// Above this number of value combinations, a split with conditions needs a default edge (LANG-005).
@@ -29,6 +32,8 @@ enum Form {
     Flag,
     Id,
     Ids,
+    /// Variable names, dotted ones for the variables of copies too (DATA-008).
+    Names,
     Count,
     /// A whole number, or the name of a variable (`count` of a multi-instance node, LANG-019).
     CountOrVariable,
@@ -42,7 +47,8 @@ impl Form {
     fn of(key: &str) -> Option<Form> {
         Some(match key {
             "handler" => Form::Handler,
-            "in" | "out" => Form::Ids,
+            "in" => Form::Names,
+            "out" => Form::Ids,
             "attempts" | "wait" => Form::Count,
             "count" => Form::CountOrVariable,
             "lease" | "retry" => Form::Duration,
@@ -59,6 +65,7 @@ impl Form {
             Form::Flag => "no value".into(),
             Form::Id => "one snake_case id".into(),
             Form::Ids => "a comma-separated list of variable names".into(),
+            Form::Names => "a comma-separated list of variable names, `m.2.v` for a copy".into(),
             Form::Count => "a whole number of at least 1".into(),
             Form::CountOrVariable => "a whole number of at least 1, or a variable".into(),
             Form::Duration => "one duration, for example `PT1M`".into(),
@@ -131,11 +138,25 @@ fn declared<'a>(p: &'a Process, name: &str) -> Option<&'a DataDecl> {
     p.data.iter().find(|d| d.name == name)
 }
 
+/// A variable name: an id, or an id with dotted parts for the variables of copies (`review.2.approved`, DATA-008).
+fn is_name(s: &str) -> bool {
+    let mut parts = s.split('.');
+    parts.next().is_some_and(is_id)
+        && parts.all(|part| {
+            is_id(part) || (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 struct Checker<'a> {
     by_id: HashMap<&'a str, &'a Process>,
     /// The processes that some call activity of the bundle calls.
     called: HashSet<&'a str>,
     diagnostics: Vec<Diagnostic>,
+    /// For the process being checked: the data that each body of a multi-instance node sees, by the id of the node,
+    /// and under "" the data outside every body (`multi::view`).
+    views: HashMap<String, Rc<Vec<DataDecl>>>,
+    /// For the process being checked: the innermost multi-instance node around each node, by id.
+    inner: HashMap<String, String>,
 }
 
 /// Checks the processes of one bundle. `complete` says that every file of the bundle could be read; otherwise a call
@@ -145,6 +166,8 @@ pub fn check(processes: &[Process], complete: bool) -> Vec<Diagnostic> {
         by_id: HashMap::new(),
         called: HashSet::new(),
         diagnostics: Vec::new(),
+        views: HashMap::new(),
+        inner: HashMap::new(),
     };
     for p in processes {
         if let Some(first) = ck.by_id.get(p.id.as_str()) {
@@ -206,7 +229,23 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// The data that node `id` sees, or the block of node `id` when it is a sub-process (DATA-008).
+    fn data(&self, id: Option<&str>) -> Rc<Vec<DataDecl>> {
+        let key = id
+            .and_then(|id| self.inner.get(id))
+            .map_or("", String::as_str);
+        self.views[key].clone()
+    }
+
     fn process(&mut self, p: &'a Process) {
+        self.views = HashMap::from([(String::new(), Rc::new(multi::view(p, None)))]);
+        self.inner = HashMap::new();
+        for (n, m) in multi::bodies(p) {
+            self.inner.insert(n.id.clone(), m.id.clone());
+            self.views
+                .entry(m.id.clone())
+                .or_insert_with(|| Rc::new(multi::view(p, Some(m))));
+        }
         let mut names = HashSet::new();
         for d in &p.data {
             if !names.insert(d.name.as_str()) {
@@ -226,6 +265,7 @@ impl<'a> Checker<'a> {
             &p.effects,
             &["attempts", "lease"],
             "the `effects` declaration",
+            &p.data,
         );
 
         let blocks = blocks_of(&p.body);
@@ -251,7 +291,11 @@ impl<'a> Checker<'a> {
             self.block(p, b, owner, &owner_of);
         }
         self.messages(p, &blocks);
+        self.error_ends(p, &p.body, &mut Vec::new());
         self.correlation(p);
+        self.copy_writes(p);
+        self.body_calls(p);
+        self.multi_out(p);
     }
 
     fn data_decl(&mut self, p: &Process, d: &DataDecl) {
@@ -296,7 +340,14 @@ impl<'a> Checker<'a> {
     }
 
     /// The form of every attribute (`E-ATTR`, `E-DURATION`) and the type of conditions in attributes.
-    fn attrs(&mut self, p: &Process, attrs: &[Attr], allowed: &[&str], what: &str) {
+    fn attrs(
+        &mut self,
+        p: &Process,
+        attrs: &[Attr],
+        allowed: &[&str],
+        what: &str,
+        data: &[DataDecl],
+    ) {
         let mut seen = HashSet::new();
         for a in attrs {
             let key = a.key.as_str();
@@ -331,7 +382,7 @@ impl<'a> Checker<'a> {
             let fits = match (form, &a.value) {
                 (Form::Flag, Value::Flag) => true,
                 (Form::Condition, Value::Expr(e)) => {
-                    if let Err(t) = expr::check_condition(e, &p.data) {
+                    if let Err(t) = expr::check_condition(e, data) {
                         self.report(p, a.line, t.code, t.message, t.hint);
                     }
                     true
@@ -345,6 +396,7 @@ impl<'a> Checker<'a> {
                 }
                 (Form::Id, Value::Words(w)) => w.len() == 1 && is_id(&w[0]),
                 (Form::Ids, Value::Words(w)) => w.iter().all(|x| is_id(x)),
+                (Form::Names, Value::Words(w)) => w.iter().all(|x| is_name(x)),
                 (Form::Count, Value::Words(w)) => {
                     w.len() == 1
                         && w[0].bytes().all(|b| b.is_ascii_digit())
@@ -460,15 +512,16 @@ impl<'a> Checker<'a> {
         }
 
         let in_event_sub = owner.is_some_and(|o| o.kind == Kind::EventSubprocess);
+        let data = self.data(owner.map(|o| o.id.as_str()));
         for (i, n) in b.nodes.iter().enumerate() {
             self.node(p, n, in_event_sub, owner_of);
-            self.flow(p, n, &outs[i], ins[i], leaves[i], |id| {
+            self.flow(p, n, &outs[i], ins[i], leaves[i], &data, |id| {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
-        self.boundaries(p, b, owner_of);
-        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
+        self.boundaries(p, b, owner_of, counted);
+        self.ends(p, b, &outs, &ins, &enters, lost, &local);
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
         self.partial_joins(p, b, counted);
     }
@@ -488,16 +541,19 @@ impl<'a> Checker<'a> {
             (Kind::Catch, Some(Event::Timer(_) | Event::Message(_)))
             | (Kind::Receive | Kind::Throw, Some(Event::Message(_)))
             | (Kind::Boundary, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_)))
-            | (Kind::Start | Kind::End, None) => {}
+            // TRANS-020, TRANS-006: the catcher of an error is resolved in `boundary` (LANG-015).
+            | (Kind::End, None | Some(Event::Terminate | Event::Error(Some(_))))
+            | (Kind::Start, None) => {}
+            (Kind::End, Some(Event::Error(None))) => {
+                let message = format!("Error end `{}` names no code.", n.id);
+                let hint = "Write `end <id> error \"<code>\"`; a catcher without a code catches every code.";
+                self.report(p, n.line, Code::Attr, message, hint);
+            }
             (Kind::Start, Some(Event::Timer(_) | Event::Message(_) | Event::Error(_))) => {
                 if !in_event_sub {
                     self.not_yet(p, n.line, "The start event with a trigger (message start)");
                 }
             }
-            (Kind::End, Some(Event::Terminate)) => {
-                self.not_yet(p, n.line, "The terminate end event")
-            }
-            (Kind::End, Some(Event::Error(_))) => self.not_yet(p, n.line, "The error end event"),
             (Kind::End, Some(Event::Message(_))) => {
                 self.not_yet(p, n.line, "The message end event")
             }
@@ -606,14 +662,14 @@ impl<'a> Checker<'a> {
             "a `{kind}` node{}",
             if timer_catch { " with a timer" } else { "" }
         );
-        self.attrs(p, &n.attrs, &allowed, &what);
+        let data = self.data(Some(&n.id));
+        self.attrs(p, &n.attrs, &allowed, &what, &data);
         for key in ["in", "out", "key"] {
             for v in n.words(key) {
-                // `index` and `count` are implicit in the body of a multi-instance node (LANG-019).
-                let implicit = key == "in"
-                    && n.attr("multi").is_some()
-                    && ["index", "count"].contains(&v.as_str());
-                if is_id(v) && !implicit && declared(p, v).is_none() {
+                // `index` and `count` are implicit in the body of a multi-instance node, and the variables of copies
+                // are read by their dotted names (LANG-019, DATA-008); they are in `data`.
+                let known = data.iter().any(|d| d.name == *v);
+                if is_name(v) && !known {
                     let message = format!(
                         "`{v}` in `{key}=` of `{}` is not a declared variable.",
                         n.id
@@ -681,15 +737,12 @@ impl<'a> Checker<'a> {
                 hint,
             );
         }
-        if ["multi", "over", "count"]
-            .iter()
-            .any(|k| n.attr(k).is_some())
-        {
-            self.not_yet(p, n.line, "Multi-instance");
-        }
+        self.multi_node(p, n);
     }
 
-    /// The edges of one node: gateways, conditions, defaults and the edge rules of LANG-012.
+    /// The edges of one node: gateways, conditions, defaults and the edge rules of LANG-012; `data` is what the
+    /// conditions see (DATA-008).
+    #[allow(clippy::too_many_arguments)]
     fn flow<'b>(
         &mut self,
         p: &Process,
@@ -697,6 +750,7 @@ impl<'a> Checker<'a> {
         outs: &[&Edge],
         ins: usize,
         leaves: bool,
+        data: &[DataDecl],
         lookup: impl Fn(&str) -> Option<&'b Node>,
     ) {
         if n.kind.is_gateway() && ins > 1 && outs.len() > 1 {
@@ -777,7 +831,7 @@ impl<'a> Checker<'a> {
         let mut typed = true;
         for e in outs {
             if let Cond::When(c) = &e.cond
-                && let Err(t) = expr::check_condition(c, &p.data)
+                && let Err(t) = expr::check_condition(c, data)
             {
                 self.report(p, e.line, t.code, t.message, t.hint);
                 typed = false;
@@ -800,7 +854,7 @@ impl<'a> Checker<'a> {
             && !conditions.is_empty()
             && !has_default
         {
-            self.exhaustive(p, n, &conditions);
+            self.exhaustive(p, n, &conditions, data);
         }
         if n.kind == Kind::EventGw {
             for e in outs {
@@ -826,6 +880,10 @@ impl<'a> Checker<'a> {
             let message = format!("`{}` loops and has several outgoing edges.", n.id);
             let hint =
                 "A node with `loop` has exactly one outgoing edge; split after it with a gateway.";
+            self.report(p, n.line, Code::LoopOut, message, hint);
+        } else if n.attr("multi").is_some() && outs.len() > 1 {
+            let message = format!("Multi-instance node `{}` has several outgoing edges.", n.id);
+            let hint = "A multi-instance node has exactly one outgoing edge; split after it with a gateway.";
             self.report(p, n.line, Code::LoopOut, message, hint);
         }
     }
@@ -899,11 +957,11 @@ impl<'a> Checker<'a> {
 
     /// LANG-005: without a default edge, the conditions of a split cover every value combination of the control
     /// variables they read, of which there are at most `MAX_COMBINATIONS`.
-    fn exhaustive(&mut self, p: &Process, n: &Node, conditions: &[&Expr]) {
+    fn exhaustive(&mut self, p: &Process, n: &Node, conditions: &[&Expr], data: &[DataDecl]) {
         let no_default = "and it has no default edge";
         let mut vars: Vec<&str> = Vec::new();
         for c in conditions {
-            for v in expr::variables(c, &p.data) {
+            for v in expr::variables(c, data) {
                 if !vars.contains(&v) {
                     vars.push(v);
                 }
@@ -912,7 +970,10 @@ impl<'a> Checker<'a> {
         let mut domains: Vec<(&str, Vec<Val>)> = Vec::new();
         let mut size: u128 = 1;
         for v in vars {
-            let d = declared(p, v).expect("a variable of a typed condition is declared");
+            let d = data
+                .iter()
+                .find(|d| d.name == v)
+                .expect("a variable of a typed condition is declared");
             let count = match (&d.ty, d.control) {
                 (Type::Bool, true) => 2,
                 (Type::Int(Some((lo, hi))), true) if lo <= hi => {
@@ -926,9 +987,15 @@ impl<'a> Checker<'a> {
                         "The conditions of `{}` read `{v}`, which is not control data, {no_default}.",
                         n.id
                     );
-                    let hint = format!(
-                        "Add a default edge `==>`, or declare `{v}` as control data with a finite domain."
-                    );
+                    // `index` of a copy is implicit and is no control data (DATA-008).
+                    let hint = if v == "index" && data.first().is_some_and(|d| d.name == "index") {
+                        "Add a default edge `==>`; `index` of a copy is no control data."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Add a default edge `==>`, or declare `{v}` as control data with a finite domain."
+                        )
+                    };
                     self.report(p, n.line, Code::XorNoDefault, message, hint);
                     return;
                 }
@@ -1000,10 +1067,11 @@ impl<'a> Checker<'a> {
     }
 
     /// LANG-012: parallel branches from a node that produces several tokens (a node with several outgoing edges that is
-    /// no `xor`, `or` or event-based gateway, or a node with a non-interrupting boundary event) meet in an `and` join
-    /// before they reach an end node of a block or called process, an event-based gateway or a node with boundary
-    /// events (also one inside a sub-process or called process). The paths of a host go on along the edges of its
-    /// boundary events. Scopes with an event sub-process come with their translation.
+    /// no `xor`, `or` or event-based gateway) meet in an `and` join before they reach an end node of a block or called
+    /// process, an event-based gateway or a node with boundary events (also one inside a sub-process or called
+    /// process). The paths of a host go on along the edges of its boundary events. The branch of a non-interrupting
+    /// boundary event is checked on its own (LANG-013, in `boundary`). Scopes with an event sub-process come with their
+    /// translation.
     #[allow(clippy::too_many_arguments)]
     fn parallel(
         &mut self,
@@ -1031,16 +1099,13 @@ impl<'a> Checker<'a> {
                 .collect()
         };
         for (i, n) in b.nodes.iter().enumerate() {
-            let nonint = attached[i]
-                .iter()
-                .any(|&j| b.nodes[j].attr("nonint").is_some());
-            let splits =
-                outs[i].len() >= 2 && !matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw);
-            if !splits && !nonint {
+            if outs[i].len() < 2 || matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw) {
                 continue;
             }
             let mut seen = vec![false; b.nodes.len()];
-            let mut stack = next(i);
+            // The tokens of a split leave along its own edges; a boundary event of the node is an alternative to
+            // them (interrupting) or a branch of its own (LANG-013), not one of them.
+            let mut stack: Vec<usize> = outs[i].iter().map(|e| local[e.to.as_str()]).collect();
             let (mut end, mut gateway, mut host) = (false, false, false);
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut seen[j], true) {
@@ -1080,14 +1145,8 @@ impl<'a> Checker<'a> {
                     "Parallel branches from `{}` reach a node with boundary events without an `and` join.",
                     n.id
                 );
-                let hint = if nonint {
-                    "A node with boundary events holds one token at a time. The branch of a non-interrupting \
-                     boundary event may never start, so an `and` join behind it can wait for ever: let that branch \
-                     end at an end node of its own."
-                } else {
-                    "A node with boundary events holds one token at a time: join the branches with an `and` \
-                     gateway first."
-                };
+                let hint = "A node with boundary events holds one token at a time: join the branches with an \
+                            `and` gateway first.";
                 self.report(p, n.line, Code::HostParallel, message, hint);
             }
         }
@@ -1160,6 +1219,16 @@ impl<'a> Checker<'a> {
             index.entry(p.id.as_str()).or_insert(i);
         }
         let mut graph: Vec<Vec<(usize, &Node)>> = vec![Vec::new(); processes.len()];
+        let in_bodies: Vec<HashSet<&str>> = processes
+            .iter()
+            .map(|p| {
+                multi::bodies(p)
+                    .into_iter()
+                    .map(|(n, _)| n.id.as_str())
+                    .collect()
+            })
+            .collect();
+        let copies_of: Vec<Vec<DataDecl>> = processes.iter().map(multi::copy_vars).collect();
         for (i, p) in processes.iter().enumerate() {
             for n in nodes_of(&p.body)
                 .into_iter()
@@ -1182,9 +1251,16 @@ impl<'a> Checker<'a> {
                 };
                 graph[i].push((j, n));
                 let q = &processes[j];
+                let copies = &copies_of[i];
+                // In a body, `index` and `count` are those of the copy (`multi::body_calls` checks them).
+                let in_body = in_bodies[i].contains(n.id.as_str());
                 for key in ["in", "out"] {
                     for v in n.words(key) {
-                        let Some(mine) = declared(p, v) else { continue };
+                        if in_body && (v == "index" || v == "count") {
+                            continue;
+                        }
+                        let mine = declared(p, v).or_else(|| copies.iter().find(|d| d.name == *v));
+                        let Some(mine) = mine else { continue };
                         let message = match declared(q, v) {
                             None => format!(
                                 "`{v}` in `{key}=` of `{}` is not declared in process `{target}`.",

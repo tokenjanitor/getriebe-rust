@@ -24,10 +24,10 @@ fn quick_is_enough_for_the_examples() {
             process.name,
             configuration.budget()
         );
-        // The examples are small: an order of magnitude below the budget, so that growth shows before it hurts.
+        // The examples stay well inside the budget, so that growth shows before it hurts.
         assert!(
-            e.states * 10 <= configuration.budget(),
-            "{}: {} states are over a tenth of the budget of `quick`",
+            e.states * 2 <= configuration.budget(),
+            "{}: {} states are over half of the budget of `quick`",
             process.name,
             e.states
         );

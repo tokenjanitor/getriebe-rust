@@ -115,8 +115,8 @@ big on purpose. It fixes the budgets of the profiles. Nothing fails because a nu
 
 ### What it measures
 
-- **Models:** the examples under `examples/` that the compiler translates today (the four that need features the
-  compiler does not have yet are left out and named in the output), and generated models. A generated model is text in
+- **Models:** the examples under `examples/` that the compiler translates today (the two that it does not translate
+  yet are left out and named in the output), and generated models. A generated model is text in
   the notation, so the compiler translates it like a model of a user. The families:
   - `wide(n)`: `n` parallel service tasks between a split and a join. States grow by a factor of 4 for every branch.
   - `wide-choice(n)`: `n` parallel branches that each choose between two paths.
@@ -166,7 +166,9 @@ and edges are exact.
 | payment_wait (intro/waiting.statur) | 108 | 187 | yes | VHH | 0.25 ms | 429352 | 4 MiB | 5 |
 | order_release_corrected (main/corrected-release.statur) | 36 | 37 | yes | VHH | 0.07 ms | 542030 | 4 MiB | 5 |
 | order_settlement (main/crash-recovery.statur) | 22 | 30 | yes | HHH | 0.04 ms | 623371 | 3 MiB | 5 |
-| order_release (main/flawed-release.statur) | 20 | 21 | yes | VHV | 0.09 ms | 213049 | 3 MiB | 5 |
+| order_release (main/flawed-release.statur) | 20 | 21 | yes | VHV | 0.09 ms | 216022 | 4 MiB | 5 |
+| order_multi_approval (main/multi-approval.statur) | 6216 | 21680 | yes | VHH | 41 ms | 149911 | 9 MiB | 5 |
+| order_payment_deadline (main/timeout-cancel.statur) | 62 | 142 | yes | HHH | 0.14 ms | 436365 | 4 MiB | 5 |
 
 #### wide
 
@@ -228,8 +230,9 @@ and edges are exact.
 
 ### Reading the results
 
-- **The examples are tiny.** The largest has 108 states; the explorer takes under 0.3 ms for each. `quick` (20,000
-  states) has a headroom of about 185 times over the largest example, and no example ends *unknown*.
+- **The examples are small, one of them less so.** Eight of the nine have at most 108 states and take under 0.5 ms.
+  `order_multi_approval` has 6,216 states (41 ms), a third of the budget of `quick` (20,000 states); no example ends
+  *unknown*. The headroom of `quick` is therefore about 3 times, not a large margin.
 - **Parallel branches are what makes the state count explode,** by a factor of 4 for each branch of a plain parallel
   part (`wide`): 6 branches are 4,099 states, 8 are 65,539, 10 are 1,048,579 and 12 do not end within 2.5 million.
   A choice per branch (`wide-choice`) is steeper: 4 branches are 234,369 states and 5 do not end. Against the

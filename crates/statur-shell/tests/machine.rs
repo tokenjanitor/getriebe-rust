@@ -348,7 +348,8 @@ fn a_late_creation_event_tells_no_second_completion() {
 
 // CONC-009, FIRE-006: the scan at start gives every instance with an enabled transition its hint, without any other
 // event, and hands every open outbox entry on. After a restart the choice continues after the transition that fired
-// last, as an uninterrupted run would.
+// last, as an uninterrupted run would: `b` takes its second token with transition 0, since its last token goes to
+// the lower of two competing transitions with the same firing time (CONC-004).
 #[test]
 fn the_scan_at_start_finds_every_instance() {
     let fork_net = fork();
@@ -370,7 +371,7 @@ fn the_scan_at_start_finds_every_instance() {
     h.run(100);
     assert!(h.machine.is_idle());
     let fired = h.fired();
-    assert_eq!(fired, vec![(a, 1, 2), (a, 0, 3), (b, 0, 1), (b, 1, 2)]);
+    assert_eq!(fired, vec![(a, 1, 2), (a, 0, 3), (b, 0, 1), (b, 0, 2)]);
     // Instance `c` has no token: its creation completed it (FIRE-008), and the scan passed it by.
     let c = h.store.load(c).unwrap();
     assert!(c.completed && c.version == 1);

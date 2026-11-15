@@ -43,10 +43,15 @@ pub enum Code {
     MsgData,
     BoundaryHost,
     ErrorAmbiguous,
+    ErrorNocatch,
     HostParallel,
+    NonintBranch,
     JoinWait,
     JoinBlock,
     JoinCycle,
+    MultiOut,
+    MultiSize,
+    MultiUnbounded,
 }
 
 impl Code {
@@ -90,10 +95,15 @@ impl Code {
             Code::MsgData => "E-MSG-DATA",
             Code::BoundaryHost => "E-BOUNDARY-HOST",
             Code::ErrorAmbiguous => "E-ERROR-AMBIGUOUS",
+            Code::ErrorNocatch => "E-ERROR-NOCATCH",
             Code::HostParallel => "E-HOST-PARALLEL",
+            Code::NonintBranch => "E-NONINT-BRANCH",
             Code::JoinWait => "E-JOIN-WAIT",
             Code::JoinBlock => "E-JOIN-BLOCK",
             Code::JoinCycle => "E-JOIN-CYCLE",
+            Code::MultiOut => "E-MULTI-OUT",
+            Code::MultiSize => "E-MULTI-SIZE",
+            Code::MultiUnbounded => "E-MULTI-UNBOUNDED",
         }
     }
 }

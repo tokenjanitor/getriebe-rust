@@ -6,11 +6,11 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The examples approval, parallel work and waiting are compiled from their files and run on the engine; the first
-main example still runs as a net written by hand in Rust. The drafts are the second main example, which needs boundary
-events and the cancel of a scope, the third main example, which needs a multi-instance node and a partial join, and the
-collaboration of an order and its payment in `intro/`, which needs messages between instances and has two files,
-`ordering.statur` and `payment.statur`.
+them. The introductory examples (approval, parallel work, waiting) and the first main example are compiled from their
+files and run on the engine. The drafts are the second main example, which needs boundary events and the cancel of a
+scope, the third main example, which needs a multi-instance node and a partial join, and the collaboration of an order
+and its payment in `intro/`, which needs messages between instances and has two files, `ordering.statur` and
+`payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
@@ -66,23 +66,29 @@ Each main example makes a claim that a test checks.
 | [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. The model check finds the model sound. | - | draft |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
-**Crash and recovery.** An order requests a payment (an effect) and starts a payment deadline (a timer); once the
-payment has come back and the deadline has passed, it ships the order (a second effect). The order writes its item and
-total, the payment its reference, the shipment its parcel number. The test runs the order through the engine on the
-SQLite store. The effects go to fake handlers that stand for a receiver outside the process: its state lives in a
-synced file of its own that outlives every kill, it records every call and carries out each effect id once. A run
-without a crash is the reference and passes 24 crash points: before and after each of the 10 commits (the creation,
-the four firings, two leases, two results and the timer token), and before and after the receiver records each of the
-two hand-overs. Then a child process is killed with SIGKILL at each crash point, and a new child recovers and
-finishes the order; for a double crash, the recovering child is killed at each of its own crash points too, and a
-third child finishes. After every run the order is complete with the reference's marking, instance data and journal
-(up to the times and attempt numbers a crash shifts), every effect has reached the receiver under its effect id, and
-the receiver has carried out each effect exactly once. The crash points are complete because every commit of the
-engine and every hand-over passes through the hooks that count them (only the schema is created before, when the store
-is first opened), and stable because every killed run passes the same crash points
-as the run it repeats up to the kill. The gates run a short selection on the dev profile
-(`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every crash point
-and every pair (24 single and 312 double crashes) runs on the durable profile with
+**Crash and recovery.** A parallel split requests a payment (an effect) in one branch and starts a payment deadline
+(a timer) in the other; once the payment has come back and the deadline has passed, the join lets the order ship (a
+second effect). The order starts with its item and total as start data; the payment writes its reference, the shipment
+its parcel number. The test compiles the file, deploys it through the engine on the SQLite store and starts the order
+by the name of the process. The effects go to fake handlers that stand for a receiver outside the process: its state
+lives in a synced file of its own that outlives every kill, it records every call and carries out each effect id once.
+A run without a crash is the reference and passes 36 crash points: before and after each of the 16 commits (the
+deployment, the creation, the nine firings of the translated net, two leases, two results and the timer token), and
+before and after the receiver records each of the two hand-overs. Then a child process is killed with SIGKILL at each
+crash point, and a new child recovers and finishes the order; for a double crash, the recovering child is killed at
+each of its own crash points too, and a third child finishes. After every run the order is complete with the
+reference's marking, instance data and journal (up to the times and attempt numbers a crash shifts), every effect has
+reached the receiver under its effect id, and the receiver has carried out each effect exactly once. The crash points
+are complete because every commit of the engine and every hand-over passes through the hooks that count them (only the
+schema is created before, when the store is first opened), and stable because every killed run passes the same crash
+points as the run it repeats up to the kill. For that, the receiver takes a call and the time moves only when the
+engine has nothing else under way, and the test runs the store thread without group commit (by default it commits
+several writes together). Otherwise the two branches of the order would race each other: the lease of the payment and
+the firing that starts the deadline would land in one transaction or in two, and the hand-over or the next attempt of
+the payment would race that firing. With group commit a kill leaves the state before or after a group, which is one of
+the states tested here; that a group is all or nothing is tested with the store. The gates run a short selection on
+the dev profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every
+crash point and every pair (36 single and 676 double crashes) runs on the durable profile with
 `cargo test -p statur-shell --test crash_recovery -- --ignored`.
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
