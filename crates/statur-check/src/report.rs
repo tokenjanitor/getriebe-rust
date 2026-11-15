@@ -75,7 +75,8 @@ impl Assumption {
             }
             Assumption::CaughtTasksMayFail => "an effect of a task with a catcher may also fail",
             Assumption::UncaughtFailuresAreNotMoves => {
-                "the failure of a task without a catcher is not a move (it leaves the task waiting until a cancel takes it)"
+                "the failure of a task without a catcher is not a move (it leaves the task waiting until a cancel \
+                 takes it)"
             }
             Assumption::ControlDataAreExact => {
                 "control variables are exact; at the start each is unset or has any value; a guard that reads an \
@@ -362,7 +363,8 @@ impl Report {
                     request,
                 } => writeln!(
                     f,
-                    "{}: request {request} of {} has no catcher; its failure leaves the task waiting until a cancel takes it",
+                    "{}: request {request} of {} has no catcher; its failure leaves the task waiting until a \
+                     cancel takes it",
                     h.code(),
                     names.transition(*transition)
                 )?,

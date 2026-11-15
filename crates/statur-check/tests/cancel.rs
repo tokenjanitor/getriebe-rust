@@ -274,8 +274,8 @@ late -> expired
 ";
 
 // SOUND-003, TRANS-021, CONC-011: a failure two levels down is caught by the catch-all of the enclosing sub-process,
-// two levels up, and cancels it; it races with the deadline of the same scope. Every order is sound, both ways out fire,
-// and the tasks inside have no hint, since their failures are caught.
+// two levels up, and cancels it; it races with the deadline of the same scope. Every order is sound, both ways out
+// fire, and the tasks inside have no hint, since their failures are caught.
 #[test]
 fn a_failure_caught_further_out_cancels_the_scope() {
     let process = compiled(NESTED_FAILURE);
@@ -369,8 +369,8 @@ f -> fast -> stop
     assert_eq!(dead(&process, &report), Vec::<String>::new());
 }
 
-// TRANS-020, TRANS-019: terminate at the top level while the branch of a non-interrupting deadline still runs: the reset
-// takes that branch too, and every order is sound.
+// TRANS-020, TRANS-019: terminate at the top level while the branch of a non-interrupting deadline still runs: the
+// reset takes that branch too, and every order is sound.
 #[test]
 fn terminate_with_a_non_interrupting_branch_running_is_sound() {
     let process = compiled(
@@ -422,9 +422,9 @@ late -> expired
 }
 
 // SOUND-005, SOUND-006: there is no property for what is left in a scope. A cancel whose reset forgets a place of its
-// scope leaves a token there that blocks completion (`E-SOUND-STUCK`); where the forgotten token meets a second one, the
-// place holds too many (`E-SOUND-UNSAFE`). Hand-built, since the translation computes the place set and its own tests
-// check it. The failure place of a task without a catcher is the exception: its failure is not a move, so a token
+// scope leaves a token there that blocks completion (`E-SOUND-STUCK`); where the forgotten token meets a second one,
+// the place holds too many (`E-SOUND-UNSAFE`). Hand-built, since the translation computes the place set and its own
+// tests check it. The failure place of a task without a catcher is the exception: its failure is not a move, so a token
 // forgotten there shows only in those tests.
 #[test]
 fn a_place_forgotten_by_a_cancel_is_a_finding() {
