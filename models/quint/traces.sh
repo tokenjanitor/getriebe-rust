@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Traces of the protocol model for the model-based tests of the shell (crates/statur-shell/tests/model_based.rs).
+#
+#   ./traces.sh fixed          rewrite the fixed set in crates/statur-shell/tests/traces (seed 1)
+#   ./traces.sh <dir> [seed]   write fresh traces into <dir> (a random seed unless given)
+#
+# Each set has three folders: `scenarios` (the scenarios of scenarios.qnt that the shell can run), `simulation`
+# (runs of the simulator on the configuration `shell`) and `mutants` (one counterexample per mutant of `shell` that
+# violates an invariant). Requirements: Node.js and `npm ci` in this directory, python3.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+QUINT=(npx --no-install quint)
+SIM_TRACES=${SIM_TRACES:-6}
+SIM_STEPS=${SIM_STEPS:-40}
+
+# The scenarios without messages between instances (not part of the shell yet) and without two shell workers on
+# one instance (the shell has one at a time, CONC-001): versionConflictTest has two.
+SCENARIOS=(
+  happyPathTest crashBeforeDispatchTest zombieWorkerTest crashBeforeHandOutTest duplicateReportTest
+  retriesExhaustedTest lateLastAttemptTest heldBackThenCrashTest lastAttemptNotHeldBackTest
+  storeErrorDurableTest storeErrorHaltsDispatchTest storeErrorHaltsFiringTest storeErrorLostTest
+  timerTest timerNotBeforeDeadlineTest timerOnceTest
+)
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+case "${1:-}" in
+  fixed) out=../../crates/statur-shell/tests/traces; seed=1 ;;
+  "") fail "usage: $0 fixed | <dir> [seed]" ;;
+  *) out=$1; seed=${2:-$RANDOM$RANDOM} ;;
+esac
+echo "traces into $out, seed $seed"
+rm -rf "$out/scenarios" "$out/simulation" "$out/mutants"
+mkdir -p "$out/scenarios" "$out/simulation" "$out/mutants"
+raw=$(mktemp -d)
+trap 'rm -rf "$raw"' EXIT
+
+# Drops the empty state that ends a scenario whose last step must fail (`.fail()`), the stuttering at the end of a
+# run (the action `quiescent` repeats a final state), the metadata of the tool (it carries the time of the run) and
+# the whitespace.
+tidy() {
+  python3 - "$1" "$2" <<'EOF'
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+t = json.load(open(src))
+states = t["states"]
+while states and not any(k != "#meta" for k in states[-1]):
+    states.pop()
+for s in states:
+    s.pop("#meta", None)
+while len(states) > 1 and states[-1] == states[-2]:
+    states.pop()
+t["#meta"] = {"format": "ITF", "source": t["#meta"].get("source", "")}
+json.dump(t, open(dst, "w"), separators=(",", ":"), sort_keys=True)
+EOF
+}
+
+echo "== scenarios"
+match="^($(IFS='|'; echo "${SCENARIOS[*]}"))\$"
+"${QUINT[@]}" test scenarios.qnt --main=scenarios --match="$match" --max-samples=1 --seed="$seed" \
+  --out-itf="$raw/{test}.itf.json" >/dev/null || fail "scenarios"
+for t in "${SCENARIOS[@]}"; do
+  [[ -f "$raw/$t.itf.json" ]] || fail "no trace of $t"
+  tidy "$raw/$t.itf.json" "$out/scenarios/$t.itf.json"
+done
+echo "${#SCENARIOS[@]} scenarios"
+
+echo "== simulation"
+"${QUINT[@]}" run checks.qnt --main=shell --invariant=Safety --max-steps="$SIM_STEPS" \
+  --max-samples="$SIM_TRACES" --n-traces="$SIM_TRACES" --seed="$seed" \
+  --out-itf="$raw/run_{seq}.itf.json" >/dev/null || fail "simulation of shell"
+for f in "$raw"/run_*.itf.json; do
+  tidy "$f" "$out/simulation/$(basename "$f")"
+done
+echo "$SIM_TRACES runs"
+
+echo "== mutants"
+n=0
+while read -r name expected config; do
+  [[ "$config" == effects && "$expected" != terminal ]] || continue
+  if "${QUINT[@]}" run mutants.qnt --main="shell_$name" --invariant="$expected" --max-steps="$SIM_STEPS" \
+      --max-samples=5000 --seed="$seed" --out-itf="$raw/mutant.itf.json" >/dev/null 2>&1; then
+    echo "skip $name (no violation of $expected found)"
+    continue
+  fi
+  [[ -f "$raw/mutant.itf.json" ]] || fail "no counterexample of $name"
+  tidy "$raw/mutant.itf.json" "$out/mutants/$name.itf.json"
+  rm -f "$raw/mutant.itf.json"
+  n=$((n + 1))
+done < <(grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$')
+echo "$n counterexamples"

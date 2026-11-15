@@ -56,3 +56,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   commands, `step_effect` one write, and `run` both. `set_time` moves `Harness::now` (the time of the effect worker's
   writes) and tells both the effect worker and the timer service; `clock` tells only the timer service and leaves
   `now` alone.
+- **`quint test` writes no action names, and a run ending in `.fail()` ends with an empty state.** Its ITF traces lack
+  `mbt::actionTaken`; the model-based tests infer every step from the change of state. `models/quint/traces.sh`
+  drops the empty last state of a run whose last step must fail.
+- **A file restored with an older modification time leaves the build stale.** Putting a file back with `mv` (as when a
+  mutant is undone) restores the time of the copy, which is older than the last build, so cargo runs the mutant
+  again. `touch` the file after restoring it.

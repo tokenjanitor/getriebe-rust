@@ -45,6 +45,28 @@ module effects {
   ).* from "./protocol"
 }
 
+/// `effects` with one shell worker, for the model-based tests of the shell: the shell works on an instance with one
+/// firing worker at a time (CONC-001), so two workers on the one instance are not a run of the shell. The version
+/// check still meets conflicts: an inbox token may commit between the read of a firing and its commit.
+module shell {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+}
+
 /// Two instances that exchange messages, one shell worker. For TLC.
 module messages {
   import protocol(

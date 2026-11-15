@@ -71,6 +71,15 @@ quint() {
   (cd models/quint && "$@")
 }
 
+# Replays fresh traces of the protocol model against the shell: the scenarios, simulated runs with a random seed and
+# counterexamples of the mutants (models/quint/traces.sh, which prints the seed). The fixed set in
+# crates/statur-shell/tests/traces runs in S0.
+fresh_traces() {
+  local dir="$RUN_TMP/traces"
+  SIM_TRACES=40 quint ./traces.sh "$dir" || return 1
+  STATUR_TRACES="$dir" cargo test --quiet -p statur-shell --test model_based
+}
+
 if $weekly; then
   begin_stage S2-weekly 10800 --report
 else
@@ -93,6 +102,7 @@ step --budget 10 trusted count_trusted
 step --budget 30 diagrams scripts/diagrams.sh --check
 step --budget 600 slow-tests cargo test --workspace --release --quiet -- --ignored
 step --budget 120 quint-quick quint ./check.sh quick
+step --budget 180 model-based-fresh fresh_traces
 step --budget 600 quint-apalache quint ./check.sh apalache
 if $weekly; then
   step --budget 7200 quint-tlc quint ./check.sh tlc
