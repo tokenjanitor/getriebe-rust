@@ -47,7 +47,8 @@ and every pair (24 single and 312 double crashes) runs on the durable profile wi
 
 The effects have an attempt limit of 3: a crash after the lease of an attempt costs that attempt, and a run crashes at
 most twice. An effect whose attempts all expire ends with its failure token, the defined outcome of CONC-008, not a
-lost effect; until boundary events can catch it, the order then stays stuck on the failed effect.
+lost effect; the example has no catcher for it (an error boundary event at the task), so the order then stays stuck
+on the failed effect.
 
 **Timeout and cancel.** An order asks for its payment inside a sub-process, which waits for the payment message and
 sends a reminder every three days. A timer of 14 days is attached to the sub-process as an interrupting boundary event.
