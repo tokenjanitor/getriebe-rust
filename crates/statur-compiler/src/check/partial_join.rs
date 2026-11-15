@@ -6,7 +6,8 @@
 //! edge of *S* starts a branch that ends at one incoming edge of *J*, *J* has as many incoming edges as *S* has
 //! outgoing ones, every node on a path from *S* to *J* lies in exactly one branch, and no edge enters or leaves a
 //! branch from outside. A boundary event belongs to the branch of its host, and its edges are edges of that branch. A
-//! branch holds no end node, since a path that ends there never reaches *J*.
+//! branch holds no end node, and every node of a branch lies on a path to *J*: a path that ends elsewhere, or circles
+//! without an exit, would leave the join waiting for its branch.
 
 use std::collections::HashMap;
 
@@ -107,12 +108,10 @@ impl Edges {
             return false;
         }
         let mut branch: Vec<Option<usize>> = vec![None; b.nodes.len()];
-        let mut arrivals = vec![0usize; width];
         for (k, &first) in self.succ[s].iter().enumerate() {
             let mut stack = vec![first];
             while let Some(x) = stack.pop() {
                 if x == j {
-                    arrivals[k] += 1;
                     continue;
                 }
                 match branch[x] {
@@ -134,16 +133,28 @@ impl Edges {
                 stack.extend(self.succ[x].iter().copied());
             }
         }
-        if arrivals.iter().any(|&a| a != 1) {
-            return false;
-        }
         // No edge enters a branch from outside: every edge into a node of branch k comes from that branch, or from `s`.
         // An edge from `s` starts a branch of its own, so it enters only the first node of branch k; a second edge
         // from `s` into the same node made the search of its branch meet branch k above.
-        (0..b.nodes.len()).all(|x| match branch[x] {
+        let closed = (0..b.nodes.len()).all(|x| match branch[x] {
             None => true,
             Some(k) => self.pred[x].iter().all(|&p| p == s || branch[p] == Some(k)),
-        })
+        });
+        // No edge leaves a branch either: every node of a branch lies on a path to `j`. Walk back from `j` inside the
+        // branches; a boundary event leads back to its host.
+        let mut reaches = vec![false; b.nodes.len()];
+        let mut stack: Vec<usize> = self.pred[j].iter().copied().filter(|&p| p != s).collect();
+        while let Some(x) = stack.pop() {
+            if branch[x].is_none() || std::mem::replace(&mut reaches[x], true) {
+                continue;
+            }
+            stack.extend(self.pred[x].iter().copied());
+            if let Some(h) = (0..b.nodes.len()).find(|&h| self.attached[h].contains(&x)) {
+                stack.push(h);
+            }
+        }
+        // Then each branch has an edge into `j`, and since `j` has `width` incoming edges, exactly one.
+        closed && (0..b.nodes.len()).all(|x| branch[x].is_none() || reaches[x])
     }
 }
 
@@ -280,7 +291,12 @@ impl Checker<'_> {
                 "Partial join `{}` waits for {w} branches, more than {why}.",
                 n.id
             );
-            let hint = format!("Set `wait` to at most {limit}; only real arrivals count.");
+            let hint = match shape {
+                Shape::Copies { .. } => {
+                    format!("Set `wait` to at most {limit}; a skipped copy does not count.")
+                }
+                _ => format!("Set `wait` to at most {limit}."),
+            };
             self.report(p, n.line, Code::JoinWait, message, hint);
         }
     }

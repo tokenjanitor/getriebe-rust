@@ -556,10 +556,7 @@ impl<'a> Builder<'a> {
                 }
                 // TRANS-011, and the partial join of TRANS-031
                 Kind::And => match joins.of(i) {
-                    Some(c) => {
-                        let c = *c;
-                        self.partial_join(sc, n, &ins, &c, outs.clone());
-                    }
+                    Some(c) => self.partial_join(sc, n, &ins, c, outs.clone()),
                     None => {
                         let pre = ins.iter().map(|i| i.place).collect();
                         let mut post = outs.clone();

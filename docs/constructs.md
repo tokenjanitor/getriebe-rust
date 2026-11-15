@@ -145,7 +145,8 @@ keep the node ids and lines of its own file.
 
 The pictures of multi-instance nodes, partial joins and inclusive gateways show the design of the specification
 (TRANS-004, TRANS-025 to TRANS-033); the compiler builds them one after the other, and a picture then shows what it
-builds. It builds the partial join of an `and` block so far, not yet the one behind a multi-instance node. A place has the capacity 1 where the picture says nothing else (EXEC-010).
+builds. It builds the partial join of an `and` block so far, not yet the one behind a multi-instance node. A place has
+the capacity 1 where the picture says nothing else (EXEC-010).
 
 **Sequence, task and end** (TRANS-008, TRANS-009, TRANS-010): `s -> t -> e`, with `service t [in=x out=y]`. A failure
 token stays in `t.failure` next to the busy token, and the instance is stuck.
@@ -337,10 +338,10 @@ flowchart LR
   late --> drop
 ```
 
-**Partial join behind a multi-instance node** (TRANS-031): `service review [multi=parallel count=n …]` with `data n: int[2..3] control`, followed by
-`and q [wait=2]`. The copies deliver to the counters of the join; copy 3 may be skipped (capacity of `q.skip`: 1, of
-`q.late`: 1). The join takes the gate token and two real tokens at once. Whatever arrives afterwards (a real or a
-skipped copy) is consumed together with the one `late` token.
+**Partial join behind a multi-instance node** (TRANS-031): `service review [multi=parallel count=n …]` with
+`data n: int[2..3] control`, followed by `and q [wait=2]`. The copies deliver to the counters of the join; copy 3 may
+be skipped (capacity of `q.skip`: 1, of `q.late`: 1). The join takes the gate token and two real tokens at once.
+Whatever arrives afterwards (a real or a skipped copy) is consumed together with the one `late` token.
 
 ```mermaid
 flowchart LR

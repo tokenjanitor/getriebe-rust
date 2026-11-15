@@ -400,6 +400,13 @@ fn join_block() {
         // a branch with two edges into the join
         "process p\nstart s\nand f\nservice a\nservice b\nand q [wait=1]\nend e\n\
          s -> f\nf -> a -> q\nf -> b -> q\na -> q\nq -> e\n",
+        // a branch whose path leaves for a cycle without an exit
+        "process p\ndata ok: bool control\nstart s\nand f\nservice a\nxor x\nxor y\nservice z\nservice b\n\
+         and q [wait=1]\nend e\n\
+         s -> f\nf -> a -> x\nx -[ok]-> q\nx ==> y\ny -> z -> y\nf -> b -> q\nq -> e\n",
+        // two edges of one branch into the join, and a branch that never reaches it
+        "process p\nstart s\nand f\nservice a\nservice x\nservice b\nxor y\nand q [wait=1]\nend e\n\
+         s -> f\nf -> a -> q\na -> x -> q\nf -> b -> y -> b\nq -> e\n",
         // in a sub-process
         "process p\nstart s\nsubprocess sub\n  start x\n  and f\n  service a\n  service b\n  and q [wait=1]\n\
          \x20 end y\n  x -> f\n  f -> a -> q\n  f -> b -> q\n  q -> y\nend e\ns -> sub -> e\n",
@@ -451,5 +458,10 @@ fn join_cycle() {
     let text = "process p\ndata again: bool control\nstart s\nxor m\nand f\nservice a\nservice b\n\
                 and q [wait=1]\nservice t [out=again]\nxor x\nend e\n\
                 s -> m -> f\nf -> a -> q\nf -> b -> q\nq -> t -> x\nx -[again]-> m\nx ==> e\n";
+    assert_eq!(codes(&[("p.statur", text)]), [Code::JoinCycle]);
+    // the edge of a boundary event leads back too
+    let text = "process p\nstart s\nxor m\nand f\nservice a\nservice b\nand q [wait=1]\nservice h\n\
+                boundary t timer \"PT1H\" on h\nend e\n\
+                s -> m -> f\nf -> a -> q\nf -> b -> q\nq -> h -> e\nt -> m\n";
     assert_eq!(codes(&[("p.statur", text)]), [Code::JoinCycle]);
 }

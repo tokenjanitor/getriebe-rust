@@ -30,6 +30,9 @@ pub(super) struct Counters {
     pub late: usize,
     /// Only if copies can be skipped (TRANS-033).
     pub skip: Option<usize>,
+    /// Whether the branches arrive along incoming edges of the join (the block of an `and` split), each with an
+    /// arrival transition; the copies of a multi-instance node put their tokens in the counters themselves.
+    pub edges: bool,
     pub width: usize,
     pub wait: usize,
 }
@@ -72,7 +75,8 @@ impl Builder<'_> {
             if n.kind != Kind::And {
                 continue;
             }
-            let (Some(w), Some(shape)) = (wait(n), shape(sc.process, b, j)) else {
+            let Some(w) = wait(n) else { continue };
+            let Some(shape) = shape(sc.process, b, j) else {
                 continue;
             };
             let (width, lo) = match shape {
@@ -98,6 +102,7 @@ impl Builder<'_> {
                     real,
                     late,
                     skip,
+                    edges: matches!(shape, Shape::Block { .. }),
                     width,
                     wait: w,
                 },
@@ -113,9 +118,10 @@ impl Builder<'_> {
         place
     }
 
-    /// The transitions of the partial join `n` with counters `c` (TRANS-031): an arrival `q.<source>` per input in
-    /// `ins` (an incoming edge of the join in the block of an `and` split), the join `q`, which produces on every
-    /// place of `outs`, and the drops of late arrivals.
+    /// The transitions of the partial join `n` with counters `c` (TRANS-031): in the block of an `and` split an
+    /// arrival `q.<source>` per incoming edge in `ins`, then the join `q`, which produces on every place of `outs`, and
+    /// the drops of late arrivals. Behind a multi-instance node `ins` is not read: the edge from the node has no place
+    /// (TRANS-008).
     pub(super) fn partial_join(
         &mut self,
         sc: &Scope,
@@ -124,13 +130,10 @@ impl Builder<'_> {
         c: &Counters,
         outs: Vec<usize>,
     ) {
-        for input in ins {
-            let from = if ins.len() > 1 {
-                input.from.as_str()
-            } else {
-                ""
-            };
-            self.transition(sc, n, &[from], vec![input.place], vec![c.real]);
+        if c.edges {
+            for input in ins {
+                self.transition(sc, n, &[&input.from], vec![input.place], vec![c.real]);
+            }
         }
         let mut pre = vec![c.gate];
         pre.extend(std::iter::repeat_n(c.real, c.wait));
