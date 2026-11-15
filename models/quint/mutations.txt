@@ -34,3 +34,6 @@ complete_blocked_by_message terminal                  gateway
 message_without_hint      terminal                    gateway
 withdraw_closes_all       WithdrawTakesBack           withdraw
 busy_answered_as_already  MessageAnswersTrue          gateway
+lease_after_withdraw      NoAttemptAfterWithdraw      withdraw
+complete_before_already   MessageAnswersTrue          gateway
+ids_per_name              MessageAcceptedOnce         names

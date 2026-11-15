@@ -164,6 +164,7 @@ module protocol {
     errorSinceRestart: bool,
     visibleAfterError: bool,   // a reply or dispatch happened after a store error
     answered: Set[(str, str, int, str)], // answers to the sender of a message: instance, name, id, outcome
+    withdrawn: Set[(Id, int)], // entries closed as withdrawn, with their attempt at the closing
   }
 
   // ---------------------------------------------------------------------------
@@ -334,14 +335,32 @@ module protocol {
   /// entry of `i` that is open and answers into `p`. The version check makes
   /// "open in the transaction" the same as "open before the firing": an entry
   /// that answers into the instance closes only with a write to it.
-  def withdrawEntries(i: str, p: str): Id -> Entry =
-    db.outbox.keys().mapBy(id => {
+  def withdrawnBy(i: str, p: str): Set[Id] =
+    db.outbox.keys().filter(id => {
       val e = db.outbox.get(id)
       // Defect withdraw_closes_all: every open entry of the instance is closed.
-      if (e.owner == i and e.open and (answerPlace(e) == p or bug("withdraw_closes_all")))
-        { ...e, open: false, outcome: "withdrawn" }
-      else e
+      e.owner == i and e.open and (answerPlace(e) == p or bug("withdraw_closes_all"))
     })
+
+  def withdrawEntries(i: str, p: str): Id -> Entry = {
+    val closing = withdrawnBy(i, p)
+    db.outbox.keys().mapBy(id => {
+      val e = db.outbox.get(id)
+      if (closing.contains(id)) { ...e, open: false, outcome: "withdrawn" } else e
+    })
+  }
+
+  /// The entries that a committed firing `r` of instance `i` closes as
+  /// withdrawn, with their attempt at the closing (ghost state).
+  def withdrawnNow(i: str, r: JournalRecord): Set[(Id, int)] =
+    if (r.kind == "withdraw" and not(bug("withdraw_keeps_entries")))
+      withdrawnBy(i, r.place).map(id => (id, db.outbox.get(id).attempt))
+    else Set()
+
+  /// Whether the shell may write a lease for entry `e`: only for an open one
+  /// (STORE-009), so no attempt begins after a withdraw (FIRE-012). Defect
+  /// lease_after_withdraw: also for an entry closed as withdrawn.
+  pure def leasable(e: Entry): bool = e.open or (bug("lease_after_withdraw") and e.outcome == "withdrawn")
 
   def nReports(k: (Id, int)): int =
     if (env.reports.keys().contains(k)) env.reports.get(k) else 0
@@ -394,6 +413,7 @@ module protocol {
       errorSinceRestart: false,
       visibleAfterError: false,
       answered: Set(),
+      withdrawn: Set(),
     },
   }
 
@@ -466,6 +486,7 @@ module protocol {
     val applied = versionOk and err != "lost"
     val replying = { ...wk, phase: "replying", version: s.version + 1 }
     val keepsGoing = bug("reply_after_store_error")
+    val withdrawn = if (applied) ghost.withdrawn.union(withdrawnNow(i, r)) else ghost.withdrawn
     all {
       not(shell.halted),
       wk.phase == "fired",
@@ -486,13 +507,16 @@ module protocol {
                    // Defect discard_on_conflict: drop the work instead of retrying it.
                    ready: if (not(versionOk) and bug("discard_on_conflict")) shell.ready.exclude(Set(i))
                           else shell.ready },
-        ghost' = { ...ghost, history: if (applied) ghost.history.setBy(i, h => h.append(r)) else ghost.history },
+        ghost' = { ...ghost,
+                   history: if (applied) ghost.history.setBy(i, h => h.append(r)) else ghost.history,
+                   withdrawn: withdrawn },
       } else all {
         shell' = { ...shell,
                    halted: not(keepsGoing),
                    workers: shell.workers.set(w, if (keepsGoing and versionOk) replying else idle) },
         ghost' = { ...ghost,
                    history: if (applied) ghost.history.setBy(i, h => h.append(r)) else ghost.history,
+                   withdrawn: withdrawn,
                    storeErrors: ghost.storeErrors + 1,
                    errorSinceRestart: true },
       },
@@ -522,7 +546,7 @@ module protocol {
     val e = entryOf(id)
     all {
       not(shell.halted),
-      e.kind == "effect", e.open, e.attempt == 0,
+      e.kind == "effect", leasable(e), e.attempt == 0,
       if (bug("dispatch_before_lease")) all {
         // Defect: hand the effect out first; the lease is not written yet.
         db' = db,
@@ -579,7 +603,7 @@ module protocol {
     val written = writeInbox(o, "results", failure)
     all {
       not(shell.halted),
-      e.kind == "effect", e.open, e.attempt >= 1,
+      e.kind == "effect", leasable(e), e.attempt >= 1,
       env.now > e.leaseUntil,
       shell.watched.contains(id),
       // The shell decides on the hand-out when it takes the reply to the
@@ -741,20 +765,29 @@ module protocol {
     if (env.sent.keys().contains(k)) env.sent.get(k) else 0
 
   /// Whether instance `i` has accepted a message with id `mid`. The store keeps
-  /// the ids with the instance (the journal holds them); the defect
-  /// dedup_in_memory keeps them in the memory of the engine instead.
-  def accepted(i: str, mid: int): bool =
+  /// the ids with the instance (the journal holds them) for as long as the
+  /// instance is stored, also after it is complete; they count across all
+  /// message names. The defect dedup_in_memory keeps them in the memory of the
+  /// engine instead; the defect ids_per_name counts them per name `n`.
+  def accepted(i: str, n: str, mid: int): bool =
     if (bug("dedup_in_memory")) shell.seen.contains((i, mid))
-    else inboxRecs(i).select(r => r.token.kind == "external" and r.token.mid == mid).length() > 0
+    else inboxRecs(i).select(r =>
+      r.token.kind == "external" and r.token.mid == mid and (r.place == n or not(bug("ids_per_name")))).length() > 0
 
-  /// What the store answers to message `mid` of name `n` for instance `i`.
+  /// What the store answers to message `mid` of name `n` for instance `i`
+  /// (STORE-012): already accepted, whatever else is the case; then complete;
+  /// then busy. The defect complete_before_already checks the complete
+  /// instance first.
   def messageOutcome(i: str, n: str, mid: int): str = {
     val s = instOf(i)
-    if (s.m.done and not(bug("message_after_complete"))) "complete"
-    else if (accepted(i, mid) and not(bug("no_message_dedup"))) "already"
+    val busy = s.m.inbox.get(n).length() > 0
+    val already = accepted(i, n, mid) and not(bug("no_message_dedup"))
+      and not(s.m.done and bug("complete_before_already"))
+    if (already) "already"
+    else if (s.m.done and not(bug("message_after_complete"))) "complete"
     // Defect busy_answered_as_already: a busy place is answered as already accepted.
-    else if (s.m.inbox.get(n).length() > 0 and bug("busy_answered_as_already")) "already"
-    else if (s.m.inbox.get(n).length() > 0 and not(bug("no_busy_check"))) "busy"
+    else if (busy and bug("busy_answered_as_already")) "already"
+    else if (busy and not(bug("no_busy_check"))) "busy"
     else "accepted"
   }
 
@@ -1098,13 +1131,23 @@ module protocol {
   /// STORE-012: the answers to a sender are true. Accepted and already
   /// accepted name a message id that the instance holds in its durable
   /// journal (ids are unique per instance, not per name); complete names a
-  /// complete instance.
+  /// complete instance and an id it does not hold, since an id accepted before
+  /// is answered as such, also after the completion. A complete instance
+  /// accepts nothing, so an id it does not hold now it did not hold when it
+  /// answered.
   val MessageAnswersTrue: bool = ghost.answered.forall(a => {
     val held = externalRecs(a._1).select(r => r.token.mid == a._3).length() == 1
     if (a._4 == "accepted" or a._4 == "already") held
-    else if (a._4 == "complete") db.store.get(a._1).m.done
+    else if (a._4 == "complete") db.store.get(a._1).m.done and not(held)
     else true
   })
+
+  /// FIRE-012, STORE-009, CONC-010: no attempt begins after a withdraw. An
+  /// entry closed as withdrawn keeps the attempt it had at the closing, and no
+  /// later attempt of it is handed out; an attempt whose lease committed
+  /// before may still go out.
+  val NoAttemptAfterWithdraw: bool = ghost.withdrawn.forall(w =>
+    entryOf(w._1).attempt == w._2 and env.issued.forall(k => k._1 == w._1 implies k._2 <= w._2))
 
   /// FIRE-006, CONC-002, CONC-006, CONC-008: under weak fairness, every run
   /// ends in a final state and stays there. TLC checks this; it also rules
@@ -1132,5 +1175,6 @@ module protocol {
     OneMessageWaits,
     MessageKeptUntilConsumed,
     MessageAnswersTrue,
+    NoAttemptAfterWithdraw,
   }
 }
