@@ -19,12 +19,14 @@ QUINT=(npx --no-install quint)
 TLA2TOOLS_VERSION=1.7.4
 TLA2TOOLS_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 APALACHE_STEPS=${APALACHE_STEPS:-4}
-APALACHE_CONFIGS=${APALACHE_CONFIGS:-"effects full"}
+APALACHE_CONFIGS=${APALACHE_CONFIGS:-"effects withdraw gateway"}
 SIM_STEPS=${SIM_STEPS:-40}
 SIM_SAMPLES=${SIM_SAMPLES:-2000}
-TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed"}
-# Liveness checking slows TLC down several times; by default only for effects.
-TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects"}
+# Mutants run in parallel in the simulator; each simulation is single-threaded.
+SIM_JOBS=${SIM_JOBS:-4}
+TLC_CONFIGS=${TLC_CONFIGS:-"effects messages mixed withdraw gateway timers"}
+# Liveness checking slows TLC down several times; by default only for the configurations where it stays affordable.
+TLC_TEMPORAL_CONFIGS=${TLC_TEMPORAL_CONFIGS:-"effects withdraw gateway timers"}
 
 if [[ -n "${JAVA_HOME:-}" ]]; then
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -43,22 +45,35 @@ quick() {
     "${QUINT[@]}" typecheck "$f" >/dev/null || fail "type check of $f"
   done
   echo "== scenarios"
-  "${QUINT[@]}" test scenarios.qnt --main=scenarios --max-samples=1 || fail "scenarios"
+  for m in scenarios workflowScenarios messageScenarios; do
+    "${QUINT[@]}" test scenarios.qnt --main="$m" --max-samples=1 || fail "scenarios of $m"
+  done
   echo "== simulation"
-  for m in full effects messages mixed; do
+  for m in full effects messages mixed withdraw gateway timers; do
     "${QUINT[@]}" run checks.qnt --main="$m" --invariant=Safety \
       --max-steps="$SIM_STEPS" --max-samples="$SIM_SAMPLES" >/dev/null || fail "simulation of $m"
     echo "ok $m"
   done
   echo "== mutants in the simulator"
-  # A fixed seed keeps this deterministic; every mutant is found with it on its small configuration.
+  # A fixed seed keeps this deterministic; every mutant is found with it on its small configuration. The mutants run
+  # $SIM_JOBS at a time, each writing its output to a file of its own; the results are read in the order of the file.
+  local dir; dir=$(mktemp -d)
+  trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
+  while read -r name expected config; do
+    [[ "$expected" == terminal ]] && continue
+    while (( $(jobs -rp | wc -l) >= SIM_JOBS )); do sleep 0.2; done
+    ("${QUINT[@]}" run mutants.qnt --main="${config}_$name" --invariant="$expected" \
+        --max-steps="$SIM_STEPS" --max-samples=5000 --seed=1 > "$dir/$name" 2>&1 || true) &
+  done < <(mutations)
+  wait
   while read -r name expected config; do
     [[ "$expected" == terminal ]] && { echo "skip $name (terminal states need TLC)"; continue; }
-    out=$("${QUINT[@]}" run mutants.qnt --main="${config}_$name" --invariant="$expected" \
-        --max-steps="$SIM_STEPS" --max-samples=5000 --seed=1 2>&1 || true)
-    grep -q '^\[violation\]' <<<"$out" || { echo "$out" | tail -20; fail "mutant $name was not detected by $expected"; }
+    grep -q '^\[violation\]' "$dir/$name" \
+      || { tail -20 "$dir/$name"; rm -rf "$dir"; fail "mutant $name was not detected by $expected"; }
     echo "ok $name violates $expected"
   done < <(mutations)
+  rm -rf "$dir"
+  trap - EXIT
 }
 
 apalache() {

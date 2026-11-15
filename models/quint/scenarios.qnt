@@ -23,6 +23,11 @@ module scenarios {
     MAX_REPORTS = 2,
     MAX_CRASHES = 2,
     MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
     BUGS = Set()
   ).* from "./protocol"
 
@@ -325,4 +330,286 @@ module scenarios {
       .then(tick)
       .then(timerFire(a0))
       .then(timerFire(a0).fail())
+}
+
+/**
+ * Scenarios of withdraw (NET-010, FIRE-012), messages from outside (STORE-012,
+ * EXEC-006) and completion with a message left in its place (FIRE-008,
+ * EXEC-007). They are kept apart from `scenarios`, whose runs the model-based
+ * tests of the shell replay: the shell does not take these steps yet.
+ */
+module workflowScenarios {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 2,
+    DEADLINES = Set(2),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 2,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  action beginKind(w: int, i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(w, i, f)
+  }
+
+  action fire(i: str, kind: str, place: str): bool =
+    beginKind(1, i, kind, place).then(commit(1, "none")).then(reply(1))
+
+  pure val a0: Id = ("a", 0)
+
+  def inbox(p: str): List[Token] = db.store.get("a").m.inbox.get(p)
+  def answeredWith(mid: int, outcome: str): bool = ghost.answered.contains(("a", "pay", mid, outcome))
+
+  /// W1. The timer answers between the read and the commit of the firing that
+  ///     withdraws it: the commit fails the version check, and the retry
+  ///     withdraws the timer token instead of the entry.
+  run timerWinsRaceTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(beginKind(1, "a", "withdraw", "timers"))
+      .then(timerFire(a0))
+      .then(commit(1, "none"))
+      .expect(and { Safety, shell.workers.get(1).phase == "idle", inbox("timers").length() == 1 })
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        inbox("timers") == List(),
+        db.outbox.get(a0).outcome == "fired",
+      })
+
+  /// W2. The timer is due, but the withdrawing firing commits first: the entry
+  ///     is closed as withdrawn, and the timer service writes no token.
+  run withdrawWinsRaceTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(fire("a", "withdraw", "timers"))
+      .expect(and { Safety, db.outbox.get(a0).outcome == "withdrawn", env.now >= db.outbox.get(a0).deadline })
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done })
+      .then(timerFire(a0).fail())
+
+  /// W2b. A withdraw before the deadline lets the instance complete at once.
+  run withdrawBeforeDeadlineTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, env.now == 0 })
+
+  /// W3. A crash after the commit of the withdraw and before its reply: the
+  ///     withdraw is durable, the restart does not bring the timer back.
+  run crashAfterWithdrawTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(beginKind(1, "a", "withdraw", "timers"))
+      .then(commit(1, "none"))
+      .then(crash)
+      .expect(and { Safety, ghost.replies.map(r => r._2) == Set(1), not(db.outbox.get(a0).open) })
+      .then(fire("a", "complete", ""))
+      .then(timerFire(a0).fail())
+
+  /// W4. The timer token commits while the withdraw is computed, then the
+  ///     engine crashes: the computed firing is lost, the restart scan finds
+  ///     the instance, and the withdraw takes the token.
+  run crashBeforeWithdrawRetryTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(beginKind(1, "a", "withdraw", "timers"))
+      .then(timerFire(a0))
+      .then(crash)
+      .expect(shell.ready.contains("a"))
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("timers") == List() })
+
+  /// W5. An effect withdrawn while its attempt runs: the late result is
+  ///     dropped (STORE-010), and no further attempt is leased.
+  run effectWithdrawnTest =
+    init
+      .then(fire("a", "effect", ""))
+      .then(issue(a0))
+      .then(dispatch(a0, 1))
+      .then(tick).then(tick)
+      .then(fire("a", "withdraw", "results"))
+      .then(report(a0, 1))
+      .expect(and { Safety, inbox("results") == List(), answers(a0) == Set(), db.outbox.get(a0).outcome == "withdrawn" })
+      .then(fire("a", "complete", ""))
+      .expect(env.now > db.outbox.get(a0).leaseUntil)
+      .then(expire(a0).fail())
+
+  /// W6. A timer set after a withdraw of its place answers as usual, and its
+  ///     token is the next one consumed there.
+  run timerAfterWithdrawTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(timerFire(a0))
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "timer", ""))
+      .then(timerFire(("a", 1)))
+      .then(fire("a", "consume", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        db.outbox.get(("a", 1)).outcome == "fired",
+        journalOf("a").select(r => r.kind == "consume")[0].token.src == ("a", 1),
+      })
+
+  /// M1. A message that comes before its catch waits in its place until the
+  ///     catch consumes it.
+  run messageBufferedTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .expect(and { answeredWith(0, "accepted"), inbox("pay").length() == 1 })
+      .then(fire("a", "await", ""))
+      .then(fire("a", "catch", "pay"))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("pay") == List() })
+
+  /// M2. The same message twice: the second is answered as already accepted,
+  ///     and the instance holds it once.
+  run messageDuplicateTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(receiveMessage("a", "pay", 0))
+      .expect(and { Safety, answeredWith(0, "already"), inbox("pay").length() == 1 })
+
+  /// M3. A second message of the name while the first waits is rejected as
+  ///     busy and accepted once the first is consumed.
+  run messageBusyTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(receiveMessage("a", "pay", 1))
+      .expect(and { Safety, answeredWith(1, "busy"), inbox("pay").length() == 1, inbox("pay")[0].mid == 0 })
+      .then(fire("a", "await", ""))
+      .then(fire("a", "catch", "pay"))
+      .then(receiveMessage("a", "pay", 1))
+      .expect(and { Safety, answeredWith(1, "accepted"), inbox("pay").length() == 1, inbox("pay")[0].mid == 1 })
+
+  /// M4. A message to a complete instance is rejected and changes nothing.
+  run messageAfterCompletionTest =
+    init
+      .then(fire("a", "complete", ""))
+      .then(receiveMessage("a", "pay", 0))
+      .expect(and { Safety, answeredWith(0, "complete"), db.store.get("a").version == 1 })
+
+  /// M5. A message that no catch consumes does not keep the instance from
+  ///     completing, and stays in its place.
+  run completeWithMessageTest =
+    init
+      .then(fire("a", "await", ""))
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "catch", "pay"))
+      .then(receiveMessage("a", "pay", 1))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, inbox("pay").length() == 1, inbox("pay")[0].mid == 1 })
+
+  /// M7. The message ids survive a crash: a sender that sends again after the
+  ///     restart learns that the message was accepted, also after its catch.
+  run messageIdsDurableTest =
+    init
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "await", ""))
+      .then(fire("a", "catch", "pay"))
+      .then(crash)
+      .then(receiveMessage("a", "pay", 0))
+      .expect(and { Safety, answeredWith(0, "already"), inbox("pay") == List() })
+
+  /// G1. Event-based gateway, the message wins: the catch consumes it, and the
+  ///     timer is withdrawn before its deadline.
+  run gatewayMessageWinsTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(fire("a", "await", ""))
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "catch", "pay"))
+      .then(fire("a", "withdraw", "timers"))
+      .then(fire("a", "complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done, db.outbox.get(a0).outcome == "withdrawn" })
+
+  /// G2. Event-based gateway, the timer wins: the instance completes, the
+  ///     message that comes late stays in its place, and a later one is
+  ///     rejected.
+  run gatewayTimerWinsTest =
+    init
+      .then(fire("a", "timer", ""))
+      .then(tick).then(tick)
+      .then(timerFire(a0))
+      .then(fire("a", "consume", "timers"))
+      .then(receiveMessage("a", "pay", 0))
+      .then(fire("a", "complete", ""))
+      .then(receiveMessage("a", "pay", 1))
+      .expect(and {
+        Safety,
+        db.store.get("a").m.done,
+        inbox("pay").length() == 1,
+        answeredWith(0, "accepted"),
+        answeredWith(1, "complete"),
+      })
+}
+
+/// Messages from outside alone: a catch that waits has nothing else to fire.
+module messageScenarios {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set(),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 0,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 0,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 1,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 0,
+    WITHDRAW_PLACES = Set(),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  action fire(i: str, kind: str, place: str): bool = {
+    nondet f = enabledFirings(i).filter(f => f.kind == kind and (place == "" or f.place == place)).oneOf()
+    begin(1, i, f).then(commit(1, "none")).then(reply(1))
+  }
+
+  def inbox(p: str): List[Token] = db.store.get("a").m.inbox.get(p)
+
+  /// M6. A catch that waits clears the ready hint; the message sets it again.
+  run messageWakesTest =
+    init
+      .then(fire("a", "await", ""))
+      .then(clearHint(1, "a"))
+      .then(recheck(1))
+      .expect(not(shell.ready.contains("a")))
+      .then(receiveMessage("a", "pay", 0))
+      .expect(shell.ready.contains("a"))
+      .then(fire("a", "catch", "pay"))
+      .expect(and { Safety, inbox("pay") == List() })
+
 }
