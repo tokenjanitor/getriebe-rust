@@ -3,10 +3,11 @@
 //! handlers, a test clock and payments from outside. The claim: when the deadline expires before the payment arrives,
 //! the payment part of the order is cancelled as a whole (the payment request, the reminder timer and the wait for the
 //! payment, whichever is open), no token and no open entry is left, and the order ends as cancelled; a payment that
-//! arrives after the cancel is taken by nothing and rejected once the order is complete. When the payment arrives first, the deadline timer is taken back. Either outcome of the
-//! race is allowed; as a rule the earlier event wins. Every run ends with `driver::check`, which replays the journal
-//! through the reference stepper and checks every firing against the stored description. The crash points around the
-//! cancel are in `timeout_cancel_crash.rs`, the model check in `crates/statur-check/tests/cancel.rs`.
+//! arrives after the cancel is taken by nothing and rejected once the order is complete. When the payment arrives
+//! first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins.
+//! Every run ends with `driver::check`, which replays the journal through the reference stepper and checks every firing
+//! against the stored description. The crash points around the cancel are in `timeout_cancel_crash.rs`, the model check
+//! in `crates/statur-check/tests/cancel.rs`.
 
 mod common;
 mod example;
@@ -268,9 +269,10 @@ fn cancel_with_open_effect(name: &str, handler: &str, n: usize, reminders: usize
         time: ex.clock.now(),
         values: Data::new(),
     };
+    let answered = ex.engine.answer(entry, late);
     assert!(
-        matches!(ex.engine.answer(entry, late), Err(StoreError::EntryClosed(e)) if e == entry),
-        "a late answer to {entry:?}"
+        matches!(answered, Err(StoreError::EntryClosed(e)) if e == entry),
+        "a late answer to {entry:?}: {answered:?}"
     );
     assert_eq!(fakes.cancellation.calls().len(), 1);
     ex.finish(&[id]);
@@ -278,15 +280,17 @@ fn cancel_with_open_effect(name: &str, handler: &str, n: usize, reminders: usize
 
 // TRANS-018, NET-010, FIRE-012, STORE-010, CONC-010, CONC-011: the deadline expires while the payment request is with
 // its handler. The cancel closes the request as `withdrawn`; the two attempts that were handed out (the second after
-// the lease of the first expired) report afterwards, and their results are rejected: the order ends as cancelled, and
-// no payment result enters it. The engine does not recall an attempt that is under way (FIRE-012).
+// the lease of the first expired) report afterwards, and the effect worker drops their reports; an answer that reaches
+// the store is rejected, no attempt follows, and the order ends as cancelled with no payment result in it. The engine
+// does not recall an attempt that is under way (FIRE-012).
 #[test]
 fn the_deadline_withdraws_an_open_payment_request() {
     cancel_with_open_effect("the_deadline_withdraws_the_request", "payment", 1, 0);
 }
 
 // TRANS-018, NET-010, FIRE-012, STORE-010, CONC-010: the deadline expires while the fourth reminder is with its
-// handler; the cancel closes the reminder as `withdrawn`, and its late reports are rejected.
+// handler; the cancel closes the reminder as `withdrawn`, its late reports are dropped, and an answer that reaches the
+// store is rejected.
 #[test]
 fn the_deadline_withdraws_a_reminder_under_way() {
     cancel_with_open_effect("the_deadline_withdraws_the_reminder", "reminder", 4, 4);
@@ -335,9 +339,9 @@ fn a_payment_before_the_deadline_takes_the_deadline_back() {
     }
 }
 
-// TRANS-023, EXEC-007, FIRE-008, STORE-012, TIME-003: a payment after the deadline is too late. While the cancellation is
-// under way, the order has not ended: the payment is accepted into its place, which the cancel does not touch, but no
-// catch takes it any more. It stays there, which does not keep the order from completing; it is the only token left.
+// TRANS-023, EXEC-007, FIRE-008, STORE-012, TIME-003: a payment after the deadline is too late. While the cancellation
+// is under way, the order has not ended: the payment is accepted into its place, which the cancel does not touch, but
+// no catch takes it any more. It stays there, which does not keep the order from completing; it is the only token left.
 // Once the order is complete, a payment is rejected.
 #[test]
 fn a_payment_after_the_deadline_is_too_late() {
@@ -383,14 +387,14 @@ fn a_payment_after_the_deadline_is_too_late() {
     ex.finish(&[id]);
 }
 
-// CONC-011, CONC-003, TRANS-018, FIRE-012: the race of the payment against the deadline. The clock reaches the
-// deadline and the payment arrives at the same instant or a millisecond later, without waiting in between; either may
-// win, and the order ends as paid or as cancelled. As a rule the payment at the same instant wins (the firing times
-// are equal, and the end of the sub-process comes before the cancel in the order of the net), and the payment a
-// millisecond later is taken at the gateway and then cancelled with the sub-process, since the deadline is earlier. Either way no token outside the message place and no open
-// entry is left, and the loser's requests are taken back: the deadline timer if the payment won (its entry, or its
-// token if it has fired already), the reminder timer if the deadline did. A payment that comes after the cancel stays
-// in its place, or is rejected if the order is complete by then.
+// CONC-011, CONC-003, TRANS-018, FIRE-012: the race of the payment against the deadline. The clock reaches the deadline
+// and the payment arrives at the same instant or a millisecond later, without waiting in between; either may win, and
+// the order ends as paid or as cancelled. As a rule the payment at the same instant wins (the firing times are equal,
+// and the end of the sub-process comes before the cancel in the order of the net), and the payment a millisecond later
+// is taken at the gateway and then cancelled with the sub-process, since the deadline is earlier. Either way no token
+// outside the message place and no open entry is left, and the loser's requests are taken back: the deadline timer if
+// the payment won (its entry, or its token if it has fired already), the reminder timer if the deadline did. A payment
+// that comes after the cancel stays in its place, or is rejected if the order is complete by then.
 #[test]
 fn either_outcome_of_the_race_ends_the_order() {
     for late in [0, 1, 0, 1] {

@@ -10,8 +10,8 @@
 //! next timer whenever the order waits at the gateway, where nothing but a timer can happen. A crash after the lease of
 //! an effect lets the time move past that lease before the next attempt, so its answer comes later, and so do the
 //! reminder timers that follow it (a reminder is due three days after the wait begins); their deadlines are left out of
-//! the comparison with the reference, like the times of the effect tokens, and checked to be at most one lease and a
-//! millisecond later per crash. The deadline of the order does not move.
+//! the comparison with the reference, like the times of the effect tokens; each is checked to be at most twice a
+//! lease and a millisecond later, one for each crash of a run. The deadline of the order does not move.
 //!
 //! The world, the crash points and the runs are those of the crash harness (`crash/mod.rs`): the receiver of the
 //! effects outlives every kill, a child process is killed at a crash point and a new one recovers, and every run must
@@ -39,8 +39,8 @@ use std::time::Instant;
 /// The total of the order, the input of the payment request.
 const TOTAL: i64 = 4200;
 
-/// The lease of the effects, one minute as the file declares. A crash after a lease delays the answer until the time
-/// has moved past its expiry (one millisecond after it); a run crashes at most twice.
+/// The lease of the effects, one minute as the file declares (checked in [`reference`]). A crash after a lease delays
+/// the answer until the time has moved past its expiry (one millisecond after it); a run crashes at most twice.
 const LEASE: Timestamp = 60 * 1000;
 
 /// The crash points of a run without a crash: before and after each of the 48 commits (the deployment, the creation,
@@ -117,6 +117,7 @@ fn reference(test: &str, profile: &'static str) -> Runs {
             "the attempt limit of {}",
             spec.handler
         );
+        assert_eq!(spec.lease_duration, LEASE, "the lease of {}", spec.handler);
     }
     let runs = Runs::new(test, &ORDER, profile);
     assert_eq!(runs.points.len(), CRASH_POINTS, "{:#?}", runs.points);

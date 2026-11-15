@@ -82,8 +82,8 @@ pub struct Scenario {
     pub next: fn(&Process, &Instance, &[OutboxEntry]) -> Option<Timestamp>,
     /// The timer places whose deadlines follow the time of an effect's answer, which a crash shifts (the next attempt
     /// comes after the lease of the killed one has expired): their deadlines and token times are left out of the
-    /// comparison with the reference, like the times of the effect tokens, and only checked to be no earlier than
-    /// those of the reference and at most `max_shift` later.
+    /// comparison with the reference, like the times of the effect tokens; the deadlines are checked to be no earlier
+    /// than those of the reference and at most `max_shift` later.
     pub shifted: &'static [&'static str],
     pub max_shift: Timestamp,
     /// The name of the ignored child test of the binary, which calls [`child`].
@@ -888,6 +888,9 @@ impl Runs {
             end, self.reference,
             "the end after {what} differs from the reference"
         );
+        // The outbox entries, timers with their places among them, equal those of the reference, so both lists of
+        // deadlines have the same length and order.
+        assert_eq!(deadlines.len(), self.deadlines.len());
         let shifts: Vec<Option<Timestamp>> = deadlines
             .iter()
             .zip(&self.deadlines)
@@ -897,7 +900,7 @@ impl Runs {
             shifts
                 .iter()
                 .all(|s| s.is_some_and(|s| s <= self.max_shift)),
-            "the shifted deadlines after {what} moved by {shifts:?}, more than {}",
+            "the shifted deadlines after {what} moved by {shifts:?}: earlier than the reference (None) or more than {}",
             self.max_shift
         );
         run.points

@@ -8,8 +8,8 @@ The example files pass the checks of the compiler (`staturc check` on their file
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
 them. The introductory examples (approval, parallel work, waiting) and the first two main examples are compiled from
 their files and run on the engine; the third and the fourth main examples pass the checks but have no tests on the
-engine yet. The only drafts are the collaboration of an order and its payment in `intro/`, which needs messages
-between instances and has two files, `ordering.statur` and `payment.statur`.
+engine yet. The only files the compiler does not translate yet are the collaboration of an order and its payment in
+`intro/`, which needs messages between instances and has two files, `ordering.statur` and `payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
@@ -128,8 +128,8 @@ of them and recovered; for every crash point from the timer token of the deadlin
 again at each of its own crash points. Every run ends as the reference, up to the times and attempts a crash shifts:
 cancelled at the deadline, with the reminder timer withdrawn and each effect carried out once by the receiver. A crash
 after a lease delays the answer of that effect until the lease has expired, and with it the reminders that follow, so
-their deadlines are among the shifted times; the deadline of the order is not. The gates run two single crashes around the cancel
-and one double crash on the dev profile (`a_cancelled_order_ends_as_without_a_crash`); the long run is
+their deadlines are among the shifted times; the deadline of the order is not. The gates run one single crash right after the cancel
+and one double crash, in the hand-over of the cancellation during the recovery, on the dev profile (`a_cancelled_order_ends_as_without_a_crash`); the long run is
 `cargo test -p statur-shell --test timeout_cancel_crash -- --ignored`. The model check finds the model sound
 (`main_example_2_is_sound` in [cancel.rs](../crates/statur-check/tests/cancel.rs)).
 
