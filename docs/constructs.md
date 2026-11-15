@@ -136,6 +136,7 @@ keep the node ids and lines of its own file.
 | sub-process `b` | | `b.entry` |
 | call `c` | `c.exit`, and the names of the called process under `c.` | `c.entry`, `c.return` |
 | `[loop while=(…)]` on `n` | `n.ran`, `n.back` | `n.again`, `n.leave` |
+| boundary event `b` at task `t` | `b.timer` (timer), the message place of its name (message), `b.armed` and `b.done` (`nonint`) | `b`; the variants `b.<ids>` and `t.done.<ids>` with the ids of the non-interrupting events of `t` that have fired |
 | `[multi=parallel …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.split`, `m.join`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | `[multi=sequential …]` on `m` | `m.k.in`, `m.k.out`, and the places of the body under `m.k.` | `m.entry`, the transitions of the body under `m.k.`, `m.k.skip` (count from a variable) |
 | partial join `q` | `q.gate`, `q.real`, `q.late`, `q.skip` | `q`, `q.drop.real`, `q.drop.skip`, an arrival `q.<source>` per incoming edge |
@@ -233,6 +234,50 @@ flowchart LR
   exit --> ret["c.return<br/>r := c.r"] --> out(("c->d"))
 ```
 
+**Boundary events at a task** (TRANS-017, TRANS-021, FIRE-012): `service t` with `boundary late timer "PT1H" on t`,
+`boundary stop message "stop" on t` and `boundary broken error on t`, the catch-all. The start requests the timer with
+the effect, and the completion withdraws it. Each event takes the busy token with its trigger, withdraws what the task
+still waits for (an open entry is closed as `withdrawn`, and a result that comes later is rejected) and the timers of
+the other events, and produces the token of its own outgoing edge. Without a catch-all, a failure stays next to the
+busy token (TRANS-010) until a timer or message event takes the task.
+
+```mermaid
+flowchart LR
+  in(("s->t")) --> tstart["t.start"] --> busy(("t.busy"))
+  tstart -.->|"effect t"| res((("t.result")))
+  tstart -.-> fail((("t.failure")))
+  tstart -.->|"timer PT1H"| timer((("late.timer")))
+  busy --> tdone["t.done<br/>withdraw late.timer"] --> out(("t->e"))
+  res --> tdone
+  busy --> late["late<br/>withdraw t.result, t.failure"] --> lo(("late->x"))
+  timer --> late
+  busy --> stop["stop<br/>withdraw t.result, t.failure, late.timer"] --> so(("stop->y"))
+  msg((("message #quot;stop#quot;"))) --> stop
+  busy --> broken["broken<br/>withdraw t.result, late.timer"] --> bo(("broken->z"))
+  fail --> broken
+```
+
+**Non-interrupting boundary event at a task** (TRANS-017, TRANS-019): `boundary nudge timer "PT10M" on t [nonint]`. The
+start puts a token in `nudge.armed`; the event takes it with the busy token and the timer, gives the busy token back
+and puts a token in `nudge.done`, so it fires once per run of the task. Every transition that ends the run consumes the
+armed or the done token: the completion is `t.done` before the event and `t.done.nudge` after it. With *k* such events
+each of these transitions has 2^*k* variants, and so has every interrupting event of the task (`late` and
+`late.nudge`).
+
+```mermaid
+flowchart LR
+  in(("s->t")) --> tstart["t.start"] --> busy(("t.busy"))
+  tstart --> armed(("nudge.armed"))
+  tstart -.->|"timer PT10M"| timer((("nudge.timer")))
+  res((("t.result")))
+  busy & armed & timer --> nudge["nudge"]
+  nudge --> busy
+  nudge --> done(("nudge.done"))
+  nudge --> no(("nudge->r"))
+  busy & armed & res --> tdone["t.done<br/>withdraw nudge.timer"]
+  busy & done & res --> tdone2["t.done.nudge<br/>withdraw nudge.timer"]
+  tdone & tdone2 --> out(("t->e"))
+```
 
 **Multi-instance, fixed count** (TRANS-028, DATA-008): `service r [multi=parallel count=2 in=x out=a]`. The split writes
 the count and unsets the variables of the copies; every copy is the scheme of a task under its own names and writes

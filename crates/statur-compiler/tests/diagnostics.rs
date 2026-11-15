@@ -144,7 +144,7 @@ fn node_unknown() {
         [Code::NodeUnknown]
     );
     let host = "process p\nstart s\nboundary b timer \"PT1H\" on x\nend e\ns -> e\nb -> e\n";
-    assert_eq!(codes(host), [Code::NotYet, Code::NodeUnknown]);
+    assert_eq!(codes(host), [Code::NodeUnknown]);
 }
 
 // LANG-005
@@ -397,6 +397,10 @@ fn msg_out() {
     let same = "process p\ndata x: int\ndata y: int\nstart s\ncatch c1 message \"m\" [out=y,x]\n\
                 receive c2 message \"m\" [out=x,y]\nend e\ns -> c1 -> c2 -> e\n";
     assert_eq!(codes(same), []);
+    // a message boundary event declares them too
+    let boundary = "process p\ndata x: int\ndata y: int\nstart s\ncatch c1 message \"m\" [out=x]\nservice a\n\
+                    boundary b message \"m\" on a [out=y]\nend e\nend f\ns -> c1 -> a -> e\nb -> f\n";
+    assert_eq!(codes(boundary), [Code::MsgOut]);
 }
 
 // LANG-001, LANG-009
@@ -533,7 +537,7 @@ fn not_yet() {
         "process p\ndata ok: bool control\nstart s\nor g\nend e\nend f\ns -> g\ng -[ok]-> e\ng ==> f\n",
         "process p\nstart s\nservice a [multi=parallel count=3]\nend e\ns -> a -> e\n",
         "process p\nstart s\nand j \"2 of 3\" [wait=2]\nend e\ns -> j -> e\n",
-        "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a [nonint]\nend e\nend f\ns -> a -> e\nb -> f\n",
+        "process p\nstart s\nsubprocess a\n  start x\n  end y\n  x -> y\nboundary b timer \"PT1H\" on a\nend e\nend f\ns -> a -> e\nb -> f\n",
         "process p\nstart s\nservice a\nend e\ns -> a -> e\nsubprocess h event\n  start hs message \"cancel\"\n  end he\n  hs -> he\n",
         "process p\nstart s\nend e terminate\ns -> e\n",
         "process p\nstart s\nend e error \"failed\"\ns -> e\n",
@@ -680,7 +684,7 @@ fn message_start_name() {
     let boundary = "service r\nboundary x message \"order\" on r\nend f\nx -> f";
     assert_eq!(
         codes(&with(boundary, "r")),
-        [Code::NotYet, Code::NotYet, Code::Attr, Code::NotYet]
+        [Code::NotYet, Code::NotYet, Code::Attr]
     );
     let callee = "process b\nstart s\ncatch w message \"order\"\nend e\ns -> w -> e\n";
     let caller = |name: &str| {
@@ -932,6 +936,105 @@ fn flow_start_end() {
     let block = "process p\ndata ok: bool control\nstart s\nsubprocess b\n  start bs\n  xor x\n  end be\n\
                  \x20 bs -> x\n  x -[ok]-> bs\n  x ==> be\nend e\ns -> b -> e\n";
     assert_eq!(codes(block), [Code::FlowStartEnd]);
+    // no edge enters a boundary event (LANG-012)
+    let boundary = "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a\nend e\nend f\n\
+                    s -> a -> e\na -> b -> f\n";
+    assert_eq!(codes(boundary), [Code::FlowStartEnd]);
+}
+
+/// A process with task `a`, the boundary event `b` given by `event` and the two ends `e` (after `a`) and `f` (after
+/// `b`).
+fn with_boundary(event: &str) -> String {
+    format!(
+        "process p\ndata v: int\nstart s\nservice a\nboundary b {event}\nend e\nend f\ns -> a -> e\nb -> f\n"
+    )
+}
+
+// LANG-013
+#[test]
+fn boundary_host() {
+    for event in [
+        "timer \"PT1H\" on a",
+        "timer \"PT1H\" on a [nonint]",
+        "message \"stop\" on a [out=v]",
+        "message \"stop\" on a [nonint]",
+        "error on a",
+    ] {
+        assert_eq!(codes(&with_boundary(event)), [], "{event}");
+    }
+    // a host that is no task with a handler, sub-process or call activity
+    let hosts = [
+        "catch a timer \"PT1M\"",
+        "receive a message \"m\"",
+        "xor a",
+        "boundary a timer \"PT1M\" on s",
+    ];
+    for host in hosts {
+        let text = with_boundary("timer \"PT1H\" on a").replace("service a", host);
+        assert!(codes(&text).contains(&Code::BoundaryHost), "{host}");
+    }
+    // a host in another block
+    let nested = "process p\nstart s\nsubprocess b\n  start bs\n  service a\n  end be\n  bs -> a -> be\n\
+                  boundary x timer \"PT1H\" on a\nend e\nend f\ns -> b -> e\nx -> f\n";
+    assert_eq!(codes(nested), [Code::BoundaryHost]);
+    // a boundary event at a sub-process comes with its translation
+    let sub = "process p\nstart s\nsubprocess b\n  start bs\n  end be\n  bs -> be\n\
+               boundary x timer \"PT1H\" on b\nend e\nend f\ns -> b -> e\nx -> f\n";
+    assert_eq!(codes(sub), [Code::NotYet]);
+}
+
+// LANG-013: the trigger fits the event and the host (E-ATTR).
+#[test]
+fn boundary_attr() {
+    for event in [
+        "error on a [nonint]",
+        "error \"late\" on a",
+        "timer \"PT1H\" on a [out=v]",
+        "error on a [out=v]",
+        "terminate on a",
+    ] {
+        assert_eq!(codes(&with_boundary(event)), [Code::Attr], "{event}");
+    }
+    assert_eq!(
+        codes(&with_boundary("timer \"P1Y\" on a")),
+        [Code::Duration]
+    );
+}
+
+// LANG-015: one catch-all per host.
+#[test]
+fn error_ambiguous() {
+    let text = with_boundary("error on a")
+        .replace("end e\n", "boundary c error on a\nend e\nend g\nc -> g\n");
+    assert_eq!(codes(&text), [Code::ErrorAmbiguous]);
+}
+
+// LANG-012: a host holds one token at a time, and a non-interrupting boundary event opens a branch.
+#[test]
+fn host_parallel() {
+    let split = "process p\nstart s\nand f\nservice a\nservice x\nboundary b timer \"PT1H\" on a\nend e\nend g\n\
+                 s -> f\nf -> x -> a\nf -> a\na -> e\nb -> g\n";
+    assert_eq!(codes(split), [Code::HostParallel]);
+    // after a non-interrupting event, the branch of the task and that of the event reach a second host
+    let after = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a [nonint]\n\
+                 boundary d timer \"PT1H\" on c\nend e\nend g\ns -> a -> c -> e\nb -> c\nd -> g\n";
+    assert_eq!(codes(after), [Code::HostParallel]);
+    // joined first, or only interrupting events: no finding
+    let joined = "process p\nstart s\nservice a\nservice c\nand j\nboundary b timer \"PT1H\" on a [nonint]\n\
+                  boundary d timer \"PT1H\" on c\nend e\nend g\ns -> a -> j\nb -> j\nj -> c -> e\nd -> g\n";
+    assert_eq!(codes(joined), []);
+    let interrupting = "process p\nstart s\nservice a\nservice c\nboundary b timer \"PT1H\" on a\n\
+                        boundary d timer \"PT1H\" on c\nend e\ns -> a -> c -> e\nb -> c\nd -> e\n";
+    assert_eq!(codes(interrupting), []);
+    // in a block, the two branches of a non-interrupting event end with one token
+    let block = "process p\nstart s\nsubprocess k\n  start ks\n  service a\n  boundary b timer \"PT1H\" on a [nonint]\n\
+                 \x20 end ke\n  ks -> a -> ke\n  b -> ke\nend e\ns -> k -> e\n";
+    assert_eq!(codes(block), [Code::BlockSplit]);
+    // a sub-process that holds a host counts like the host
+    let nested = "process p\nstart s\nand f\nsubprocess k\n  start ks\n  service a\n\
+                  \x20 boundary b timer \"PT1H\" on a\n  end ke\n  end kf\n  ks -> a -> ke\n  b -> kf\n\
+                  end e\ns -> f\nf -> k -> e\nf -> k\n";
+    assert_eq!(codes(nested), [Code::HostParallel]);
 }
 
 // LANG-012, TRANS-008
@@ -944,10 +1047,10 @@ fn flow_orphan() {
     let block = "process p\nstart s\nsubprocess b\n  start bs\n  service x\n  service y\n  end be\n\
                  \x20 bs -> x -> be\n  y -> be\nend e\ns -> b -> e\n";
     assert_eq!(codes(block), [Code::FlowOrphan]);
-    // a boundary event has no incoming edge; it is not translated yet
+    // a boundary event needs no incoming edge
     let boundary = "process p\nstart s\nservice a\nboundary b timer \"PT1H\" on a\nend e\nend f\n\
                     s -> a -> e\nb -> f\n";
-    assert_eq!(codes(boundary), [Code::NotYet]);
+    assert_eq!(codes(boundary), []);
 }
 
 // LANG-012

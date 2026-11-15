@@ -38,6 +38,9 @@ pub enum Code {
     MsgTarget,
     MsgKey,
     MsgData,
+    BoundaryHost,
+    ErrorAmbiguous,
+    HostParallel,
 }
 
 impl Code {
@@ -76,6 +79,9 @@ impl Code {
             Code::MsgTarget => "E-MSG-TARGET",
             Code::MsgKey => "E-MSG-KEY",
             Code::MsgData => "E-MSG-DATA",
+            Code::BoundaryHost => "E-BOUNDARY-HOST",
+            Code::ErrorAmbiguous => "E-ERROR-AMBIGUOUS",
+            Code::HostParallel => "E-HOST-PARALLEL",
         }
     }
 }

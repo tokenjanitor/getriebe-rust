@@ -12,6 +12,7 @@ use crate::graph::{
 };
 use crate::parse::is_id;
 
+mod boundary;
 mod messages;
 
 /// Above this number of value combinations, a split with conditions needs a default edge (LANG-005).
@@ -461,6 +462,7 @@ impl<'a> Checker<'a> {
                 local.get(id).map(|&j| &b.nodes[j])
             });
         }
+        self.boundaries(p, b, owner_of);
         self.ends(p, b, &outs, &ins, &enters, lost, &local);
         let counted = owner.is_some() || self.called.contains(p.id.as_str());
         self.parallel(p, b, counted, &what, &outs, &ins, &local);
@@ -471,7 +473,6 @@ impl<'a> Checker<'a> {
         let later = match n.kind {
             Kind::Or => Some("The inclusive gateway (`or`)"),
             Kind::Throw => Some("The throw event"),
-            Kind::Boundary => Some("The boundary event"),
             Kind::EventSubprocess => Some("The event sub-process"),
             _ => None,
         };
@@ -849,6 +850,12 @@ impl<'a> Checker<'a> {
                         "A start node begins its process or block; lead the edge to another node.";
                     self.report(p, n.line, Code::FlowStartEnd, message, hint);
                 }
+                Kind::Boundary if ins[i] > 0 => {
+                    let message = format!("Boundary event `{}` has an incoming edge.", n.id);
+                    let hint = "A boundary event starts its path when its trigger comes; lead the edge to its \
+                                host instead.";
+                    self.report(p, n.line, Code::FlowStartEnd, message, hint);
+                }
                 Kind::End if !outs[i].is_empty() => {
                     let message = format!("End node `{}` has an outgoing edge.", n.id);
                     let hint = "An end node ends its path; let the edge leave the node before it.";
@@ -987,9 +994,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// LANG-012: parallel branches from a node that produces several tokens meet in an `and` join before they reach
-    /// an end node of a block or called process, or an event-based gateway (also one inside a sub-process or called
-    /// process).
+    /// LANG-012: parallel branches from a node that produces several tokens (a node with several outgoing edges that is
+    /// no `xor`, `or` or event-based gateway, or a node with a non-interrupting boundary event) meet in an `and` join
+    /// before they reach an end node of a block or called process, an event-based gateway or a node with boundary
+    /// events (also one inside a sub-process or called process). The paths of a host go on along the edges of its
+    /// boundary events. Scopes with an event sub-process come with their translation.
     #[allow(clippy::too_many_arguments)]
     fn parallel(
         &mut self,
@@ -1001,13 +1010,33 @@ impl<'a> Checker<'a> {
         ins: &[usize],
         local: &HashMap<&str, usize>,
     ) {
+        // The boundary events of each node of the block.
+        let mut attached: Vec<Vec<usize>> = vec![Vec::new(); b.nodes.len()];
+        for (j, m) in b.nodes.iter().enumerate() {
+            if m.kind == Kind::Boundary
+                && let Some(&k) = m.host.as_deref().and_then(|h| local.get(h))
+            {
+                attached[k].push(j);
+            }
+        }
+        let next = |j: usize| -> Vec<usize> {
+            std::iter::once(j)
+                .chain(attached[j].iter().copied())
+                .flat_map(|k| outs[k].iter().map(|e| local[e.to.as_str()]))
+                .collect()
+        };
         for (i, n) in b.nodes.iter().enumerate() {
-            if outs[i].len() < 2 || matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw) {
+            let nonint = attached[i]
+                .iter()
+                .any(|&j| b.nodes[j].attr("nonint").is_some());
+            let splits =
+                outs[i].len() >= 2 && !matches!(n.kind, Kind::Xor | Kind::Or | Kind::EventGw);
+            if !splits && !nonint {
                 continue;
             }
             let mut seen = vec![false; b.nodes.len()];
-            let mut stack: Vec<usize> = outs[i].iter().map(|e| local[e.to.as_str()]).collect();
-            let (mut end, mut gateway) = (false, false);
+            let mut stack = next(i);
+            let (mut end, mut gateway, mut host) = (false, false, false);
             while let Some(j) = stack.pop() {
                 if std::mem::replace(&mut seen[j], true) {
                     continue;
@@ -1017,8 +1046,11 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 end |= m.kind == Kind::End;
-                gateway |= self.holds_eventgw(m, &mut HashSet::new());
-                stack.extend(outs[j].iter().map(|e| local[e.to.as_str()]));
+                gateway |= self.holds(m, &|k| k.kind == Kind::EventGw, &mut HashSet::new());
+                host |= !attached[j].is_empty()
+                    || (m.kind != Kind::Boundary
+                        && self.holds(m, &|k| k.kind == Kind::Boundary, &mut HashSet::new()));
+                stack.extend(next(j));
             }
             if end && counted {
                 let message = format!(
@@ -1038,20 +1070,33 @@ impl<'a> Checker<'a> {
                 let hint = "An event-based gateway holds one token at a time: join the branches with an `and` gateway first.";
                 self.report(p, n.line, Code::EventGwParallel, message, hint);
             }
+            if host {
+                let message = format!(
+                    "Parallel branches from `{}` reach a node with boundary events without an `and` join.",
+                    n.id
+                );
+                let hint = "A node with boundary events holds one token at a time: join the branches with an \
+                            `and` gateway first.";
+                self.report(p, n.line, Code::HostParallel, message, hint);
+            }
         }
     }
 
-    fn holds_eventgw(&self, n: &Node, seen: &mut HashSet<String>) -> bool {
+    /// Whether `hit` holds for node `n` or for a node inside it: in the block of a sub-process or in a called process,
+    /// at any depth.
+    fn holds(&self, n: &Node, hit: &dyn Fn(&Node) -> bool, seen: &mut HashSet<String>) -> bool {
+        if hit(n) {
+            return true;
+        }
         match n.kind {
-            Kind::EventGw => true,
             Kind::Subprocess => n
                 .block
                 .as_ref()
-                .is_some_and(|b| b.nodes.iter().any(|m| self.holds_eventgw(m, seen))),
-            Kind::Call => match (n.words("process"), &self.by_id) {
-                ([target], by_id) => match by_id.get(target.as_str()) {
+                .is_some_and(|b| b.nodes.iter().any(|m| self.holds(m, hit, seen))),
+            Kind::Call => match n.words("process") {
+                [target] => match self.by_id.get(target.as_str()) {
                     Some(q) if seen.insert(target.clone()) => {
-                        q.body.nodes.iter().any(|m| self.holds_eventgw(m, seen))
+                        q.body.nodes.iter().any(|m| self.holds(m, hit, seen))
                     }
                     _ => false,
                 },
@@ -1061,7 +1106,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// DATA-007: the catch nodes of one message name declare the same `out` variables.
+    /// DATA-007: the catch nodes and message boundary events of one message name declare the same `out` variables.
     fn messages(&mut self, p: &Process, blocks: &[(&Block, Option<&Node>)]) {
         let mut first: HashMap<&str, (Vec<&str>, &str)> = HashMap::new();
         for (b, _) in blocks {
@@ -1069,7 +1114,7 @@ impl<'a> Checker<'a> {
                 let Some(Event::Message(name)) = &n.event else {
                     continue;
                 };
-                if !matches!(n.kind, Kind::Catch | Kind::Receive) {
+                if !matches!(n.kind, Kind::Catch | Kind::Receive | Kind::Boundary) {
                     continue;
                 }
                 let mut out: Vec<&str> = n.words("out").iter().map(String::as_str).collect();
