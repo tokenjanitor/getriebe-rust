@@ -6,7 +6,8 @@ use std::convert::Infallible;
 use std::fmt;
 
 /// A check configured by the embedding. A usual implementation owns the explorer's configuration, whose default is
-/// `warn` for every property with profile `quick` (SOUND-009, SOUND-010). The shell never needs to link the explorer.
+/// `warn` for every property with profile `quick` (SOUND-009, SOUND-010). Implementing `Default` opts into the
+/// engine's default deployment API and must select that configuration. The shell never needs to link the explorer.
 pub trait ModelCheck {
     type Report;
     type Error;
@@ -79,7 +80,7 @@ impl<E: std::error::Error + 'static> std::error::Error for CheckError<E> {}
 /// Checks a stored version without starting an engine or loading a compiler (SOUND-013). The stored process contains
 /// the names and source locations. A nonexistent version is a store error even when every property is skipped.
 /// No store transaction is opened during the exploration, and no report is stored.
-pub fn check_version<C: ModelCheck>(
+pub fn check_version<C: ModelCheck + ?Sized>(
     reader: &mut Reader,
     version: ProcessId,
     checker: &C,
@@ -88,7 +89,7 @@ pub fn check_version<C: ModelCheck>(
     check_process(&process.process, checker)
 }
 
-pub(crate) fn check_process<C: ModelCheck>(
+pub(crate) fn check_process<C: ModelCheck + ?Sized>(
     process: &Process,
     checker: &C,
 ) -> Result<Option<C::Report>, CheckError<C::Error>> {

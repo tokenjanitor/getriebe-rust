@@ -742,7 +742,7 @@ impl<S> Running<S> {
         let process = Process::from_net("test", &self.net, counts, self.description.clone());
         let p = match self
             .engine
-            .deploy(Bundle::of(vec![process]), &statur_shell::check::SkipCheck)
+            .deploy_with(Bundle::of(vec![process]), &statur_shell::check::SkipCheck)
             .map(|checked| checked.deployment)
         {
             Ok(d) => d.processes[0].id,

@@ -124,7 +124,7 @@ fn two_versions_run_side_by_side_across_a_deployment_and_a_restart() {
     let (engine, notices, mut reader) =
         start(&scratch.db(), config(2, None), Handlers::new(), &clock);
     let first = engine
-        .deploy(
+        .deploy_with(
             bundle("order", &timed(100), &[1, 0], Description::default()),
             &statur_shell::check::SkipCheck,
         )
@@ -139,7 +139,7 @@ fn two_versions_run_side_by_side_across_a_deployment_and_a_restart() {
 
     // Deployed while `a` waits for its timer.
     let second = engine
-        .deploy(
+        .deploy_with(
             bundle("order", &chain(2, 50), &[1, 0, 0], Description::default()),
             &statur_shell::check::SkipCheck,
         )
@@ -227,7 +227,7 @@ fn the_periodic_scan_covers_every_version() {
         &clock,
     );
     let v1 = engine
-        .deploy(
+        .deploy_with(
             bundle("count", &sink(), &[3], Description::default()),
             &statur_shell::check::SkipCheck,
         )
@@ -236,7 +236,7 @@ fn the_periodic_scan_covers_every_version() {
         .processes[0]
         .id;
     let v2 = engine
-        .deploy(
+        .deploy_with(
             bundle("count", &steps(), &[1, 0], Description::default()),
             &statur_shell::check::SkipCheck,
         )
@@ -296,7 +296,7 @@ fn a_start_takes_a_name_or_a_version_and_checked_start_data() {
     let (engine, _notices, mut reader) =
         start(&scratch.db(), config(1, None), Handlers::new(), &clock);
     let v1 = engine
-        .deploy(
+        .deploy_with(
             bundle("pay", &sink(), &[1], with_data()),
             &statur_shell::check::SkipCheck,
         )
@@ -437,7 +437,7 @@ fn a_bundle_with_a_lease_within_the_margin_is_rejected_whole() {
         process("late", &[1_000, 1]),
     ]);
     match engine
-        .deploy(bad, &statur_shell::check::SkipCheck)
+        .deploy_with(bad, &statur_shell::check::SkipCheck)
         .map(|checked| checked.deployment)
     {
         Err(DeployError::Lease {
@@ -454,7 +454,7 @@ fn a_bundle_with_a_lease_within_the_margin_is_rejected_whole() {
     let zero = Bundle::of(vec![process("zero", &[0])]);
     assert!(matches!(
         engine
-            .deploy(zero, &statur_shell::check::SkipCheck)
+            .deploy_with(zero, &statur_shell::check::SkipCheck)
             .map(|checked| checked.deployment),
         Err(DeployError::Lease {
             lease: 0,
@@ -464,7 +464,7 @@ fn a_bundle_with_a_lease_within_the_margin_is_rejected_whole() {
     ));
     assert!(matches!(
         engine
-            .deploy(Bundle::default(), &statur_shell::check::SkipCheck)
+            .deploy_with(Bundle::default(), &statur_shell::check::SkipCheck)
             .map(|checked| checked.deployment),
         Err(DeployError::Bundle(_))
     ));
@@ -475,7 +475,7 @@ fn a_bundle_with_a_lease_within_the_margin_is_rejected_whole() {
         process("late", &[1_000, 2]),
     ]);
     let deployed = engine
-        .deploy(good, &statur_shell::check::SkipCheck)
+        .deploy_with(good, &statur_shell::check::SkipCheck)
         .map(|checked| checked.deployment)
         .unwrap();
     let names: Vec<(&str, u64)> = deployed
@@ -494,7 +494,7 @@ fn a_bundle_with_a_lease_within_the_margin_is_rejected_whole() {
     let (engine, _notices, _reader) = start(&scratch.db(), strict, Handlers::new(), &clock);
     assert!(matches!(
         engine
-            .deploy(
+            .deploy_with(
                 Bundle::of(vec![process("fine", &[60_000])]),
                 &statur_shell::check::SkipCheck
             )
@@ -574,7 +574,7 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
     let handlers = || Handlers::new().with("work", fake.clone());
     let (engine, notices, mut reader) = start(&scratch.db(), config(2, None), handlers(), &clock);
     let v1 = engine
-        .deploy(
+        .deploy_with(
             Bundle::of(vec![failing_process("check", "check")]),
             &statur_shell::check::SkipCheck,
         )
@@ -583,7 +583,7 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
         .processes[0]
         .id;
     let v2 = engine
-        .deploy(
+        .deploy_with(
             Bundle::of(vec![failing_process("check", "verify")]),
             &statur_shell::check::SkipCheck,
         )
@@ -592,7 +592,7 @@ fn the_engine_lists_the_instances_stuck_on_a_failed_effect() {
         .processes[0]
         .id;
     let caught = engine
-        .deploy(
+        .deploy_with(
             bundle("caught", &held(), &[1, 0, 0, 0], waiting_description()),
             &statur_shell::check::SkipCheck,
         )

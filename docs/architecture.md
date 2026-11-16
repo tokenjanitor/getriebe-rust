@@ -63,9 +63,10 @@ id and the message name. How an instance of a deployed process runs is one trans
 
 The engine (`statur_shell::Engine`) offers these calls to an embedding:
 
-- **deploy** (`Engine::deploy(bundle, checker)`) a compiled bundle: the compiler's output, a type of `statur-store`,
-  so that the shell does not depend on the compiler. A configured `ModelCheck` supplied by the embedding checks every
-  process before the single store transaction (SOUND-013). It returns a `CheckedDeployment`: the created versions in
+- **deploy** (`Engine::deploy::<Checker>(bundle)`) a compiled bundle: the compiler's output, a type of `statur-store`,
+  so that the shell does not depend on the compiler. The embedding selects a `ModelCheck` type; its default configuration checks every
+  process before the single store transaction (SOUND-013). `deploy_with(bundle, checker)` instead uses an explicitly
+  configured checker. Both return a `CheckedDeployment`: the created versions in
   `deployment` and the per-process `reports`, in bundle order. A policy rejection returns every report in
   `DeployError::Rejected` and stores nothing. A failed check is `DeployError::Check`, distinct from a finding. The
   whole bundle is also rejected if a lease is not longer than its margin (LANG-009) or the bundle is invalid
@@ -92,10 +93,10 @@ The engine (`statur_shell::Engine`) offers these calls to an embedding:
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).
 
-The model checker is injected per call through `statur_shell::check::ModelCheck`, whose report and error types belong
+The model checker is selected per call through `statur_shell::check::ModelCheck`, whose report and error types belong
 to the embedding. The checker holds its configuration and returns the full report with its policy decision: stable
 properties under `enforce` must hold (including rejection of `unknown`); `warn` accepts with the report, and
-experimental properties never reject. The default configuration is `warn` for every property with the `quick`
+experimental properties never reject. `Engine::deploy` constructs the adapter with `Default`, which selects `warn` for every property with the `quick`
 profile. The [application adapter](../crates/statur-shell/examples/support/soundness.rs) shows the wiring to
 `statur-check` and is exercised by the shell's acceptance tests. `SkipCheck` explicitly opts out for an embedding that
 does not link the explorer. Raw deployments through `Engine::store()` bypass these shell checks.

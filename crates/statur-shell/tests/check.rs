@@ -100,7 +100,7 @@ fn enforce_rejects_atomically_warn_returns_the_same_counterexample() {
         process("last", true),
     ]);
     let enforce = checker(Policy::Enforce, None);
-    let rejected = match engine.deploy(bundle.clone(), &enforce) {
+    let rejected = match engine.deploy_with(bundle.clone(), &enforce) {
         Err(DeployError::Rejected(reports)) => reports,
         other => panic!("expected rejection, got {other:?}"),
     };
@@ -115,7 +115,9 @@ fn enforce_rejects_atomically_warn_returns_the_same_counterexample() {
     ));
     let warning = Checker::default();
     assert_eq!(warning.soundness.0, Configuration::default());
-    let deployed = engine.deploy(bundle, &warning).unwrap();
+    let injected: &dyn ModelCheck<Report = statur_check::Report, Error = statur_check::CheckError> =
+        &warning;
+    let deployed = engine.deploy_with(bundle, injected).unwrap();
     assert_eq!(*warning.calls.borrow(), ["good", "bad", "last"]);
     assert_eq!(
         deployed.reports[1]
@@ -127,7 +129,7 @@ fn enforce_rejects_atomically_warn_returns_the_same_counterexample() {
     );
     assert_eq!(reader.processes().unwrap(), deployed.deployment.processes);
     let fixed = engine
-        .deploy(Bundle::of(vec![process("bad", true)]), &enforce)
+        .deploy_with(Bundle::of(vec![process("bad", true)]), &enforce)
         .unwrap();
     assert_eq!(fixed.deployment.processes[0].version, 2);
     assert!(fixed.reports[0].checked.accepted);
@@ -145,7 +147,7 @@ fn budget_exhaustion_under_each_policy_and_entirely_skipped_checks() {
     let bundle = Bundle::of(vec![process("p", true)]);
     for policy in [Policy::Enforce, Policy::Warn, Policy::Skip] {
         let checker = checker(policy, Some(1));
-        match engine.deploy(bundle.clone(), &checker) {
+        match engine.deploy_with(bundle.clone(), &checker) {
             Err(DeployError::Rejected(reports)) if policy == Policy::Enforce => {
                 assert!(reports[0].checked.report.exploration.budget_reached);
                 assert_eq!(
@@ -197,13 +199,13 @@ fn check_stored_versions_separately_and_mix_policies() {
     let scratch = Scratch::new("model_check_stored");
     let (engine, mut reader) = start(&scratch);
     let old = engine
-        .deploy(Bundle::of(vec![process("p", false)]), &SkipCheck)
+        .deploy_with(Bundle::of(vec![process("p", false)]), &SkipCheck)
         .unwrap()
         .deployment
         .processes[0]
         .id;
     let new = engine
-        .deploy(Bundle::of(vec![process("p", true)]), &SkipCheck)
+        .deploy_with(Bundle::of(vec![process("p", true)]), &SkipCheck)
         .unwrap()
         .deployment
         .processes[0]
@@ -215,7 +217,7 @@ fn check_stored_versions_separately_and_mix_policies() {
         .with_policy(Property::Complete, Policy::Warn)
         .with_policy(Property::Live, Policy::Skip);
     let deployed = engine
-        .deploy(Bundle::of(vec![process("p", false)]), &mixed)
+        .deploy_with(Bundle::of(vec![process("p", false)]), &mixed)
         .unwrap();
     assert_eq!(
         deployed.reports[0].checked.report.verdict(Property::Live),
@@ -256,18 +258,18 @@ fn input_check_and_store_errors_remain_distinct() {
     let (engine, mut reader) = start(&scratch);
     let mut failing = Checker::default();
     assert!(matches!(
-        engine.deploy(Bundle::default(), &failing),
+        engine.deploy_with(Bundle::default(), &failing),
         Err(DeployError::Bundle(_))
     ));
     assert!(failing.calls.borrow().is_empty());
     failing.soundness.0 = Configuration::default().with_start_set("absent");
     assert!(
-        matches!(engine.deploy(Bundle::of(vec![process("p", true)]), &failing),
+        matches!(engine.deploy_with(Bundle::of(vec![process("p", true)]), &failing),
         Err(DeployError::Check { process, error: statur_check::CheckError::StartData(_) }) if process == "p")
     );
     assert!(reader.processes().unwrap().is_empty());
     let id = engine
-        .deploy(Bundle::of(vec![process("p", true)]), &SkipCheck)
+        .deploy_with(Bundle::of(vec![process("p", true)]), &SkipCheck)
         .unwrap()
         .deployment
         .processes[0]
@@ -309,7 +311,7 @@ fn store_failure_is_distinct_from_a_finding() {
     .unwrap();
     let checker = Checker::default();
     assert!(matches!(
-        engine.deploy(Bundle::of(vec![process("p", true)]), &checker),
+        engine.deploy_with(Bundle::of(vec![process("p", true)]), &checker),
         Err(DeployError::Store(StoreError::Stopped))
     ));
     assert_eq!(*checker.calls.borrow(), ["p"]);
@@ -343,7 +345,7 @@ fn experimental_findings_never_block() {
     let scratch = Scratch::new("model_check_experimental");
     let (engine, mut reader) = start(&scratch);
     let deployed = engine
-        .deploy(Bundle::of(vec![process("p", true)]), &Experimental)
+        .deploy_with(Bundle::of(vec![process("p", true)]), &Experimental)
         .unwrap();
     assert!(
         deployed.reports[0]
@@ -352,6 +354,27 @@ fn experimental_findings_never_block() {
             .properties
             .iter()
             .all(|p| p.verdict == Verdict::Unknown)
+    );
+    assert_eq!(reader.processes().unwrap().len(), 1);
+    engine.stop();
+}
+
+// SOUND-009, SOUND-010, SOUND-013: the engine's default entry point constructs the selected adapter with warn+quick,
+// accepts a flawed process and returns its findings. Explicit policies are covered through deploy_with above.
+#[test]
+fn the_engine_default_warns_with_the_quick_profile() {
+    let scratch = Scratch::new("model_check_default");
+    let (engine, mut reader) = start(&scratch);
+    let deployed = engine
+        .deploy::<Soundness>(Bundle::of(vec![process("p", false)]))
+        .unwrap();
+    let checked = &deployed.reports[0].checked;
+    assert_eq!(checked.report.configuration, Configuration::default());
+    assert_eq!(checked.report.configuration.budget(), 20_000);
+    assert!(checked.accepted);
+    assert_eq!(
+        checked.report.verdict(Property::Complete),
+        Verdict::Violated
     );
     assert_eq!(reader.processes().unwrap().len(), 1);
     engine.stop();

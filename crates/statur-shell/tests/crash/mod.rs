@@ -591,7 +591,7 @@ pub fn child(scenario: &Scenario) {
     // (DATA-007).
     if reader.processes().unwrap().is_empty() {
         engine
-            .deploy(bundle, &statur_shell::check::SkipCheck)
+            .deploy_with(bundle, &statur_shell::check::SkipCheck)
             .map(|checked| checked.deployment)
             .unwrap();
     }

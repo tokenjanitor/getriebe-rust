@@ -201,7 +201,8 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// Why a deployment was rejected; nothing was stored.
+/// Why a deployment did not return committed versions. A policy or input rejection stores nothing; after a store
+/// commit error the outcome may be unknown (STORE-005).
 #[derive(Debug)]
 pub enum DeployError<R = (), E = std::convert::Infallible> {
     /// Every process was checked; at least one report rejects its model. Nothing was stored.
@@ -401,13 +402,24 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 }
 
 impl<S> Engine<S> {
+    /// Deploys with the checker's default configuration: `warn` for every property and the `quick` profile
+    /// (SOUND-010). The embedding selects the checker type; the shell does not link an explorer. Use `deploy_with`
+    /// for another policy, budget or start-data assumption, or an explicit `SkipCheck` to opt out.
+    pub fn deploy<C: ModelCheck + Default>(&self, bundle: Bundle) -> DeployResult<C> {
+        self.deploy_with(bundle, &C::default())
+    }
+
     /// Deploys `bundle` atomically (TRANS-002, SOUND-010, SOUND-013). After validating the bundle and its leases,
     /// checks every process before the single store transaction. A rejected report rejects the whole bundle and
     /// returns all reports; a failed check returns its process and error. Neither stores anything. Accepted reports
     /// are returned with the deployment and are never persisted. An embedding that does not check passes `SkipCheck`.
     /// The embedding's usual checker defaults to `warn` with `quick`; its policy decides acceptance, including that
     /// unknown under `enforce` rejects and experimental findings never reject (SOUND-014).
-    pub fn deploy<C: ModelCheck>(&self, bundle: Bundle, checker: &C) -> DeployResult<C> {
+    pub fn deploy_with<C: ModelCheck + ?Sized>(
+        &self,
+        bundle: Bundle,
+        checker: &C,
+    ) -> DeployResult<C> {
         check_leases_for(&bundle, self.margin)?;
         bundle.validate().map_err(DeployError::Bundle)?;
         let mut reports = Vec::new();
@@ -441,7 +453,7 @@ impl<S> Engine<S> {
     /// Checks one stored process version (SOUND-013) without changing it or storing the report. `checker` may use
     /// another policy or profile than deployment did. The reading lock is released before the expensive check.
     /// For a check without a running engine, use [`crate::check::check_version`] on a store reader.
-    pub fn check<C: ModelCheck>(
+    pub fn check<C: ModelCheck + ?Sized>(
         &self,
         version: ProcessId,
         checker: &C,
