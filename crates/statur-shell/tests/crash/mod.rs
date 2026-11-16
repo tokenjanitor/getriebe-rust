@@ -188,6 +188,8 @@ pub struct World {
     halt: Option<usize>,
     busy: AtomicUsize,
     settling: Mutex<Vec<mpsc::Sender<()>>>,
+    /// The effects the receiver has taken a call of whose answer has not been committed yet.
+    answering: Mutex<BTreeSet<OutboxId>>,
 }
 
 impl World {
@@ -252,13 +254,19 @@ impl World {
         }
     }
 
-    /// Moves the time of the world, and `clock` with it, forward to `to`, unless a commit or a hand-over is under way;
-    /// then the caller tries again later. The move holds the log, so it never happens while a thread is halted: a
+    /// Moves the time of the world, and `clock` with it, forward to `to`, unless a commit or a hand-over is under way,
+    /// or an answer of the receiver has not been committed yet; then the caller tries again later. The engine looks
+    /// idle while a handler call is out, so without the last condition the time could move between the reply and the
+    /// commit of its result, and the next attempt of an effect whose lease the move lets expire would race the firing
+    /// that the result enables. The move holds the log, so it never happens while a thread is halted: a
     /// commit's changes are visible before its second crash point, and the time must not move at a kill there. The
     /// time is synced, and replaced in one rename, before the clock moves, so the next child starts no earlier.
     fn advance(&self, clock: &TestClock, to: Timestamp) {
         let mut log = self.log.lock().unwrap();
-        if clock.now() >= to || self.busy.load(Ordering::SeqCst) > 0 {
+        if clock.now() >= to
+            || self.busy.load(Ordering::SeqCst) > 0
+            || !self.answering.lock().unwrap().is_empty()
+        {
             return;
         }
         let next = self.dir.join("time.next");
@@ -286,10 +294,11 @@ struct Receiver {
 
 impl Receiver {
     /// Takes `call` for `handler`, once the engine has settled, with a crash point before it records the call and one
-    /// after. The time of the world does not move from the call to the reply.
+    /// after. The time of the world does not move from the call to the commit of its answer.
     fn receive(&self, handler: &str, call: &Call) -> Data {
         self.world.busy(|| {
             self.world.settle();
+            self.world.answering.lock().unwrap().insert(call.entry);
             self.record(handler, call)
         })
     }
@@ -419,7 +428,13 @@ impl Store for Gate {
 
     fn answer(&mut self, entry: OutboxId, answer: Answer) -> Result<Accepted, StoreError> {
         let label = answer_label(entry, &answer);
-        self.pass(label, |s| s.answer(entry, answer))
+        let world = Arc::clone(&self.world);
+        self.pass(label, |s| {
+            let accepted = s.answer(entry, answer);
+            // Inside the commit's crash points, so that the time cannot move between the commit and the removal.
+            world.answering.lock().unwrap().remove(&entry);
+            accepted
+        })
     }
 
     fn message(&mut self, id: InstanceId, message: &Message) -> Result<Accepted, StoreError> {
@@ -485,6 +500,7 @@ pub fn child(scenario: &Scenario) {
         halt: std::env::var(HALT).ok().map(|n| n.parse().unwrap()),
         busy: AtomicUsize::new(0),
         settling: Mutex::new(Vec::new()),
+        answering: Mutex::new(BTreeSet::new()),
     });
     world.line("start");
     let bundle = scenario.bundle();
