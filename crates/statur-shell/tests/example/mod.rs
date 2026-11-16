@@ -1,5 +1,6 @@
 //! An example process run on the engine over the embedded store, with fake handlers, a test clock and messages from
-//! outside: the helpers of the tests that run the example files under `examples/` (`intro.rs`, `timeout_cancel.rs`).
+//! outside: the helpers of the tests that run the example files under `examples/` (`intro.rs`, `timeout_cancel.rs`,
+//! `multi_approval.rs`).
 //! A test binary that includes this module also includes `common`.
 
 // Every test binary includes this module and uses a different part of it.
@@ -224,6 +225,12 @@ impl Example {
     /// `wait_idle` returns; if none of them changed an effect and only the held attempts are with their handlers,
     /// nothing is under way.
     pub fn settle(&mut self, held: &[(&Fake, usize)]) {
+        self.settle_holding(held, held.len());
+    }
+
+    /// Like [`Example::settle`], but with `busy` attempts held with their handlers in all: a hanging fake may hold
+    /// several, one per entry, such as the copies of a multi-instance task.
+    pub fn settle_holding(&mut self, held: &[(&Fake, usize)], busy: usize) {
         for (fake, calls) in held {
             let got = fake.wait_calls(*calls, PATIENCE).len();
             assert_eq!(
@@ -232,7 +239,7 @@ impl Example {
                 self.told
             );
         }
-        let held = held.len();
+        let held = busy;
         let deadline = Instant::now() + PATIENCE;
         loop {
             self.engine.wait_idle().unwrap();

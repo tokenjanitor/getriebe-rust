@@ -1,4 +1,5 @@
-//! The crash harness of the main examples (`crash_recovery.rs`, `timeout_cancel_crash.rs`): one order of an example
+//! The crash harness of the main examples (`crash_recovery.rs`, `timeout_cancel_crash.rs`,
+//! `multi_approval_crash.rs`): one order of an example
 //! process, killed at every crash point of its run and recovered, ends as without the crash. A test binary that
 //! includes this module also includes `common`, and has an ignored child test that calls [`child`].
 //!
@@ -10,9 +11,9 @@
 //! only when nothing else can happen, once the engine is idle: past the expiry of a lease written before a crash, so
 //! that the next attempt is handed out, and to the next event of the example once it waits for one; never while a
 //! commit or a hand-over is between its two crash points. The receiver takes a call only when the engine has nothing
-//! else under way ([`World::settle`]), and the store thread commits one write at a time, without group commit. All
-//! three keep parallel branches and the effect worker from racing each other, so that a run passes its crash points in
-//! the same order every time.
+//! else under way ([`World::settle`]), the effect worker hands out one attempt at a time, and the store thread commits
+//! one write at a time, without group commit. All four keep parallel branches and the effect worker from racing each
+//! other, so that a run passes its crash points in the same order every time.
 //!
 //! **The crash points.** A crash point is a place in the run where the durable state can stand when the process
 //! dies: before and after every commit of the store (the deployment of the process, a creation, a firing, a lease, an
@@ -27,8 +28,9 @@
 //! point and a new child recovers and finishes the order; for a double crash, the recovering child is killed too, at a
 //! crash point of its own run, and a third child finishes. After each run the store holds the same instance as the
 //! reference (marking, instance data, version, completion), the same journal and the same outbox entries, except for
-//! the times and attempts that a crash shifts; every effect has reached the receiver, under its effect id, and the
-//! receiver has carried out each effect exactly once. The enumeration is complete because every commit passes through
+//! the times and attempts that a crash shifts, and, where effects are open at the same time, the order in which they
+//! answer ([`Scenario::parallel`]); every effect has reached the receiver, under its effect id, and the receiver has
+//! carried out each effect exactly once. The enumeration is complete because every commit passes through
 //! the store of the child ([`Gate`]), the deployment too, and every hand-over through the receiver (only the schema is
 //! created before, when the first child opens the store, before any process exists); it is stable because every
 //! killed run passes the same crash points as the run it repeats up to the kill.
@@ -38,11 +40,11 @@
 
 use crate::common::Scratch;
 use statur_compiler::{Source, compile};
-use statur_core::net::Timestamp;
-use statur_shell::effects::Call;
+use statur_core::net::{Binding, Timestamp};
+use statur_shell::effects::{self, Call};
 use statur_shell::engine::{Config, Embedding, Engine, Start};
 use statur_shell::handler::{Behaviour, Fake, Handlers};
-use statur_shell::machine::Notice;
+use statur_shell::machine::{self, Notice};
 use statur_shell::{Clock, TestClock};
 use statur_store::deploy::{InboxKind, Process};
 use statur_store::driver;
@@ -86,6 +88,12 @@ pub struct Scenario {
     /// than those of the reference and at most `max_shift` later.
     pub shifted: &'static [&'static str],
     pub max_shift: Timestamp,
+    /// Whether effects of the order are open at the same time, such as the copies of a multi-instance task. A crash
+    /// after the lease of one of them keeps it until the lease has expired, and another answers first; the firings
+    /// that follow the answers come in another order, with other token ids. The journal is then compared with the
+    /// reference as a multiset of its records, with the token ids of the bindings taken out; `driver::check` still
+    /// replays it as it is.
+    pub parallel: bool,
     /// The name of the ignored child test of the binary, which calls [`child`].
     pub child: &'static str,
 }
@@ -530,13 +538,24 @@ pub fn child(scenario: &Scenario) {
     // takes the first; the crash points would then differ between runs. A kill with group commit leaves the state
     // before or after a group, one of the states tested here; that a group is all or nothing is the business of the
     // store's crash tests (`crates/statur-store/tests/crash.rs`).
+    //
+    // The effect worker hands out one attempt at a time. With more handler threads, the parallel attempts of several
+    // effects (the copies of a multi-instance task) would all wait in `World::settle` and go on together, and the
+    // receiver would record them in an order that differs between runs; with one, the next lease waits until the
+    // receiver has answered the last attempt, and the entries take their turn in the order the effect worker keeps.
     let config = Config {
+        machine: machine::Config {
+            effects: effects::Config {
+                handlers: 1,
+                ..effects::Config::default()
+            },
+            ..machine::Config::default()
+        },
         scan_interval: None,
         store: store_thread::Config {
             group_commit: false,
             ..store_thread::Config::default()
         },
-        ..Config::default()
     };
     let gate = Gate {
         inner: store,
@@ -693,7 +712,8 @@ impl Drop for Reaped {
 pub struct End {
     /// The order: its marking, data, version and completion.
     pub order: Instance,
-    /// Its journal, with the time of every effect token, and of every token of a shifted timer place, set to 0.
+    /// Its journal, with the time of every effect token, and of every token of a shifted timer place, set to 0; for a
+    /// scenario with parallel effects sorted, with the token ids of the bindings set to 0.
     pub journal: Vec<Record>,
     /// Its outbox, with the attempt and lease expiry of every effect set to 0 and none, and the deadline of every timer
     /// of a shifted place set to 0.
@@ -733,14 +753,20 @@ fn seen(dir: &Path) -> Seen {
 /// Reads the end state of the run in `dir` and checks what holds for every run: the order is complete, its journal
 /// replays to its marking and data (FIRE-004, DATA-004), every outbox entry is closed, and every effect reached the
 /// receiver, under its effect id, within its attempt limit, and was carried out exactly once (FIRE-006, FIRE-007).
-/// Returns it with the deadlines of the timers of shifted places, in the order of the outbox.
-fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> (End, Vec<Timestamp>) {
+/// Returns it with the deadlines of the timers of shifted places, in the order of the outbox. With `parallel`, the
+/// journal is sorted and the token ids of its bindings are 0 (see [`Scenario::parallel`]).
+fn end(
+    dir: &Path,
+    profile: Profile,
+    shifting: &BTreeSet<usize>,
+    parallel: bool,
+) -> (End, Vec<Timestamp>) {
     let mut store = SqliteStore::open(&dir.join("statur.db"), profile).unwrap();
     assert_eq!(store.instances().unwrap(), vec![ORDER]);
     driver::check(&mut store, ORDER).unwrap();
     let order = store.load(ORDER).unwrap();
     assert!(order.completed, "{order:?}");
-    let journal = store
+    let mut journal: Vec<Record> = store
         .journal(ORDER)
         .unwrap()
         .into_iter()
@@ -756,9 +782,27 @@ fn end(dir: &Path, profile: Profile, shifting: &BTreeSet<usize>) -> (End, Vec<Ti
                 answers,
                 values,
             },
+            Record::Fire {
+                transition,
+                binding,
+                writes,
+            } if parallel => Record::Fire {
+                transition,
+                binding: Binding {
+                    consumed: binding
+                        .consumed
+                        .iter()
+                        .map(|ids| vec![0; ids.len()])
+                        .collect(),
+                },
+                writes,
+            },
             r => r,
         })
         .collect();
+    if parallel {
+        journal.sort_by_cached_key(|r| format!("{r:?}"));
+    }
     let seen = seen(dir);
     let mut effects = BTreeSet::new();
     let mut deadlines = Vec::new();
@@ -823,6 +867,8 @@ pub struct Runs {
     max_shift: Timestamp,
     /// The places whose token times a crash may shift.
     shifting: BTreeSet<usize>,
+    /// Whether the journals are compared as multisets ([`Scenario::parallel`]).
+    parallel: bool,
     pub runs: usize,
     pub children: usize,
 }
@@ -836,7 +882,7 @@ impl Runs {
         let log = scratch.path().join("reference.log");
         let shifting = shifting_places(&scenario.compiled(), scenario.shifted);
         let run = run_child(scenario.child, &dir, &log, None, name);
-        let (reference, deadlines) = end(&dir, profile(name), &shifting);
+        let (reference, deadlines) = end(&dir, profile(name), &shifting, scenario.parallel);
         Runs {
             scratch,
             child: scenario.child,
@@ -846,6 +892,7 @@ impl Runs {
             deadlines,
             max_shift: scenario.max_shift,
             shifting,
+            parallel: scenario.parallel,
             runs: 1,
             children: 1,
         }
@@ -883,7 +930,7 @@ impl Runs {
     fn recover(&mut self, dir: &Path, log: &Path, what: &str) -> Vec<String> {
         let run = self.child(dir, log, None);
         assert!(!run.killed);
-        let (end, deadlines) = end(dir, profile(self.profile), &self.shifting);
+        let (end, deadlines) = end(dir, profile(self.profile), &self.shifting, self.parallel);
         assert_eq!(
             end, self.reference,
             "the end after {what} differs from the reference"

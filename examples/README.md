@@ -6,14 +6,14 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
-them. The introductory examples (approval, parallel work, waiting) and the first two main examples are compiled from
-their files and run on the engine; the third and the fourth main examples pass the checks but have no tests on the
-engine yet. The only files the compiler does not translate yet are the collaboration of an order and its payment in
+them. The introductory examples (approval, parallel work, waiting) and the first three main examples are compiled from
+their files and run on the engine; the fourth main example passes the checks but has no tests on the engine yet. The
+only files the compiler does not translate yet are the collaboration of an order and its payment in
 `intro/`, which needs messages between instances and has two files, `ordering.statur` and `payment.statur`.
 
 Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
-setting. The first two are here; the third and the fourth are drafted.
+setting. The first three are here; the fourth is drafted.
 
 ## Introductory examples
 
@@ -62,7 +62,7 @@ Each main example makes a claim that a test checks.
 |---|---|---|---|
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
 | [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment, whichever is open, are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives after the cancel is taken by nothing and rejected once the order is complete. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. Wherever the process crashes around the cancel, the order ends as without the crash. The model check finds the model sound. | [timeout_cancel.rs](../crates/statur-shell/tests/timeout_cancel.rs), [timeout_cancel_crash.rs](../crates/statur-shell/tests/timeout_cancel_crash.rs), [cancel.rs](../crates/statur-check/tests/cancel.rs) | tested |
-| [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. The model check finds the model sound. | - | draft |
+| [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough, whichever two come first: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. Wherever the process crashes around the join, the order ends as without the crash. The model check finds the model sound, for orders whose start data set the number of reviewers. | [multi_approval.rs](../crates/statur-shell/tests/multi_approval.rs), [multi_approval_crash.rs](../crates/statur-shell/tests/multi_approval_crash.rs), [joins.rs](../crates/statur-check/tests/joins.rs) | tested |
 | [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
 
 **Crash and recovery.** A parallel split requests a payment (an effect) in one branch and starts a payment deadline
@@ -81,8 +81,8 @@ reached the receiver under its effect id, and the receiver has carried out each 
 are complete because every commit of the engine and every hand-over passes through the hooks that count them (only the
 schema is created before, when the store is first opened), and stable because every killed run passes the same crash
 points as the run it repeats up to the kill. For that, the receiver takes a call and the time moves only when the
-engine has nothing else under way, and the test runs the store thread without group commit (by default it commits
-several writes together). Otherwise the two branches of the order would race each other: the lease of the payment and
+engine has nothing else under way, the engine hands out one attempt at a time, and the test runs the store thread
+without group commit (by default it commits several writes together). Otherwise the two branches of the order would race each other: the lease of the payment and
 the firing that starts the deadline would land in one transaction or in two, and the hand-over or the next attempt of
 the payment would race that firing. With group commit a kill leaves the state before or after a group, which is one of
 the states tested here; that a group is all or nothing is tested with the store. The gates run a short selection on
@@ -143,9 +143,31 @@ tokens (TRANS-031), and the order completes after the last review. The lower bou
 waits for two approvals must get two (`E-JOIN-WAIT`, LANG-020). The model has no reviewer who rejects: a copy that ends
 arrives at the join whatever its review says, so a rejection would count as an approval, and a rejection that waits
 instead never lets the order complete, which is a case of the catalogue of the model check and not part of this example.
-The test, to come with the compiler, runs the engine with fake handlers through every order of arrival of three
-reviewers, with two to five reviewers and with crash points around the join, and the model check must find the model
-sound.
+
+The tests compile the file and run the order on the engine over the SQLite store, with fake handlers
+([multi_approval.rs](../crates/statur-shell/tests/multi_approval.rs)). The fake reviewers hold their reviews, and the
+test lets them approve one at a time. With three reviewers, in each of the six orders of arrival, the first approval
+releases nothing; the second fires the join, and the release goes out while the third review is still with its
+reviewer, its copy busy and one `late` token waiting for it; the third approval takes that token and the order
+completes, with no token and no open entry left. Each reviewer gets the total and its own index, under the names of the
+model (`index`, not `review.2.index`), and each answer lands under the name of its copy. The same runs for two to five
+reviewers, with the approvals in rising and in falling order, show that the copies above the number of reviewers are
+skipped and get no call, that their empty tokens take the `late` tokens the join leaves for them, and that with two
+reviewers the order completes with the second approval. A range of `reviewers` from 0 or 1 is rejected with
+`E-JOIN-WAIT`. The crash test ([multi_approval_crash.rs](../crates/statur-shell/tests/multi_approval_crash.rs)) uses the
+harness of the first main example on an order with three reviewers: it passes 60 crash points (26 commits: the
+deployment, the creation, 16 firings, four leases and four results; and four hand-overs). The harness hands out one
+attempt at a time, so the receiver approves the reviews in the order of their entries, and the release goes out after
+the third. A crash after the lease of a review keeps that review until its lease has expired, and another effect may
+answer first; the journal then holds the same records in another order, which the comparison with the reference allows,
+and replays through the reference stepper as it is. The gates run a crash right before and right after the commit of
+the join, one right after the late arrival took the last `late` token, and a second crash in the hand-over of the third
+review after the first crash at the join, on the dev profile (`an_approved_order_ends_as_without_a_crash`); the long run,
+every crash point and, from the result of the second review on, every pair, is
+`cargo test -p statur-shell --test multi_approval_crash -- --ignored`. The model check finds the model sound
+(`main_example_3_is_sound` in [joins.rs](../crates/statur-check/tests/joins.rs)) under the assumption, stated in its
+configuration, that the start data set `reviewers`; an order started without it would hang at the copies above the
+lower bound, and nothing in the engine refuses such a start yet.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one
@@ -167,7 +189,8 @@ reports diagrams that are out of date ([docs/ci.md](../docs/ci.md)).
 
 They are Mermaid flowcharts of the process graph and follow BPMN where Mermaid has a fitting form: a task is a
 rounded box with its kind in parentheses, a call activity a box with double sides, a gateway a diamond with the
-marker `×` (`xor`), `+` (`and`) or `○` (`or`), an event-based gateway a hexagon. A start event is a circle, an end
+marker `×` (`xor`), `+` (`and`) or `○` (`or`), an event-based gateway a hexagon. A multi-instance node carries the
+BPMN marker after its label, `|||` for parallel and `≡` for sequential copies; a partial join shows its `wait`. A start event is a circle, an end
 event a circle with a thick border, an intermediate event a double circle; an event shows its trigger, in parentheses
 after the label if it has one.
 A sub-process is a frame around its block. A boundary event is an intermediate event joined to its host by a dotted
@@ -389,5 +412,27 @@ flowchart LR
     n_abandon --> n_dropped
     classDef end_event stroke-width:4px
     class n_pe,n_shipped,n_dropped end_event
+```
+<!-- end diagram -->
+
+### Multi-approval
+
+[main/multi-approval.statur](main/multi-approval.statur): the review is a multi-instance user task with one copy per
+reviewer; the partial join lets the order go on after two approvals.
+
+<!-- diagram: main/multi-approval.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Large order placed"))
+    n_review("Review order ||| (user)")
+    n_quorum{"#43; 2 approvals (wait 2)"}
+    n_release("Release order (service)")
+    n_released(("Order released"))
+    n_placed --> n_review
+    n_review --> n_quorum
+    n_quorum --> n_release
+    n_release --> n_released
+    classDef end_event stroke-width:4px
+    class n_released end_event
 ```
 <!-- end diagram -->
