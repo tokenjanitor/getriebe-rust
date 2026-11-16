@@ -57,8 +57,8 @@ trap 'rm -rf "$raw"' EXIT
 # Drops the empty state that ends a scenario whose last step must fail (`.fail()`), the stuttering at the end of a
 # run (the action `quiescent` repeats a final state), the metadata of the tool (it carries the time of the run) and
 # the whitespace. Adds to the metadata the constants of the module the trace comes from that the driver of the tests
-# needs for its net (`constants`): the instances that may request effects and the budgets of effects, timers and
-# catches.
+# needs for its net (`constants`): the instances that may request effects, the budgets of effects, timers and
+# catches, the places that firings may withdraw, the message names, and the attempts and the lease of an effect.
 tidy() {
   python3 - "$1" "$2" <<'EOF'
 import json, re, sys
@@ -74,10 +74,19 @@ while len(states) > 1 and states[-1] == states[-2]:
 module = t["vars"][0].split("::")[0]
 blocks = {}
 for f in ["checks.qnt", "scenarios.qnt", "mutants.qnt"]:
-    blocks.update(re.findall(r'module (\w+) \{\n  import protocol\((.*?)\)\.\* from', open(f).read(), re.S))
-consts = dict(re.findall(r'(\w+) = (.*?),?\n', blocks[module]))
-constants = {k: int(consts[k]) for k in ["MAX_EFFECTS", "MAX_TIMERS", "MAX_CATCHES"]}
-constants["EFFECT_INSTANCES"] = re.findall(r'"(\w+)"', consts["EFFECT_INSTANCES"])
+    for name, block in re.findall(r'module (\w+) \{\n  import protocol\((.*?)\)\.\* from', open(f).read(), re.S):
+        assert name not in blocks, f"module {name} twice"
+        blocks[name] = block
+# One constant per line, `NAME = value,`: an integer or a set of strings.
+consts = dict(re.findall(r'^ *(\w+) = (.*?),?$', blocks[module], re.M))
+def number(k):
+    assert re.fullmatch(r'\d+', consts[k]), f"{module}: {k} = {consts[k]}"
+    return int(consts[k])
+def names(k):
+    assert re.fullmatch(r'Set\(("\w+"(, "\w+")*)?\)', consts[k]), f"{module}: {k} = {consts[k]}"
+    return re.findall(r'"(\w+)"', consts[k])
+constants = {k: number(k) for k in ["MAX_EFFECTS", "MAX_TIMERS", "MAX_CATCHES", "MAX_ATTEMPTS", "LEASE"]}
+constants.update({k: names(k) for k in ["EFFECT_INSTANCES", "WITHDRAW_PLACES", "MESSAGE_NAMES"]})
 t["#meta"] = {"format": "ITF", "source": t["#meta"].get("source", ""), "constants": constants}
 json.dump(t, open(dst, "w"), separators=(",", ":"), sort_keys=True)
 EOF
@@ -111,14 +120,14 @@ done
 echo "$SIM_TRACES runs"
 
 echo "== mutants"
-# The mutants run MUTANT_JOBS at a time, each writing its counterexample to a file of its own; they are read in the
-# order of mutations.txt.
+# The mutants that have a module for `shell` (gen-mutants.py) and must violate an invariant run MUTANT_JOBS at a
+# time, each writing its counterexample to a file of its own; they are read in the order of mutations.txt.
 MUTANT_JOBS=${MUTANT_JOBS:-4}
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$raw"' EXIT
 shell_mutants() {
   grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$' \
     | while read -r name expected config; do
-        [[ "$config" =~ ^(effects|withdraw|gateway)$ && "$expected" != terminal ]] && echo "$name $expected"
+        [[ "$expected" != terminal ]] && grep -q "^module shell_$name {" mutants.qnt && echo "$name $expected"
       done
 }
 while read -r name expected; do

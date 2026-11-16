@@ -67,7 +67,7 @@ use std::sync::Arc;
 
 /// The length of a tick of the model's clock, in milliseconds.
 pub const TICK: Timestamp = 1000;
-/// The model's `LEASE` and `MAX_ATTEMPTS`, the same in every configuration and in the scenarios.
+/// The model's `LEASE` and `MAX_ATTEMPTS` of an effect; a trace with effects must have them (`Driver::replay`).
 pub const LEASE_TICKS: u64 = 1;
 pub const MAX_ATTEMPTS: Attempt = 2;
 
@@ -96,12 +96,15 @@ const TAKE_TIMER: usize = 4;
 const AWAIT: usize = 5;
 
 /// The budgets of an instance in the model: how many effects it may request (`MAX_EFFECTS` if it is one of
-/// `EFFECT_INSTANCES`, else none), timers it may set (`MAX_TIMERS`) and catches it may begin (`MAX_CATCHES`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `EFFECT_INSTANCES`, else none), timers it may set (`MAX_TIMERS`) and catches it may begin (`MAX_CATCHES` if there is
+/// a message name, else none), and whether firings may withdraw the results and the timers (`WITHDRAW_PLACES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Budgets {
     pub effects: usize,
     pub timers: usize,
     pub catches: usize,
+    pub withdraw_results: bool,
+    pub withdraw_timers: bool,
 }
 
 /// What a transition of the abstract net stands for: the kind of the model's firing, its place (the place of a
@@ -125,7 +128,7 @@ struct Fires {
 /// - `REQUEST`, `SET_TIMER`, `AWAIT`: from the budget to under way, with the request of an effect or a timer;
 /// - `TAKE_RESULT`, `TAKE_FAILURE`, `TAKE_TIMER`: a token of the inbox place and one under way to done (the model's
 ///   consumption);
-/// - one withdraw per place and number `j` of requests under way: `j` tokens from `E1` (or `T1`) to `ED` (or `TD`),
+/// - one withdraw per place that firings may withdraw and number `j` of requests under way: `j` tokens from `E1` (or `T1`) to `ED` (or `TD`),
 ///   with a reset of `RES` and `FAIL` (or `TIM`); the driver takes the one for all that are under way, as the model's
 ///   withdraw takes back the place and every open entry that answers into it (NET-010, FIRE-012);
 /// - one catch per message place: a token of the place and one of `C1` to `CD`;
@@ -219,7 +222,7 @@ impl Shape {
             vec![],
         );
         add("await", "", 0, &[(C0, 1)], &[(C1, 1)], vec![], vec![]);
-        for j in 1..=budgets.effects {
+        for j in (1..=budgets.effects).filter(|_| budgets.withdraw_results) {
             add(
                 "withdraw",
                 "results",
@@ -230,7 +233,7 @@ impl Shape {
                 vec![RES, FAIL],
             );
         }
-        for j in 1..=budgets.timers {
+        for j in (1..=budgets.timers).filter(|_| budgets.withdraw_timers) {
             add(
                 "withdraw",
                 "timers",
@@ -887,6 +890,8 @@ impl<S: Store> Driver<S> {
                     effects: 0,
                     timers: 0,
                     catches: 0,
+                    withdraw_results: false,
+                    withdraw_timers: false,
                 },
                 &[],
                 1,
@@ -935,51 +940,65 @@ impl<S: Store> Driver<S> {
         );
         // The budgets and the message places of the instances, the same for all.
         let constants = trace.meta.get("constants");
-        let effect_instances: BTreeSet<&str> = constants
-            .get("EFFECT_INSTANCES")
-            .items()
-            .iter()
-            .map(Value::str)
-            .collect();
-        let budgets: BTreeSet<_> = first
+        let list = |k: &str| -> BTreeSet<String> {
+            constants
+                .get(k)
+                .items()
+                .iter()
+                .map(|v| v.str().to_string())
+                .collect()
+        };
+        let number = |k: &str| constants.get(k).int() as usize;
+        let (effect_instances, withdraw, names) = (
+            list("EFFECT_INSTANCES"),
+            list("WITHDRAW_PLACES"),
+            list("MESSAGE_NAMES"),
+        );
+        let budgets: BTreeSet<Budgets> = first
             .get("db")
             .get("store")
             .pairs()
             .iter()
-            .map(|(name, inst)| {
-                let budget = |k: &str| constants.get(k).int() as usize;
-                let names: Vec<String> = inst
-                    .get("m")
-                    .get("inbox")
-                    .pairs()
-                    .iter()
-                    .map(|(p, _)| p.str().to_string())
-                    .filter(|p| !["results", "messages", "timers"].contains(&p.as_str()))
-                    .collect();
-                let effects = if effect_instances.contains(name.str()) {
-                    budget("MAX_EFFECTS")
+            .map(|(name, _)| Budgets {
+                effects: if effect_instances.contains(name.str()) {
+                    number("MAX_EFFECTS")
                 } else {
                     0
-                };
-                let budgets = Budgets {
-                    effects,
-                    timers: budget("MAX_TIMERS"),
-                    catches: budget("MAX_CATCHES"),
-                };
-                (budgets.effects, budgets.timers, budgets.catches, names)
+                },
+                timers: number("MAX_TIMERS"),
+                catches: if names.is_empty() {
+                    0
+                } else {
+                    number("MAX_CATCHES")
+                },
+                withdraw_results: withdraw.contains("results"),
+                withdraw_timers: withdraw.contains("timers"),
             })
             .collect();
         assert!(
             budgets.len() == 1,
             "one net serves instances of the same budgets: {budgets:?}"
         );
-        let (effects, timers, catches, mut names) = budgets.into_iter().next().unwrap();
-        names.sort();
-        let budgets = Budgets {
-            effects,
-            timers,
-            catches,
-        };
+        let budgets = budgets.into_iter().next().unwrap();
+        if budgets.effects > 0 {
+            assert_eq!(
+                (number("MAX_ATTEMPTS"), number("LEASE")),
+                (MAX_ATTEMPTS as usize, LEASE_TICKS as usize),
+                "the description has the model's attempts and lease"
+            );
+        }
+        for (_, inst) in first.get("db").get("store").pairs() {
+            let places: BTreeSet<String> = inst
+                .get("m")
+                .get("inbox")
+                .pairs()
+                .iter()
+                .map(|(p, _)| p.str().to_string())
+                .filter(|p| !["results", "messages", "timers"].contains(&p.as_str()))
+                .collect();
+            assert_eq!(places, names, "the message places are the message names");
+        }
+        let names: Vec<String> = names.into_iter().collect();
         self.shape = Shape::new(budgets, &names, deadlines.first().map_or(1, |&d| d as u64));
         // The net of the run, as a process version of its own, with its message places.
         let mut process = Process::from_net(
@@ -1133,6 +1152,13 @@ impl<S: Store> Driver<S> {
                     entry,
                     ..
                 })) => Some(("a lease", *entry)),
+                Command::Outbox(outbox::Command::Effects(effects::Command::Fail {
+                    entry, ..
+                })) => Some(("a failure token", *entry)),
+                Command::Outbox(outbox::Command::Effects(effects::Command::Result {
+                    entry,
+                    ..
+                })) => Some(("a result", *entry)),
                 Command::Outbox(outbox::Command::Effects(effects::Command::HandOut(call))) => {
                     Some(("a hand-out", call.entry))
                 }
@@ -1212,14 +1238,19 @@ impl<S: Store> Driver<S> {
                 _ => None,
             })
             .collect();
+        if self.store().stopped() {
+            return Ok(());
+        }
         for entry in asked {
-            let open = self
+            let entries = self
                 .store()
                 .outbox(entry.instance)
-                .unwrap_or_default()
+                .map_err(|e| self.mismatch(step, format!("the store cannot be read: {e}")))?;
+            // Only a withdrawn timer: a request for an entry closed otherwise is left to the check of early answers.
+            let withdrawn = entries
                 .iter()
-                .any(|e| e.id == entry && e.state == EntryState::Open);
-            if open {
+                .any(|e| e.id == entry && e.state == EntryState::Closed(Outcome::Withdrawn));
+            if !withdrawn {
                 continue;
             }
             self.take_pending(|c| matches!(c, Command::Outbox(outbox::Command::Timers(timers::Command::Answer(e))) if *e == entry));
@@ -1662,8 +1693,9 @@ impl<S: Store> Driver<S> {
                         return Err(self.mismatch(step, format!("the message is rejected: {r:?}")));
                     }
                 };
-                // The model's answer is the one the step adds; a sender that sends again may get an answer it got
-                // before, which adds nothing.
+                // The model's answer is the one the step adds; a sender that sends again may get the answer it got
+                // before, which adds nothing. With at most two sends of a message (MAX_SENDS) there is one such
+                // answer.
                 let answers = |state: &Value| -> BTreeSet<String> {
                     state
                         .get("ghost")
@@ -1679,7 +1711,7 @@ impl<S: Store> Driver<S> {
                 let added: Vec<&String> = after.difference(&before).collect();
                 let fits = match added.as_slice() {
                     [a] => a.as_str() == outcome,
-                    [] => after.contains(outcome),
+                    [] => before.len() == 1 && before.contains(outcome),
                     _ => false,
                 };
                 if !fits {
@@ -2064,6 +2096,21 @@ impl<S: Store> Driver<S> {
                 ),
             ));
         }
+        // FIRE-012: once the machine has seen the withdraw, neither the effect worker nor the timer service holds the
+        // entry.
+        let outbox = self.machine.outbox();
+        let held: Vec<OutboxId> = self
+            .seen_closed
+            .iter()
+            .copied()
+            .filter(|e| outbox.effects.open().any(|(id, _)| id == e) || outbox.timers.holds(*e))
+            .collect();
+        if !held.is_empty() {
+            return Err(self.mismatch(
+                step,
+                format!("the shell still holds the withdrawn entries {held:?} after it has seen their closing"),
+            ));
+        }
         if halted || stopped {
             return Ok(());
         }
@@ -2167,6 +2214,7 @@ impl<S: Store> Driver<S> {
                 .effects
                 .open()
                 .map(|(id, _)| *id)
+                .filter(|id| !self.seen_closed.contains(id))
                 .collect();
             let withdrawn = held.into_iter().any(|e| {
                 let id = self.model_entry(e);

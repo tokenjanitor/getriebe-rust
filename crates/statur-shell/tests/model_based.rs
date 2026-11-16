@@ -125,7 +125,6 @@ fn the_traces_cover_every_kind_of_step() {
             stats.add(&s);
         }
     }
-    eprintln!("steps: {:?}", stats.steps);
     for kind in [
         "begin",
         "clearHint",

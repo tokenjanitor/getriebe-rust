@@ -1706,6 +1706,31 @@ module cancel_accept_withdrawn_result {
   ).* from "./protocol"
 }
 
+module shell_accept_withdrawn_result {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
+    BUGS = Set("accept_withdrawn_result")
+  ).* from "./protocol"
+}
+
 module cancel_lease_after_withdraw {
   import protocol(
     INSTANCES = Set("a"),
@@ -1731,6 +1756,31 @@ module cancel_lease_after_withdraw {
   ).* from "./protocol"
 }
 
+module shell_lease_after_withdraw {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
+    BUGS = Set("lease_after_withdraw")
+  ).* from "./protocol"
+}
+
 module cancel_keep_handouts_after_close {
   import protocol(
     INSTANCES = Set("a"),
@@ -1752,6 +1802,31 @@ module cancel_keep_handouts_after_close {
     EXTERNAL = Set(),
     MAX_SENDS = 0,
     MAX_CATCHES = 0,
+    BUGS = Set("keep_handouts_after_close")
+  ).* from "./protocol"
+}
+
+module shell_keep_handouts_after_close {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 2,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("results", "timers"),
+    CANCEL_PLACES = Set(),
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
     BUGS = Set("keep_handouts_after_close")
   ).* from "./protocol"
 }
