@@ -404,7 +404,8 @@ driver in `model_based/driver.rs`), so that the Rust code is held to the protoco
    before the model allows. Once the machine has seen that a firing withdrew an entry, the shell must ask for no timer
    token, lease or hand-out of it (FIRE-012, CONC-010); after the last step the clock passes every deadline and lease
    to check that too. A timer token that the timer service asked for before it saw the withdraw is refused by the
-   store, a step the model does not have.
+   store, a step the model does not have. A run that ends after a store error is compared once more on the store
+   opened again, since the stopped store cannot be read.
 4. Every scenario and every simulated run must replay without a difference. Every counterexample of a mutant must part
    from the shell, which does not have the defect, at a step the shell takes differently (the test prints where). This
    check is weaker than the replays: a run may part from the shell for another reason before its defect shows, so a

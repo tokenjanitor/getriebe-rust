@@ -1044,8 +1044,36 @@ impl<S: Store> Driver<S> {
             self.refuse_closed_timers(&step)?;
             self.check(next, &step)?;
         }
-        self.sweep(trace.states.len() - 1)?;
+        let last = trace.states.len() - 1;
+        self.after_store_error(&trace.states[last], last)?;
+        self.sweep(last)?;
         Ok(stats)
+    }
+
+    /// A run that ends after a store error leaves the store stopped, and the steps since the error have not compared
+    /// the durable state. It is compared here, on the store opened again as a restart would find it: the model keeps
+    /// what the failed commit made durable (STORE-005).
+    fn after_store_error(&mut self, state: &Value, last: usize) -> Result<(), Divergence> {
+        if !self.store().stopped() {
+            return Ok(());
+        }
+        let store = self.store.take().expect("the store").into_inner();
+        self.store = Some(Faulty::new((self.reopen)(store)));
+        let model = model_durable(state);
+        let mismatch = |why: String| Divergence::Mismatch {
+            step: last,
+            action: "the store is opened again after the store error".to_string(),
+            why,
+        };
+        let real = self
+            .durable()
+            .map_err(|e| mismatch(format!("the store cannot be read: {e}")))?;
+        if model != real {
+            return Err(mismatch(format!(
+                "durable state differs\nmodel: {model:#?}\nshell: {real:#?}"
+            )));
+        }
+        Ok(())
     }
 
     /// After the last step the clock passes every deadline and lease: the shell must not ask for a timer token, a lease

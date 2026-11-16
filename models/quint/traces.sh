@@ -111,19 +111,34 @@ done
 echo "$SIM_TRACES runs"
 
 echo "== mutants"
+# The mutants run MUTANT_JOBS at a time, each writing its counterexample to a file of its own; they are read in the
+# order of mutations.txt.
+MUTANT_JOBS=${MUTANT_JOBS:-4}
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$raw"' EXIT
+shell_mutants() {
+  grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$' \
+    | while read -r name expected config; do
+        [[ "$config" =~ ^(effects|withdraw|gateway)$ && "$expected" != terminal ]] && echo "$name $expected"
+      done
+}
+while read -r name expected; do
+  while (( $(jobs -rp | wc -l) >= MUTANT_JOBS )); do sleep 0.2; done
+  ("${QUINT[@]}" run mutants.qnt --main="shell_$name" --invariant="$expected" --max-steps="$SIM_STEPS" \
+      --max-samples=5000 --seed="$seed" --out-itf="$raw/mutant_$name.itf.json" >/dev/null 2>&1 \
+    && touch "$raw/mutant_$name.none" || true) &
+done < <(shell_mutants)
+wait
 n=0
-while read -r name expected config; do
-  [[ "$config" =~ ^(effects|withdraw|gateway)$ && "$expected" != terminal ]] || continue
-  if "${QUINT[@]}" run mutants.qnt --main="shell_$name" --invariant="$expected" --max-steps="$SIM_STEPS" \
-      --max-samples=5000 --seed="$seed" --out-itf="$raw/mutant.itf.json" >/dev/null 2>&1; then
+while read -r name expected; do
+  if [[ -f "$raw/mutant_$name.none" ]]; then
     echo "skip $name (no violation of $expected found)"
     continue
   fi
-  [[ -f "$raw/mutant.itf.json" ]] || fail "no counterexample of $name"
-  tidy "$raw/mutant.itf.json" "$out/mutants/$name.itf.json"
-  rm -f "$raw/mutant.itf.json"
+  [[ -f "$raw/mutant_$name.itf.json" ]] || fail "no counterexample of $name"
+  tidy "$raw/mutant_$name.itf.json" "$out/mutants/$name.itf.json"
   n=$((n + 1))
-done < <(grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$')
+done < <(shell_mutants)
+trap 'rm -rf "$raw"' EXIT
 echo "$n counterexamples"
 
 if $check; then
