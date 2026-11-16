@@ -82,10 +82,10 @@ are complete because every commit of the engine and every hand-over passes throu
 schema is created before, when the store is first opened), and stable because every killed run passes the same crash
 points as the run it repeats up to the kill. For that, the receiver takes a call and the time moves only when the
 engine has nothing else under way, the engine hands out one attempt at a time, and the test runs the store thread
-without group commit (by default it commits several writes together). Otherwise the two branches of the order would race each other: the lease of the payment and
-the firing that starts the deadline would land in one transaction or in two, and the hand-over or the next attempt of
-the payment would race that firing. With group commit a kill leaves the state before or after a group, which is one of
-the states tested here; that a group is all or nothing is tested with the store. The gates run a short selection on
+without group commit (by default it commits several writes together). Otherwise the two branches of the order would
+race each other: the lease of the payment and the firing that starts the deadline would land in one transaction or in
+two, and the hand-over or the next attempt of the payment would race that firing. With group commit a kill leaves the
+state before or after a group, which is one of the states tested here; that a group is all or nothing is tested with the store. The gates run a short selection on
 the dev profile (`an_order_ends_as_without_a_crash`: six single crashes, one of them followed by a second crash); every
 crash point and every pair (36 single and 676 double crashes) runs on the durable profile with
 `cargo test -p statur-shell --test crash_recovery -- --ignored`.
@@ -153,17 +153,20 @@ completes, with no token and no open entry left. Each reviewer gets the total an
 model (`index`, not `review.2.index`), and each answer lands under the name of its copy. The same runs for two to five
 reviewers, with the approvals in rising and in falling order, show that the copies above the number of reviewers are
 skipped and get no call, that their empty tokens take the `late` tokens the join leaves for them, and that with two
-reviewers the order completes with the second approval. A range of `reviewers` from 0 or 1 is rejected with
-`E-JOIN-WAIT`. The crash test ([multi_approval_crash.rs](../crates/statur-shell/tests/multi_approval_crash.rs)) uses the
-harness of the first main example on an order with three reviewers: it passes 60 crash points (26 commits: the
-deployment, the creation, 16 firings, four leases and four results; and four hand-overs). The harness hands out one
-attempt at a time, so the receiver approves the reviews in the order of their entries, and the release goes out after
-the third. A crash after the lease of a review keeps that review until its lease has expired, and another effect may
-answer first; the journal then holds the same records in another order, which the comparison with the reference allows,
-and replays through the reference stepper as it is. The gates run a crash right before and right after the commit of
-the join, one right after the late arrival took the last `late` token, and a second crash in the hand-over of the third
-review after the first crash at the join, on the dev profile (`an_approved_order_ends_as_without_a_crash`); the long run,
-every crash point and, from the result of the second review on, every pair, is
+reviewers the order completes with the second approval. That a skipped copy cannot start at all is the guard of its
+start (TRANS-030), tested with the compiler; on the engine the scheduler takes the skip first anyway. A range of
+`reviewers` from 0 or 1 is rejected with `E-JOIN-WAIT`. The crash test
+([multi_approval_crash.rs](../crates/statur-shell/tests/multi_approval_crash.rs)) uses the harness of the first main
+example on an order with three reviewers: it passes 60 crash points (26 commits: the deployment, the creation, 16
+firings, four leases and four results; and four hand-overs). The harness hands out one attempt at a time, so in the run
+without a crash the receiver approves the reviews in the order of their entries, the third arrives late, and the
+release goes out after it. A crash after the lease of a review keeps that review until its lease has expired: the
+others go first, the join fires without it, the release may go out before it, and that copy arrives late instead. The
+journal then holds the same records in another order, which the comparison with the reference allows, and replays
+through the reference stepper as it is. The gates run a crash right before and right after the commit of the join, one
+right after the late arrival took the last `late` token, and a second crash in the hand-over of the third review after
+the first crash at the join, on the dev profile (`an_approved_order_ends_as_without_a_crash`); the long run, every crash
+point and, from the result of the second review on, every pair (60 single and 568 double crashes), is
 `cargo test -p statur-shell --test multi_approval_crash -- --ignored`. The model check finds the model sound
 (`main_example_3_is_sound` in [joins.rs](../crates/statur-check/tests/joins.rs)) under the assumption, stated in its
 configuration, that the start data set `reviewers`; an order started without it would hang at the copies above the
@@ -190,9 +193,9 @@ reports diagrams that are out of date ([docs/ci.md](../docs/ci.md)).
 They are Mermaid flowcharts of the process graph and follow BPMN where Mermaid has a fitting form: a task is a
 rounded box with its kind in parentheses, a call activity a box with double sides, a gateway a diamond with the
 marker `×` (`xor`), `+` (`and`) or `○` (`or`), an event-based gateway a hexagon. A multi-instance node carries the
-BPMN marker after its label, `|||` for parallel and `≡` for sequential copies; a partial join shows its `wait`. A start event is a circle, an end
-event a circle with a thick border, an intermediate event a double circle; an event shows its trigger, in parentheses
-after the label if it has one.
+BPMN marker after its label, `|||` for parallel and `≡` for sequential copies; a partial join shows its `wait`. A
+start event is a circle, an end event a circle with a thick border, an intermediate event a double circle; an event
+shows its trigger, in parentheses after the label if it has one.
 A sub-process is a frame around its block. A boundary event is an intermediate event joined to its host by a dotted
 line. A conditional edge carries its condition, a default edge is thick and says `default`.
 

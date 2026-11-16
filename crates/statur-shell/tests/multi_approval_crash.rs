@@ -9,10 +9,14 @@
 //! `late` token. The order has no timer; the time moves only past the lease of an attempt written before a crash.
 //!
 //! The world, the crash points and the runs are those of the crash harness (`crash/mod.rs`). The harness hands out one
-//! attempt at a time, first come, first served, so the receiver takes the reviews in the order of their entries in
-//! every run, and the release, whose entry comes after them, after the third review. Every run must end as the
-//! reference does: the same copy arrives late. The orders of arrival, and a release that goes out while a review is
-//! still with its reviewer, are covered on the engine (`multi_approval.rs`). The gates run a short selection around the join; the long run kills the order at every crash
+//! attempt at a time, first come, first served, so in the reference the receiver takes the reviews in the order of
+//! their entries, the third arrives late, and the release, whose entry comes after them, goes out after the third
+//! review. A crash after the lease of a review keeps that review until its lease has expired: the others go first, the
+//! join fires without it, the release may go out before it, and that copy arrives late instead. The comparison with the
+//! reference allows this (`Scenario::parallel`): every run must end with the same records in the journal, in some
+//! order, and the same order data and outbox; the journal replays through the reference stepper as it is. The orders
+//! of arrival, and a release that goes out while a review is still with its reviewer, are covered on the engine
+//! (`multi_approval.rs`). The gates run a short selection around the join; the long run kills the order at every crash
 //! point, and a second time at every crash point of the recovery when the first crash is at the second approval or
 //! later.
 

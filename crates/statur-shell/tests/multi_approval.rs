@@ -207,7 +207,8 @@ fn two_of_three_approvals_release_the_order_in_every_order() {
     }
 }
 
-// TRANS-030, TRANS-031, DATA-008, EXEC-007: the number of reviewers is known only when the order starts, two to five.
+// TRANS-030, TRANS-031, DATA-008, DATA-009, FIRE-010, EXEC-007: the number of reviewers is known only when the order
+// starts, two to five.
 // With two reviewers both approvals are needed, and the order completes with the second; with more, the order is
 // released with the second approval and completes after the last. The copies above the number are skipped, and their
 // empty tokens take the `late` tokens the join leaves for them.
