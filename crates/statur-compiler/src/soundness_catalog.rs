@@ -171,11 +171,11 @@ fn known_flaws() {
     }
 }
 
-// LANG-012, TRANS-014, TRANS-015, SOUND-005, SOUND-006, SOUND-007: the old graph checks are not equivalent to the
-// properties. A gateway on only one parallel branch can be sound; terminate may cancel the other branch of a block.
-// Removing the graph checks would admit these models without any soundness finding, changing the supported language.
+// LANG-012, TRANS-014, TRANS-015, SOUND-005, SOUND-006, SOUND-007: these graph rejections are false positives relative
+// to the three properties. This characterizes the precision gap; it proves neither full replacement coverage nor
+// that the structural approximations are necessary. A more precise replacement may admit these sound models.
 #[test]
-fn structural_prerequisites_are_not_replaced_by_the_three_properties() {
+fn structural_checks_have_sound_false_positives() {
     let gateway = "process p\nstart s\nand split\neventgw wait\ncatch t timer \"PT1H\"\nend a\nend b\ns -> split\nsplit -> a\nsplit -> wait -> t -> b\n";
     let terminate = TWO_ENDS
         .replace("end left", "end left terminate")

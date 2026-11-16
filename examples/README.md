@@ -217,7 +217,7 @@ assumptions. They restrict the instances covered by the report. Uncaught effect 
 [soundness.md](../docs/spec/soundness.md); the existing runtime failure tests remain relevant.
 
 The [known-flaw catalogue](../docs/model-check-catalog.md) records the baseline cases, the extensions for cancel and
-joins, and why the structural prerequisites are retained.
+joins, and the false positives and open replacement assessment of the structural approximations.
 
 ## Diagrams
 
