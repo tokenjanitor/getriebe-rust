@@ -10,7 +10,7 @@
 
 use std::process::ExitCode;
 
-use statur_check::{Configuration, Policy, Profile, Property, Severity};
+use statur_check::{Configuration, Maturity, Policy, Profile, Property, Verdict};
 use statur_compiler::{Source, check, compile, diagram, parse};
 
 const USAGE: &str = "usage: staturc check [--no-sound] [--profile quick|standard|thorough]
@@ -150,10 +150,11 @@ fn check_files(options: &Options) -> ExitCode {
     for process in &bundle.processes {
         match statur_check::check(process, &options.configuration) {
             Ok(report) => {
-                rejected |= report
-                    .diagnostics(process)
-                    .iter()
-                    .any(|d| d.severity == Severity::Error);
+                rejected |= report.properties.iter().any(|p| {
+                    p.maturity == Maturity::Stable
+                        && p.policy == Policy::Enforce
+                        && p.verdict != Verdict::Holds
+                });
                 eprintln!("{}: {}", process.name, report.source_text(process));
             }
             Err(error) => {

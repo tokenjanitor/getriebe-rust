@@ -11,6 +11,7 @@
 //! The explorer is tested, not proven; a `Holds` rests on its completeness (ADR 0005, trusted base).
 
 mod config;
+mod cycles;
 mod diagnostic;
 mod explore;
 mod guard;

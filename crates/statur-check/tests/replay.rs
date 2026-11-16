@@ -145,3 +145,35 @@ fn unsafe_and_unknown_diagnostics_follow_policy() {
                 && d.severity == Severity::Error)
     );
 }
+
+// SOUND-005, SOUND-011, SOUND-012: a shortest stuck run may end at creation; the diagnosis still names
+// the semantic cycle, not its prefix or a structurally cyclic but disabled alternative.
+#[test]
+fn a_loop_diagnostic_names_the_cycle_after_a_prefix() {
+    let mut m = Model::new();
+    let s = m.place("s", 1);
+    let a = m.place("a", 0);
+    let b = m.place("b", 0);
+    let c = m.place("disabled", 0);
+    m.transition("prefix", &[s], &[a]);
+    m.transition("loop_a", &[a], &[b]);
+    m.transition("loop_b", &[b], &[a]);
+    let disabled = m.transition("unreachable", &[a], &[c]);
+    m.guard(disabled, statur_store::expr::boolean(false));
+    m.transition("unreachable_loop", &[c], &[c]);
+    let p = m.build();
+    let report = check(&p, &Configuration::default()).unwrap();
+    let d = report
+        .diagnostics(&p)
+        .into_iter()
+        .find(|d| d.code == "E-SOUND-STUCK")
+        .unwrap();
+    assert!(d.trace.is_empty());
+    assert_eq!(
+        d.related
+            .iter()
+            .map(|o| o.node.as_str())
+            .collect::<Vec<_>>(),
+        ["loop_a", "loop_b"]
+    );
+}

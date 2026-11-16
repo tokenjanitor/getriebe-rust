@@ -87,5 +87,7 @@ may still leave a variable unset: supplying start data does not promise that a l
 Library callers receive the report as data from `statur_check::check`, including counterexamples replayed through
 the reference stepper before they are returned. `Report::diagnostics(process)` maps findings to source nodes,
 severities and located steps; `Report::source_text(process)` renders them with the assumptions and end states.
+Rendering a nonterminating loop diagnosis reconstructs the reachable graph from the recorded state to identify
+transitions on cycles; quiet stuck states need no such search.
 `statur_check::replay` also validates an existing counterexample against its process and configuration; it confirms
 the abstract run, not the existence of concrete data for an unknown guard.

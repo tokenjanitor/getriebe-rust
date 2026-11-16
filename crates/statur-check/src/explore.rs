@@ -898,6 +898,10 @@ impl<'a> Explorer<'a> {
     /// `expand` takes each move through the reference stepper and checks the guard and writes under SOUND-004:
     /// exact control data, recorded open guards, and only the recorded legal choices of the environment.
     pub fn replay(&self, run: &crate::Counterexample) -> Result<(), CheckError> {
+        self.replay_state(run).map(|_| ())
+    }
+
+    fn replay_state(&self, run: &crate::Counterexample) -> Result<State, CheckError> {
         let invalid =
             |what: &str| CheckError::Internal(format!("counterexample does not replay: {what}"));
         let data: Data = run.start.iter().cloned().collect();
@@ -927,6 +931,9 @@ impl<'a> Explorer<'a> {
         .map_err(|_| invalid("creation refused"))?;
         self.normalize(&mut state);
         for (i, step) in run.steps.iter().enumerate() {
+            if step.kind == StepKind::Fire {
+                self.reference_guard(&state, step)?;
+            }
             let next = self
                 .expand(&state)?
                 .moves
@@ -943,7 +950,84 @@ impl<'a> Explorer<'a> {
         if self.end_state(&state) != run.end {
             return Err(invalid("end state differs"));
         }
+        Ok(state)
+    }
+
+    /// Independently ask the reference stepper to enable the firing. Only an explicitly recorded open guard
+    /// takes its outcome from the run. Exact guard leaves remain expressions evaluated by the reference stepper.
+    fn reference_guard(&self, state: &State, step: &Step) -> Result<(), CheckError> {
+        let mut description = self.process.description.clone();
+        let t = step.transition;
+        if t >= self.net.transition_count() {
+            return Err(CheckError::Internal(
+                "replayed transition is out of range".into(),
+            ));
+        }
+        if let Some(spec) = description.transitions.get_mut(t) {
+            if let Some(guard) = &spec.guard {
+                let abs = Abstract {
+                    schema: &description.schema,
+                    data: &state.data,
+                };
+                spec.guard = Some(if step.open_guard {
+                    statur_store::expr::boolean(true)
+                } else {
+                    abs.replay_guard(guard).map_err(|e| {
+                        CheckError::Internal(format!("replayed guard cannot be evaluated: {e:?}"))
+                    })?
+                });
+            }
+            // Abstract writes and their recorded choices are checked separately; do not evaluate discarded data.
+            spec.data.clear();
+        }
+        state
+            .enabled(&self.net, &description, t)
+            .map_err(|refusal| CheckError::Refused {
+                what: format!("the reference guard of replayed transition {t}"),
+                refusal,
+            })?;
         Ok(())
+    }
+
+    /// Reconstructs just the reachable graph after a loop counterexample, with firing labels on edges. The report
+    /// stays independent of explorer internals; this extra search is needed only to render a loop diagnostic.
+    pub(crate) fn loop_transitions(
+        &self,
+        run: &crate::Counterexample,
+    ) -> Result<Vec<usize>, CheckError> {
+        let state = self.replay_state(run)?;
+        if self.expand(&state)?.quiet {
+            return Ok(Vec::new());
+        }
+        let mut visited = HashMap::from([(self.key(&state), 0usize)]);
+        let mut queue = VecDeque::from([(0usize, state)]);
+        let mut edges: crate::cycles::Edges = vec![Vec::new()];
+        while let Some((from, state)) = queue.pop_front() {
+            for m in self.expand(&state)?.moves {
+                let key = self.key(&m.next);
+                let to = if let Some(&to) = visited.get(&key) {
+                    to
+                } else {
+                    if visited.len() >= self.budget {
+                        return Err(CheckError::Internal(
+                            "loop diagnostic exceeded the explored budget".into(),
+                        ));
+                    }
+                    let to = edges.len();
+                    visited.insert(key, to);
+                    edges.push(Vec::new());
+                    queue.push_back((to, m.next));
+                    to
+                };
+                edges[from].push((
+                    to,
+                    (m.step.kind == StepKind::Fire).then_some(m.step.transition),
+                ));
+            }
+            edges[from].sort_unstable();
+            edges[from].dedup();
+        }
+        Ok(crate::cycles::transitions(&edges))
     }
 
     /// The end state of a counterexample (SOUND-011).
@@ -1019,5 +1103,59 @@ impl<'a> Explorer<'a> {
             control,
             waiting,
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use statur_core::net::Transition;
+    use statur_store::driver::{Description, TransitionSpec};
+    use statur_store::expr::{boolean, or, var};
+    use statur_store::{DataSchema, Variable};
+
+    // SOUND-004, SOUND-011: even if the explorer admitted a false exact guard, the reference stepper rejects
+    // that admission independently. A known-true mixed guard keeps exact leaves and abstracts discarded ones.
+    #[test]
+    fn reference_guard_rejects_a_false_exact_guard_independently() {
+        let net = Net::new(
+            1,
+            vec![],
+            vec![Transition {
+                pre: vec![1],
+                post: vec![1],
+                requests: vec![],
+                withdraw: vec![],
+            }],
+        )
+        .unwrap();
+        let description = Description {
+            schema: DataSchema::new([("raw".into(), Variable::new(Type::Bool))]),
+            transitions: vec![TransitionSpec {
+                guard: Some(boolean(false)),
+                ..Default::default()
+            }],
+        };
+        let mut p = Process::from_net("guard", &net, &[1], description);
+        let step = Step {
+            kind: StepKind::Fire,
+            transition: 0,
+            request: None,
+            message: None,
+            open_guard: false,
+            choices: vec![],
+        };
+        let explorer = Explorer::new(&p, &Configuration::default()).unwrap();
+        let state = explorer.initial_state(0).unwrap();
+        assert!(matches!(
+            explorer.reference_guard(&state, &step),
+            Err(CheckError::Refused {
+                refusal: Refusal::Guard,
+                ..
+            })
+        ));
+        p.description.transitions[0].guard = Some(or(var("raw"), boolean(true)));
+        let explorer = Explorer::new(&p, &Configuration::default()).unwrap();
+        explorer.reference_guard(&state, &step).unwrap();
     }
 }

@@ -104,24 +104,16 @@ impl Report {
                             .iter()
                             .map(|w| transition(process, w.transition))
                             .collect();
-                        // A cycle can lose completion at creation, with an empty shortest run. Name its active nodes.
-                        if d.related.is_empty() {
-                            d.related = process
-                                .net
-                                .transitions
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, t)| {
-                                    t.pre.iter().enumerate().any(|(p, need)| {
-                                        *need > 0
-                                            && counterexample
-                                                .end
-                                                .tokens
-                                                .iter()
-                                                .any(|(at, n)| *at == p && *n > 0)
-                                    })
-                                })
-                                .map(|(t, _)| transition(process, t))
+                        // When the shortest run ends before a nonterminating loop, its marking names the
+                        // prefix, not the loop. Use cycles of the reachable state graph instead.
+                        if let Ok(explorer) =
+                            crate::explore::Explorer::new(process, &self.configuration)
+                            && let Ok(transitions) = explorer.loop_transitions(counterexample)
+                            && !transitions.is_empty()
+                        {
+                            d.related = transitions
+                                .into_iter()
+                                .map(|t| transition(process, t))
                                 .collect();
                         }
                         if let Some(origin) = d.related.first() {
