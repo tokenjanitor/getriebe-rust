@@ -245,8 +245,9 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   starts; it lies between the lower bound *lo* of the range, taken as 0 if it is negative, and *K* (for a number, *lo* =
   *n* = *K*). If the variable is unset when the node starts, `m.count` is unset and the guards of the copies above *lo*
   cannot be evaluated (DATA-005): copies 1 to *lo* run, but the others neither start nor are skipped, so the instance
-  never completes, which the model check shows (SOUND-004); the start data should set it. The node has exactly one
-  outgoing edge (`E-LOOP-OUT`, LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body,
+  never completes, which the model check shows (SOUND-004); the start data should set it, and a model check that
+  assumes they do names the variable in its configuration. The node has exactly one outgoing edge (`E-LOOP-OUT`,
+  LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body,
   `index` is the number of the copy, from 1, and `count` is *n*; both are implicit, hide a declared variable of the same
   name there and are not written (`E-ATTR` for an `out` that names them, also in a called process that is the body, and
   for two names of one variable of the copy in the `in` and `out` of a task, such as `count` and `m.count`, DATA-009). A

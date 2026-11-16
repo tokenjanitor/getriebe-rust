@@ -27,7 +27,8 @@ impl Verdict {
     }
 }
 
-/// An assumption the verdicts rest on (SOUND-003, SOUND-004); every report lists them.
+/// An assumption the verdicts rest on (SOUND-003, SOUND-004); every report lists those of [`Assumption::ALL`], and
+/// [`Assumption::StartSets`] when the configuration names variables that the start data set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Assumption {
     /// Every open effect entry may be answered with a result.
@@ -49,6 +50,9 @@ pub enum Assumption {
     OtherDataAreFree,
     /// A control variable written from values that are not known takes any value of its domain.
     UnknownControlWritesChooseAnyValue,
+    /// The start data of every instance set the control variables that the configuration names
+    /// (`Configuration::start_set`); no initial state leaves them unset.
+    StartSets,
 }
 
 impl Assumption {
@@ -79,8 +83,8 @@ impl Assumption {
                  takes it)"
             }
             Assumption::ControlDataAreExact => {
-                "control variables are exact; at the start each is unset or has any value; a guard that reads an \
-                 unset one is not enabled"
+                "control variables are exact; at the start each is unset or has any value, unless assumed set by \
+                 the start data; a guard that reads an unset one is not enabled"
             }
             Assumption::OtherDataAreFree => {
                 "other variables are not kept; a guard that reads one may go either way"
@@ -88,6 +92,7 @@ impl Assumption {
             Assumption::UnknownControlWritesChooseAnyValue => {
                 "a control variable written from unknown values takes any value of its domain"
             }
+            Assumption::StartSets => "the start data of every instance set",
         }
     }
 }
@@ -312,7 +317,13 @@ impl Report {
         )?;
         writeln!(f, "assumptions:")?;
         for a in &self.assumptions {
-            writeln!(f, "  {}", a.text())?;
+            match a {
+                Assumption::StartSets => {
+                    let names: Vec<&str> = c.start_set().iter().map(String::as_str).collect();
+                    writeln!(f, "  {} {}", a.text(), names.join(", "))?
+                }
+                _ => writeln!(f, "  {}", a.text())?,
+            }
         }
         for p in &self.properties {
             writeln!(f, "{}: {}", p.property, p.verdict.name())?;

@@ -46,7 +46,7 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
                 budget_reached: false,
                 unsafe_states: 0,
             },
-            assumptions: Assumption::ALL.to_vec(),
+            assumptions: assumptions(configuration),
             properties: Property::ALL
                 .iter()
                 .map(|&property| PropertyReport {
@@ -73,10 +73,20 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
             budget_reached: graph.budget_reached,
             unsafe_states: graph.unsafe_nodes,
         },
-        assumptions: Assumption::ALL.to_vec(),
+        assumptions: assumptions(configuration),
         properties,
         hints,
     })
+}
+
+/// The assumptions the verdicts rest on (SOUND-012): those of every exhaustive search, and the start data that the
+/// configuration assumes (SOUND-004).
+fn assumptions(configuration: &Configuration) -> Vec<Assumption> {
+    let mut all = Assumption::ALL.to_vec();
+    if !configuration.start_set().is_empty() {
+        all.push(Assumption::StartSets);
+    }
+    all
 }
 
 /// `I-SOUND-FAILURE` (SOUND-003): an effect whose failure place no transition takes a token from leaves its task

@@ -68,7 +68,11 @@ one: `P-COMPLETE` says that completion can be reached, not that every run reache
   assumptions are part of the report.
 - **SOUND-004** Variables marked `control` are exact in the abstract state, including that they are unset. At the
   creation of an instance, each control variable is unset or holds any value of its domain, since the start data may set
-  it (DATA-007); each combination is an initial state. The values of all other variables are not kept. A guard is
+  it (DATA-007); each combination is an initial state. A configuration may name control variables that the start data
+  of every instance set (SOUND-009): none of them is unset in an initial state, and the report lists the assumption
+  (SOUND-012). Nothing checks the starts against it, so the verdicts then hold for the instances whose start data do
+  set them; a model that reads its start data, such as the number of copies of a multi-instance node (LANG-019), is
+  otherwise found stuck in the run that starts without them. The values of all other variables are not kept. A guard is
   evaluated on three values, true, false and unknown: a comparison or other operator is unknown when it reads a variable
   that is not a control variable, and `and`, `or` and `not` follow the usual three-valued rules. A guard that reads an
   unset control variable is not enabled (DATA-005), as in the stepper. A transition is possibly enabled if it is enabled
@@ -144,6 +148,7 @@ more; a person reads the counterexample, whose answer step shows the result that
   states of a plain parallel part grow by a factor of 4 for every branch, so that the profiles end about 6, 8 and 10
   branches. The budget counts states and does not bound time or memory: the moves of a user task that writes several
   control variables multiply the edges, and the memory per state grows with the size of the net. `quick` is the default.
+  A configuration may also name the control variables that the start data set (SOUND-004); by default it names none.
   A configuration also names a mode of exploration. The only mode is the exhaustive search; the parameter keeps room for
   others (SOUND-014).
 - **SOUND-010** A configuration gives each property a policy: `enforce`, `warn` or `skip`. The policy says what the
@@ -166,7 +171,7 @@ more; a person reads the counterexample, whose answer step shows the result that
   under those choices; it does not show that real data can make them.
 - **SOUND-012** The report is a data structure, with a text form for people. It holds the configuration with the budget,
   the number of states and edges explored and whether the search ended; the assumptions of SOUND-003 and SOUND-004 that
-  the verdicts rest on; for each property its verdict, its maturity and cost class (SOUND-014), and the findings with
+  the verdicts rest on, with the control variables that the start data are assumed to set; for each property its verdict, its maturity and cost class (SOUND-014), and the findings with
   counterexamples; and the hints. Findings carry the diagnostic codes below (LANG-007). Running the same check again
   gives the same report, including the same shortest run (SOUND-001): the order of exploration is fixed.
 
@@ -214,8 +219,8 @@ since its failure is not a move (SOUND-003), a token forgotten there shows only 
 Multi-instance nodes, partial joins and inclusive gateways add no step to the stepper: their schemes are ordinary
 firings with guards, data functions and counter places (TRANS-025 to TRANS-031), and the capacity of a counter is the
 bound that the check holds it to (SOUND-006). They enter the check with their translation, together with flawed models
-in the catalogue: a partial join whose branch can fail to deliver, a branch that delivers twice (a counter over its
-capacity), a multi-instance node whose body can reject. Structural flaws that the compiler rejects first (a partial join
+in the catalogue: a partial join whose branch can fail to deliver, a branch that delivers twice (a place over its
+capacity, the edge into the join or its counter), a multi-instance node whose body can reject. Structural flaws that the compiler rejects first (a partial join
 in a cycle, an inclusive block that is not closed) never reach the check. Constructs of later milestones that need a new
 step add it to the stepper. The explorer takes its steps only from the stepper, so a new step enters the check there,
 together with the flawed models that show its findings and, where it adds a property, with that property marked

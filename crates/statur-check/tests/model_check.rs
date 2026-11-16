@@ -376,6 +376,36 @@ fn every_combination_of_start_values_is_an_initial_state() {
     assert!(run.steps.is_empty() && run.start.is_empty());
 }
 
+// SOUND-004, SOUND-012: a control variable that the configuration assumes set by the start data is never unset in an
+// initial state, and the report lists the assumption; the others keep their unset start.
+#[test]
+fn a_variable_the_start_sets_is_never_unset_at_the_start() {
+    let mut m = Model::new();
+    m.variable("large", Variable::new(Type::Bool).control());
+    m.variable("level", Variable::range(0, 1).control());
+    let s = m.place("start", 1);
+    let t = m.transition("go", &[s], &[]);
+    m.guard(t, expr::var("large"));
+    let process = m.build();
+    let report =
+        check(&process, &Configuration::default().with_start_set("large")).expect("checked");
+    // (false, true) x (unset, 0, 1), plus the completed state after `go` for each value of `level`.
+    assert_eq!(report.exploration.states, 6 + 3);
+    assert_eq!(
+        report.assumptions,
+        [Assumption::ALL.as_slice(), &[Assumption::StartSets]].concat()
+    );
+    assert!(
+        report
+            .text(&Names::of(&process))
+            .contains("the start data of every instance set large")
+    );
+    // Only `large = false` hangs now, and the run names those start data.
+    let (run, stuck_states, _) = stuck(&report);
+    assert_eq!(stuck_states, 3);
+    assert_eq!(run.start, [("large".to_string(), Value::Bool(false))]);
+}
+
 // DATA-005, SOUND-004: a guard that reads an unset control variable enables nothing, as in the stepper: the instance
 // hangs at once where the variable is unset at the start, or where the guard is false; where the start data set it to
 // true, it fires.

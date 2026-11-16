@@ -127,6 +127,11 @@ big on purpose. It fixes the budgets of the profiles. Nothing fails because a nu
   - `counters(k, m)`: `k` parallel loops that count a control variable up to `m`; `decisions(n)`: a user task that
     writes `n` control variables, then `n` exclusive decisions on them. Control variables multiply the initial states
     and the alternatives of a write (SOUND-004).
+  - `multi(k)`: main example 3 with up to `k` reviewers: a parallel multi-instance user task whose number of copies is
+    a start variable in `2..k`, assumed set by the start data (SOUND-004), and a partial join that waits for two.
+    `multi-fixed(k)`: `k` copies, a fixed number, and the same join. `multi-sequential(k)`: up to `k` copies one after
+    the other, their number in `1..k`. `inclusive(b)`: an inclusive block with `b` conditions on start variables and a
+    default branch.
 - **Run:** `check` with the budget of 2,500,000 states, above every profile, so that the table shows what each
   profile would have found. Each case runs in a process of its own, so that its peak memory is its own, and repeats up
   to five times for the median; a case that has taken more than 20 s in total stops repeating. *Search ended* says
@@ -140,7 +145,7 @@ big on purpose. It fixes the budgets of the profiles. Nothing fails because a nu
 scripts/bench-check.sh
 ```
 
-It takes about 12 minutes on the machine below and prints the machine and the results as Markdown tables. `--quick`
+It takes about 20 minutes on the machine below and prints the machine and the results as Markdown tables. `--quick`
 runs the small cases, `--family <name>` one family, `--budget <n>` and `--reps <n>` change the defaults, and `--help`
 lists the options. The gates do not run it; the test `quick_is_enough_for_the_examples` checks the examples against
 the profile `quick`.
@@ -229,6 +234,59 @@ and edges are exact.
 | decisions(6) | 9630 | 125821 | yes | VHH | 3.36 s | 2870 | 19 MiB | 5 |
 | decisions(8) | 89550 | 5841229 | yes | VHH | 299.98 s | 299 | 201 MiB | 1 |
 
+The families of multi-instance nodes and joins were measured on 16 November 2026 on the same machine, with
+`scripts/bench-check.sh --family <name>` (defaults) for each of them; the load average was about 10.
+
+#### multi
+
+| model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |
+|---|---|---|---|---|---|---|---|---|
+| multi(2) | 24 | 32 | yes | HHH | 0.05 ms | 500866 | 4 MiB | 5 |
+| multi(3) | 172 | 342 | yes | HHH | 0.57 ms | 302928 | 4 MiB | 5 |
+| multi(4) | 1070 | 2911 | yes | HHH | 4.45 ms | 240440 | 5 MiB | 5 |
+| multi(5) | 6190 | 21646 | yes | HHH | 35 ms | 174689 | 9 MiB | 5 |
+| multi(6) | 33916 | 145603 | yes | HHH | 269 ms | 126163 | 36 MiB | 5 |
+| multi(7) | 177588 | 905286 | yes | HHH | 1.84 s | 96572 | 172 MiB | 5 |
+| multi(8) | 895574 | 5288467 | yes | HHH | 14.31 s | 62595 | 796 MiB | 2 |
+| multi(9) | 2500000 | 15006365 | budget | ??? | 36.45 s | 68593 | 2917 MiB | 1 |
+| multi(10) | 2500000 | 14218357 | budget | ??? | 41.71 s | 59945 | 4757 MiB | 1 |
+
+#### multi-fixed
+
+| model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |
+|---|---|---|---|---|---|---|---|---|
+| multi-fixed(2) | 24 | 32 | yes | HHH | 0.05 ms | 529895 | 4 MiB | 5 |
+| multi-fixed(3) | 121 | 250 | yes | HHH | 0.32 ms | 373457 | 4 MiB | 5 |
+| multi-fixed(4) | 663 | 1891 | yes | HHH | 2.50 ms | 265319 | 4 MiB | 5 |
+| multi-fixed(5) | 3521 | 12904 | yes | HHH | 18 ms | 192460 | 7 MiB | 5 |
+| multi-fixed(6) | 17983 | 80701 | yes | HHH | 130 ms | 138476 | 23 MiB | 5 |
+| multi-fixed(7) | 88761 | 471502 | yes | HHH | 822 ms | 107945 | 98 MiB | 5 |
+| multi-fixed(8) | 426023 | 2613175 | yes | HHH | 5.68 s | 74946 | 471 MiB | 4 |
+| multi-fixed(9) | 1998961 | 13895188 | yes | HHH | 29.63 s | 67453 | 1898 MiB | 1 |
+| multi-fixed(10) | 2500000 | 15997533 | budget | ??? | 37.04 s | 67487 | 4318 MiB | 1 |
+
+#### multi-sequential
+
+| model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |
+|---|---|---|---|---|---|---|---|---|
+| multi-sequential(2) | 20 | 18 | yes | HHH | 0.03 ms | 598516 | 4 MiB | 5 |
+| multi-sequential(3) | 39 | 36 | yes | HHH | 0.06 ms | 610960 | 4 MiB | 5 |
+| multi-sequential(4) | 64 | 60 | yes | HHH | 0.11 ms | 581818 | 4 MiB | 5 |
+| multi-sequential(5) | 95 | 90 | yes | HHH | 0.17 ms | 553130 | 4 MiB | 5 |
+| multi-sequential(6) | 132 | 126 | yes | HHH | 0.25 ms | 526247 | 4 MiB | 5 |
+| multi-sequential(7) | 175 | 168 | yes | HHH | 0.44 ms | 397389 | 4 MiB | 5 |
+| multi-sequential(8) | 224 | 216 | yes | HHH | 0.46 ms | 488239 | 4 MiB | 5 |
+| multi-sequential(9) | 279 | 270 | yes | HHH | 0.64 ms | 437561 | 4 MiB | 5 |
+| multi-sequential(10) | 340 | 330 | yes | HHH | 0.76 ms | 449265 | 4 MiB | 5 |
+
+#### inclusive
+
+| model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |
+|---|---|---|---|---|---|---|---|---|
+| inclusive(2) | 222 | 470 | yes | HHH | 1.50 ms | 147791 | 4 MiB | 5 |
+| inclusive(3) | 1614 | 4666 | yes | HHH | 6.96 ms | 231730 | 5 MiB | 5 |
+| inclusive(4) | 12498 | 45698 | yes | HHH | 78 ms | 160196 | 14 MiB | 5 |
+
 ### Reading the results
 
 - **The examples are small, one of them less so.** Eight of the nine have at most 108 states and take under 0.5 ms.
@@ -238,8 +296,9 @@ and edges are exact.
   examples looked at (`order_approval`, `payment_wait`, `order_release_corrected`) the counterexample is the run
   described in the note on unset control variables in `soundness.md`: a task answers with a result that leaves a
   control variable unset, and the branch on it then enables nothing. That is a finding about the assumption that the handler returns the variable; it is not
-  a flaw of the explorer, and it is why `quick` ending with a verdict does not mean the model is sound. The other two
-  (`order_release`, `order_multi_approval`) were not looked at.
+  a flaw of the explorer, and it is why `quick` ending with a verdict does not mean the model is sound. `order_release`
+  is flawed on purpose. `order_multi_approval` hangs in the run that starts without the number of reviewers
+  (LANG-019); with the configuration that assumes the start sets it (SOUND-004) it is sound, in 6,190 states.
 - **Parallel branches are what makes the state count explode,** by a factor of 4 for each branch of a plain parallel
   part (`wide`): 6 branches are 4,099 states, 8 are 65,539, 10 are 1,048,579 and 12 do not end within 2.5 million.
   A choice per branch (`wide-choice`) is steeper: 4 branches are 234,369 states and 5 do not end. Against the
@@ -267,6 +326,21 @@ and edges are exact.
   (`wide-choice(4)`: 234,369 states in 4.4 s), and about 70 s at 2,000,000 (`wide-flawed(10)`: 2,500,000 states in
   71 s), with 0.3 GiB at 200,000 states and up to 4 GiB at 2,000,000. The exceptions are the two points above: many
   nodes, and many control variables in one task.
+- **Parallel copies grow like parallel branches, by a factor of about 5 per copy.** A copy of a user task in front of a
+  partial join has more states of its own than a service task in `wide`: its token waits, its request is open or
+  answered, it has arrived, and after the join it waits for its `late` token. `multi-fixed(k)` grows from 3,521 states
+  at 5 copies to 1,998,961 at 9; `multi(k)`, which explores every number of reviewers from 2 to `k`, is about 1.5 to
+  2 times `multi-fixed(k)`, since the largest number dominates. Against the profiles: `quick` ends `multi(5)` (main
+  example 3, 6,190 states, under a third of the budget) and `multi-fixed(6)`, `standard` ends `multi(7)` and
+  `multi-fixed(7)`, `thorough` ends `multi(8)` and `multi-fixed(9)`. `multi(9)` and `multi(10)` do not end within 2.5
+  million states; by the factor, `multi(10)` needs about 20 million. So the exhaustive search decides parallel copies
+  of a task that waits for an answer up to about 8 under `thorough`, not up to the 16 that the translation allows
+  (`E-MULTI-SIZE`). Sequential copies cost almost nothing (`multi-sequential(10)`: 340 states), and an inclusive
+  block grows by a factor of about 8 per branch (`inclusive(4)`: 12,498 states).
+- **The copies are interchangeable, and the explorer does not know it.** The states of `multi-fixed(k)` are, to a large
+  part, permutations of each other: which copies have answered matters only as a number. A search that keeps one state
+  per multiset of copy states would need far fewer states (a symmetry reduction); it is not built, and it would be the
+  means if more copies must be decided.
 - **The cost of a state before and after the prefilter.** Until this change `expand` asked the net for the binding of
   every transition in every state, and the net scans all places for each. The cost of a state was then the number of
   transitions times the number of places. `expand` now first compares the token counts with the tokens each
