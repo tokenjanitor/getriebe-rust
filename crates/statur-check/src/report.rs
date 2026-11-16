@@ -92,7 +92,7 @@ impl Assumption {
             Assumption::UnknownControlWritesChooseAnyValue => {
                 "a control variable written from unknown values takes any value of its domain"
             }
-            Assumption::StartSets => "the start data of every instance set",
+            Assumption::StartSets => "the start data of every instance set:",
         }
     }
 }

@@ -192,6 +192,21 @@ s -> r -> e
         &["n"],
     ),
     (
+        "copies inside the copies of a sub-process",
+        "process p
+data n: int[1..2] control
+start s
+subprocess outer [multi=parallel count=2]
+  start os
+  service inner [multi=parallel count=n in=index]
+  end oe
+  os -> inner -> oe
+end e
+s -> outer -> e
+",
+        &["n"],
+    ),
+    (
         "a partial join of an and block",
         "process p
 start s
@@ -389,7 +404,7 @@ fn main_example_3_is_sound() {
     assert!(
         report
             .text(&Names::of(&process))
-            .contains("the start data of every instance set reviewers")
+            .contains("the start data of every instance set: reviewers")
     );
 
     let report = run(&process, &[]);
@@ -399,7 +414,9 @@ fn main_example_3_is_sound() {
     // start nor be skipped.
     let run = stuck(&report);
     assert_eq!(run.start, []);
-    assert!(fired(&process, run).contains(&"quorum".to_string()));
+    let fired = fired(&process, run);
+    assert!(fired.contains(&"quorum".to_string()), "{fired:?}");
+    assert!(fired.contains(&"release.done".to_string()), "{fired:?}");
     let left = left(&process, run);
     for copy in 3..=5 {
         assert!(left.contains(&(format!("review.{copy}.in"), 1)), "{left:?}");
@@ -467,8 +484,8 @@ q -> release -> e
 }
 
 // SOUND-006: a branch that delivers twice, here through a parallel split in the branch that an exclusive merge joins,
-// brings one token more than the join counts on: the edge into the join holds two (and the counter would hold four
-// of its three). The state over the capacity is a finding of its own.
+// brings one token more than the join counts on: the edge into the join holds two (and the counter would hold one
+// token over its capacity of three). The state over the capacity is a finding of its own.
 #[test]
 fn a_branch_that_delivers_twice_is_unsafe() {
     let process = compiled(
@@ -512,14 +529,10 @@ q -> release -> e
     }
 }
 
-// SOUND-005, LANG-019, LANG-020: copies whose reviewer can reject. The join counts approvals only if a rejection does
-// not end the copy, so the author lets a rejected review wait for the approval (`decided ==> look`), which nothing
-// gives: the copy never ends. If fewer than two approve, the join waits for ever; if two do, the order is released and
-// still never completes. The counterexample is a run in which no review approves: its answers leave `approved` unset,
-// which is one way not to approve (FIRE-011), and the copies wait at their decision. Main example 3 has no rejection.
-#[test]
-fn copies_whose_reviewer_can_reject_are_stuck() {
-    let process = compiled(
+/// Three reviewers, two of whom must approve; `nodes` and `rejected` are the nodes and edges that follow the default
+/// edge of a rejected review.
+fn reviewers(nodes: &str, rejected: &str) -> Process {
+    compiled(&format!(
         "process p
 data total: int
 data approved: bool control
@@ -529,35 +542,67 @@ subprocess review [multi=parallel count=3]
   user ask [handler=review in=total,index out=approved]
   xor look
   xor decided
-  end re
+  {nodes}end re
   rs -> ask -> look -> decided
   decided -[approved]-> re
-  decided ==> look
+  {rejected}
 and quorum [wait=2]
 service release
 end released
 placed -> review -> quorum -> release -> released
-",
-    );
-    let report = run(&process, &[]);
+"
+    ))
+}
+
+/// The number of stuck states of the one `E-SOUND-STUCK` finding.
+fn stuck_states(report: &Report) -> usize {
+    match report.property(Property::Complete).findings.as_slice() {
+        [Finding::Stuck { stuck_states, .. }] => *stuck_states,
+        other => panic!("expected one stuck finding, got {other:?}"),
+    }
+}
+
+// SOUND-005, LANG-019, LANG-020: copies whose reviewer can reject. A copy that ends is an arrival at the partial join,
+// whatever its review says: a body cannot end without delivering (terminate ends the copy too, TRANS-020, and the node
+// hosts no boundary event), so a rejection that ends the copy is counted like an approval, which is no question of
+// control flow and which the check cannot see. A join that counts only approvals therefore needs copies that do not end
+// on a rejection: here a rejected review waits for the approval (`decided ==> look`), which nothing gives. If fewer than
+// two approve, the join waits for ever; if two do, the order is released and still never completes.
+//
+// The check finds the model stuck, but so it finds the model in which a rejection ends the copy (`decided ==> rj`):
+// a review whose answer leaves `approved` unset (FIRE-011) leaves every copy at its decision, which is the shortest
+// run in both. The flaw shows in the states that the waiting rejections add: more stuck states than in the model whose
+// copies end. Main example 3 has no rejection.
+#[test]
+fn copies_whose_reviewer_can_reject_are_stuck() {
+    let process = reviewers("", "decided ==> look");
+    let flawed = run(&process, &[]);
     assert_eq!(
-        verdicts(&report),
+        verdicts(&flawed),
         [Verdict::Violated, Verdict::Holds, Verdict::Holds]
     );
-    let run = stuck(&report);
+    let run_ = stuck(&flawed);
     // No review approves, and the join has not fired.
-    let approvals: Vec<_> = run
-        .steps
-        .iter()
-        .flat_map(|s| &s.choices)
-        .filter(|(_, v)| *v == Some(statur_store::Value::Bool(true)))
-        .collect();
-    assert_eq!(
-        approvals,
-        Vec::<&(String, Option<statur_store::Value>)>::new()
+    assert!(
+        run_.steps
+            .iter()
+            .flat_map(|s| &s.choices)
+            .all(|(_, v)| *v != Some(statur_store::Value::Bool(true)))
     );
-    assert!(!fired(&process, run).contains(&"quorum".to_string()));
-    assert!(left(&process, run).contains(&("quorum.gate".to_string(), 1)));
+    assert!(!fired(&process, run_).contains(&"quorum".to_string()));
+    assert!(left(&process, run_).contains(&("quorum.gate".to_string(), 1)));
+
+    let counted = run(&reviewers("end rj\n  ", "decided ==> rj"), &[]);
+    assert_eq!(
+        verdicts(&counted),
+        [Verdict::Violated, Verdict::Holds, Verdict::Holds]
+    );
+    assert!(
+        stuck_states(&flawed) > stuck_states(&counted),
+        "{} stuck states with waiting rejections, {} with counted ones",
+        stuck_states(&flawed),
+        stuck_states(&counted)
+    );
 }
 
 // LANG-020, soundness.md "Scope": a partial join on a cycle never reaches the check. Late branches of one round would

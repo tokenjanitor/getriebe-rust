@@ -437,8 +437,8 @@ fn main() {
             "usage: bench-check.sh [--quick] [--budget <states>] [--reps <n>] [--family <name>]\n\n\
              Measures the model check: states, edges and time on the examples and on generated models.\n\
              --quick   fewer and smaller models, once each\n\
-             --family  one family: example, wide, wide-choice, wide-flawed, blocks, chain, counters, decisions, multi,\n\
-                       multi-fixed, multi-sequential, inclusive\n\
+             --family  one family: example, wide, wide-choice, wide-flawed, blocks, chain, counters,\n\
+                       decisions, multi, multi-fixed, multi-sequential, inclusive\n\
              --budget  the states a check may create (default {MEASURE_BUDGET})\n\
              --reps    the runs of a case for the median (default 5, 1 with --quick)"
         );

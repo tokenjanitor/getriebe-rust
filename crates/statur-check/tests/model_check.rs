@@ -398,7 +398,7 @@ fn a_variable_the_start_sets_is_never_unset_at_the_start() {
     assert!(
         report
             .text(&Names::of(&process))
-            .contains("the start data of every instance set large")
+            .contains("the start data of every instance set: large")
     );
     // Only `large = false` hangs now, and the run names those start data.
     let (run, stuck_states, _) = stuck(&report);

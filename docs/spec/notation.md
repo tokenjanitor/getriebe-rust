@@ -245,19 +245,19 @@ on the process graph (`E-ATTR`, `E-NOT-YET`):
   starts; it lies between the lower bound *lo* of the range, taken as 0 if it is negative, and *K* (for a number, *lo* =
   *n* = *K*). If the variable is unset when the node starts, `m.count` is unset and the guards of the copies above *lo*
   cannot be evaluated (DATA-005): copies 1 to *lo* run, but the others neither start nor are skipped, so the instance
-  never completes, which the model check shows (SOUND-004); the start data should set it, and a model check that
-  assumes they do names the variable in its configuration. The node has exactly one outgoing edge (`E-LOOP-OUT`,
-  LANG-012) and is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body,
-  `index` is the number of the copy, from 1, and `count` is *n*; both are implicit, hide a declared variable of the same
-  name there and are not written (`E-ATTR` for an `out` that names them, also in a called process that is the body, and
-  for two names of one variable of the copy in the `in` and `out` of a task, such as `count` and `m.count`, DATA-009). A
-  called process that is the body shares them with the copy, and a call in the body gets them as `in` (DATA-008): the
-  called process declares those it gets, and a body all it declares of the two, as an `int` whose range holds the values
-  they take while a copy runs: 1 to *K* for `index`, and for `count` *n* from the larger of 1 and *lo* to *K*
-  (`E-CALL-DATA`). The variables that the body writes are the copy's own (DATA-008): a plain read of such a variable
-  outside the body, where no node outside the body writes it, is `E-MULTI-OUT` (also as the count of the node itself,
-  which its split reads before any copy runs), since the copies write no plain variable. A parallel node joins its
-  copies itself or at a partial join behind it (TRANS-028, LANG-020); a sequential node needs no join (TRANS-029).
+  never completes, which the model check shows (SOUND-004); the start data should set it, and a model check that assumes
+  they do names the variable in its configuration. The node has exactly one outgoing edge (`E-LOOP-OUT`, LANG-012) and
+  is no host of a boundary event (`E-BOUNDARY-HOST`). Inside the body, `index` is the number of the copy, from 1, and
+  `count` is *n*; both are implicit, hide a declared variable of the same name there and are not written (`E-ATTR` for
+  an `out` that names them, also in a called process that is the body, and for two names of one variable of the copy in
+  the `in` and `out` of a task, such as `count` and `m.count`, DATA-009). A called process that is the body shares them
+  with the copy, and a call in the body gets them as `in` (DATA-008): the called process declares those it gets, and a
+  body all it declares of the two, as an `int` whose range holds the values they take while a copy runs: 1 to *K* for
+  `index`, and for `count` *n* from the larger of 1 and *lo* to *K* (`E-CALL-DATA`). The variables that the body writes
+  are the copy's own (DATA-008): a plain read of such a variable outside the body, where no node outside the body writes
+  it, is `E-MULTI-OUT` (also as the count of the node itself, which its split reads before any copy runs), since the
+  copies write no plain variable. A parallel node joins its copies itself or at a partial join behind it (TRANS-028,
+  LANG-020); a sequential node needs no join (TRANS-029).
 - **LANG-020** An `and` node with `wait=w` is a partial join. It closes a *block* (TRANS-004): either an `and` split
   and the branches that end in the join, or a parallel multi-instance node, when the join has the node as its only
   predecessor; the copies are then the branches. A join that closes no block, and follows no multi-instance node, is

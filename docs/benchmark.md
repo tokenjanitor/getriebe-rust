@@ -329,8 +329,8 @@ The families of multi-instance nodes and joins were measured on 16 November 2026
 - **Parallel copies grow like parallel branches, by a factor of about 5 per copy.** A copy of a user task in front of a
   partial join has more states of its own than a service task in `wide`: its token waits, its request is open or
   answered, it has arrived, and after the join it waits for its `late` token. `multi-fixed(k)` grows from 3,521 states
-  at 5 copies to 1,998,961 at 9; `multi(k)`, which explores every number of reviewers from 2 to `k`, is about 1.5 to
-  2 times `multi-fixed(k)`, since the largest number dominates. Against the profiles: `quick` ends `multi(5)` (main
+  at 5 copies to 1,998,961 at 9; `multi(k)`, which explores every number of reviewers from 2 to `k`, is about 1.4 to
+  2.1 times `multi-fixed(k)`, since the largest number dominates. Against the profiles: `quick` ends `multi(5)` (main
   example 3, 6,190 states, under a third of the budget) and `multi-fixed(6)`, `standard` ends `multi(7)` and
   `multi-fixed(7)`, `thorough` ends `multi(8)` and `multi-fixed(9)`. `multi(9)` and `multi(10)` do not end within 2.5
   million states; by the factor, `multi(10)` needs about 20 million. So the exhaustive search decides parallel copies

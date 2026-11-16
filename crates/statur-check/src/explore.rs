@@ -56,8 +56,7 @@ pub enum CheckError {
     Refused { what: String, refusal: Refusal },
     /// The explorer contradicts itself.
     Internal(String),
-    /// The configuration names a variable as set by the start data that is not a control variable of the process with
-    /// a value in its domain.
+    /// The configuration names a variable as set by the start data that is not a control variable of the process.
     StartData(String),
 }
 
@@ -81,8 +80,7 @@ impl fmt::Display for CheckError {
             CheckError::Internal(what) => write!(f, "internal error of the model check: {what}"),
             CheckError::StartData(name) => write!(
                 f,
-                "the configuration assumes the start sets {name:?}, which is not a control variable of the process \
-                 with a value to set"
+                "the configuration assumes the start sets {name:?}, which is not a control variable of the process"
             ),
         }
     }
@@ -308,12 +306,12 @@ impl<'a> Explorer<'a> {
                 });
             }
         }
-        // A variable the start must set needs a value to set it to, or there would be no initial state.
-        if let Some(name) = configuration.start_set().iter().find(|name| {
-            !controls
-                .iter()
-                .any(|c| &c.name == *name && !c.domain.is_empty())
-        }) {
+        // The description has no empty domain (checked above), so every variable the start sets has a value to take.
+        if let Some(name) = configuration
+            .start_set()
+            .iter()
+            .find(|name| !controls.iter().any(|c| &c.name == *name))
+        {
             return Err(CheckError::StartData(name.clone()));
         }
         let mut effects = BTreeMap::new();
