@@ -379,3 +379,121 @@ fn the_engine_default_warns_with_the_quick_profile() {
     assert_eq!(reader.processes().unwrap().len(), 1);
     engine.stop();
 }
+
+fn release_bundle(corrected: bool) -> Bundle {
+    let (file, text) = if corrected {
+        (
+            "main/corrected-release.statur",
+            include_str!("../../../examples/main/corrected-release.statur"),
+        )
+    } else {
+        (
+            "main/flawed-release.statur",
+            include_str!("../../../examples/main/flawed-release.statur"),
+        )
+    };
+    statur_compiler::compile(&[statur_compiler::Source { file, text }]).unwrap()
+}
+
+// SOUND-004, SOUND-005, SOUND-010, SOUND-011, SOUND-012, SOUND-013, TRANS-002: main example 4, from the real notation
+// through compiler, checker, engine and SQLite. Start data set `large`; an omitted result then preserves its value.
+#[test]
+fn main_example_four_rejects_the_flaw_and_accepts_the_correction() {
+    let scratch = Scratch::new("main_example_four");
+    let (engine, mut reader) = start(&scratch);
+    let flawed = release_bundle(false);
+    let mut enforce = checker(Policy::Enforce, None);
+    enforce.soundness.0 = enforce.soundness.0.with_start_set("large");
+    let rejected = match engine.deploy_with(flawed.clone(), &enforce) {
+        Err(DeployError::Rejected(reports)) => reports,
+        other => panic!("expected rejection, got {other:?}"),
+    };
+    assert!(reader.processes().unwrap().is_empty());
+    assert_eq!(rejected.len(), 1);
+    let bad = &rejected[0].checked.report;
+    assert_eq!(bad.verdict(Property::Complete), Verdict::Violated);
+    assert_eq!(bad.verdict(Property::Safe), Verdict::Holds);
+    assert_eq!(bad.verdict(Property::Live), Verdict::Violated);
+    let diagnostic = bad
+        .diagnostics(&flawed.processes[0])
+        .into_iter()
+        .find(|d| d.code == "E-SOUND-STUCK")
+        .unwrap();
+    assert_eq!(diagnostic.origin.node, "join");
+    assert_eq!(
+        diagnostic
+            .trace
+            .iter()
+            .map(|s| s.origin.node.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "check", "check", "check", "route", "release", "release", "release"
+        ]
+    );
+    let Finding::Stuck { counterexample, .. } = &bad.property(Property::Complete).findings[0]
+    else {
+        panic!("expected stuck finding")
+    };
+    let names = statur_check::Names::of(&flawed.processes[0]);
+    assert_eq!(
+        counterexample
+            .end
+            .tokens
+            .iter()
+            .map(|(p, n)| (names.place(*p), *n))
+            .collect::<Vec<_>>(),
+        [("release->join".to_string(), 1)]
+    );
+    assert_eq!(counterexample.end.waiting.len(), 1);
+    assert_eq!(
+        names.transition(counterexample.end.waiting[0].transition),
+        "join"
+    );
+    assert_eq!(
+        counterexample.end.waiting[0]
+            .missing
+            .iter()
+            .map(|p| names.place(*p))
+            .collect::<Vec<_>>(),
+        ["approve->join"]
+    );
+    assert!(counterexample.end.open.is_empty());
+    assert!(
+        diagnostic
+            .trace
+            .iter()
+            .all(|s| s.origin.file == "main/flawed-release.statur")
+    );
+    let mut warning = checker(Policy::Warn, None);
+    warning.soundness.0 = warning.soundness.0.with_start_set("large");
+    let deployed = engine.deploy_with(flawed, &warning).unwrap();
+    let warned = &deployed.reports[0].checked.report;
+    assert_eq!(warned.exploration, bad.exploration);
+    assert_eq!(warned.assumptions, bad.assumptions);
+    for property in Property::ALL {
+        assert_eq!(warned.verdict(property), bad.verdict(property));
+        assert_eq!(
+            warned.property(property).findings,
+            bad.property(property).findings
+        );
+    }
+    assert_eq!(reader.processes().unwrap(), deployed.deployment.processes);
+    assert_eq!(deployed.deployment.id, 1);
+    let corrected = release_bundle(true);
+    // No assumption: the answer may omit `large`, leaving a guard unset. Correcting the join does not fix that.
+    let unconditional =
+        statur_check::check(&corrected.processes[0], &Configuration::default()).unwrap();
+    assert_eq!(unconditional.verdict(Property::Complete), Verdict::Violated);
+    let fixed = engine.deploy_with(corrected, &enforce).unwrap();
+    assert!(fixed.reports[0].checked.accepted);
+    assert!(fixed.reports[0].checked.report.exploration.exhaustive);
+    for property in Property::ALL {
+        assert_eq!(
+            fixed.reports[0].checked.report.verdict(property),
+            Verdict::Holds
+        );
+    }
+    assert_eq!(fixed.deployment.id, 2);
+    assert_eq!(reader.processes().unwrap().len(), 2);
+    engine.stop();
+}

@@ -1,9 +1,9 @@
-// Draft. Main example 4, corrected: the branches of the exclusive split meet in an exclusive merge, which takes the
-// token of whichever branch was chosen. The model check finds no flaw.
+// Main example 4, corrected: the branches of the exclusive split meet in an exclusive merge, which takes the
+// token of whichever branch was chosen. The model check finds no flaw when start data set `large`.
 process order_release_corrected
 
 data total: int
-data large: bool control
+data large: bool control  // model-check assumption: start data set this value; check may overwrite it
 
 start    placed     "Order placed"
 user     check      "Check order"          [in=total out=large]

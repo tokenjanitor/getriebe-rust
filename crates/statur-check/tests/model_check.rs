@@ -1153,12 +1153,25 @@ fn a_gateway_with_a_dead_exit_is_reported() {
     m.withdraw(exit_c, msg);
     m.transition("end_a", &[a], &[]);
     m.transition("end_c", &[c], &[]);
-    let report = run(&m.build());
+    let process = m.build();
+    let report = run(&process);
     assert_eq!(
         verdicts(&report),
         [Verdict::Holds, Verdict::Holds, Verdict::Violated]
     );
     assert_eq!(dead(&report), [never, exit_c, 5]);
+    let diagnostics = report.diagnostics(&process);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "W-SOUND-DEAD" && d.origin.node == "exit_c" && d.trace.is_empty())
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .filter(|d| d.code == "W-SOUND-DEAD")
+            .all(|d| d.trace.is_empty())
+    );
 }
 
 // SOUND-004, DATA-007: a message that may write a control variable chooses its value, or writes none; a guard on the

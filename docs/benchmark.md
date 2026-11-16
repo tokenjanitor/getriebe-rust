@@ -176,6 +176,11 @@ and edges are exact.
 | order_multi_approval (main/multi-approval.statur) | 6216 | 21680 | yes | VHH | 41 ms | 149911 | 9 MiB | 5 |
 | order_payment_deadline (main/timeout-cancel.statur) | 62 | 142 | yes | HHH | 0.14 ms | 436365 | 4 MiB | 5 |
 
+These example measurements use no start assumptions: the `VHH` rows include runs with unset control data. The
+[example acceptance test](../crates/statur-check/tests/examples.rs)::`examples_have_explicit_verdicts_and_start_assumptions`
+checks the same files under the explicit start assumptions documented in [examples/README.md](../examples/README.md),
+under which all positive models hold. This does not change the measured numbers or budgets above.
+
 #### wide
 
 | model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |

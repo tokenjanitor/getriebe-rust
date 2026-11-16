@@ -84,3 +84,8 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **A file restored with an older modification time leaves the build stale.** Putting a file back with `mv` (as when a
   mutant is undone) restores the time of the copy, which is older than the last build, so cargo runs the mutant
   again. `touch` the file after restoring it.
+
+- **Default `warn` accepting an example does not show soundness.** Check every verdict under `enforce` and document
+  start assumptions. Approval and release need their control boolean set at start, waiting needs its counter, and
+  multi-approval needs its count. An omitted effect result preserves a set value; a later explicit unset can still
+  invalidate a start assumption. The cases and structural-check limits are in `docs/model-check-catalog.md`.
