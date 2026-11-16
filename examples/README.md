@@ -138,12 +138,14 @@ number of copies is the variable `reviewers`, a `control` variable with the rang
 translation builds five copies of the task and skips those above the number of reviewers (TRANS-030). Each copy is
 handed `total` and its own `index`, by which the application finds the reviewer, and writes its answer under its own
 name (`review.2.approved`, DATA-008, DATA-009). The partial join behind the node, `wait=2`, takes the real arrivals of
-the copies, fires with the second one, and leaves the other branches running: their tokens are consumed with the
-`late` tokens (TRANS-031), and the order completes after the last review. The lower bound of the range is 2 because a
-join that waits for two approvals must get two (`E-JOIN-WAIT`, LANG-020). The model has no reviewer who rejects: the
-join would then wait for ever, which is a case of the catalogue of the model check and not part of this example. The
-test, to come with the compiler, runs the engine with fake handlers through every order of arrival of three reviewers,
-with two to five reviewers and with crash points around the join, and the model check must find the model sound.
+the copies, fires with the second one, and leaves the other branches running: their tokens are consumed with the `late`
+tokens (TRANS-031), and the order completes after the last review. The lower bound of the range is 2 because a join that
+waits for two approvals must get two (`E-JOIN-WAIT`, LANG-020). The model has no reviewer who rejects: a copy that ends
+arrives at the join whatever its review says, so a rejection would count as an approval, and a rejection that waits
+instead never lets the order complete, which is a case of the catalogue of the model check and not part of this example.
+The test, to come with the compiler, runs the engine with fake handlers through every order of arrival of three
+reviewers, with two to five reviewers and with crash points around the join, and the model check must find the model
+sound.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one

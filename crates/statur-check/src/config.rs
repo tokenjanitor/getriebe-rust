@@ -1,9 +1,11 @@
 //! The configuration of a model check: profile and budget, the mode of exploration and the policy of every property
-//! (SOUND-009, SOUND-010), and the properties themselves with their maturity and cost class (SOUND-014).
+//! (SOUND-009, SOUND-010), the control variables that the start data set (SOUND-004), and the properties themselves
+//! with their maturity and cost class (SOUND-014).
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-/// A named budget (SOUND-009). The values are provisional until the measurement of the explorer fixes them.
+/// A named budget (SOUND-009), fixed by the measurement of the explorer (`docs/benchmark.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Quick,
@@ -110,8 +112,8 @@ impl fmt::Display for Property {
 }
 
 /// The configuration of a check (SOUND-009, SOUND-010): a profile that sets the budget, an override of the budget,
-/// the mode, and a policy per property. The default is the default of the engine: `Warn` for every property with the
-/// profile `Quick`.
+/// the mode, a policy per property, and the control variables that the start data set (SOUND-004). The default is
+/// the default of the engine: `Warn` for every property with the profile `Quick`, and no variable assumed set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configuration {
     pub profile: Profile,
@@ -119,6 +121,8 @@ pub struct Configuration {
     pub budget: Option<usize>,
     pub mode: Mode,
     policies: [Policy; 3],
+    /// Control variables that the caller assumes every start sets: they are never unset in an initial state.
+    start: BTreeSet<String>,
 }
 
 impl Default for Configuration {
@@ -135,7 +139,21 @@ impl Configuration {
             budget: None,
             mode: Mode::Exhaustive,
             policies: [Policy::Warn; 3],
+            start: BTreeSet::new(),
         }
+    }
+
+    /// The same configuration with the assumption that the start data of every instance set the control variable
+    /// `name` (SOUND-004): no initial state leaves it unset, and the report lists the assumption. Nothing checks that
+    /// the starts do so; the verdicts hold for the instances whose start does.
+    pub fn with_start_set(mut self, name: &str) -> Configuration {
+        self.start.insert(name.to_string());
+        self
+    }
+
+    /// The control variables assumed set by the start data, in the order of their names.
+    pub fn start_set(&self) -> &BTreeSet<String> {
+        &self.start
     }
 
     /// The highest number of abstract states the exploration creates.
