@@ -23,10 +23,13 @@ pub enum Value {
     Record(BTreeMap<String, Value>),
 }
 
-/// A trace: the names of its state variables and its states, each a record of the variables.
+/// A trace: the names of its state variables, the metadata of the trace and its states, each a record of the
+/// variables. The metadata are those of the top level (`#meta`), decoded like the states; an empty record if there
+/// are none.
 #[derive(Debug)]
 pub struct Trace {
     pub vars: Vec<String>,
+    pub meta: Value,
     pub states: Vec<Value>,
 }
 
@@ -87,7 +90,14 @@ impl Value {
 /// Reads a trace from the text of an ITF file. The state variables are named by their last segment: Quint writes
 /// `scenarios::protocol::db` for the variable `db` of the module `protocol` imported in `scenarios`.
 pub fn parse_trace(text: &str) -> Result<Trace, String> {
-    let json = Parser::new(text).document()?;
+    let mut json = Parser::new(text).document()?;
+    let meta = match &mut json {
+        Json::Object(fields) => match fields.iter().position(|(k, _)| k == "#meta") {
+            Some(k) => itf(fields.remove(k).1)?,
+            None => Value::Record(BTreeMap::new()),
+        },
+        _ => return Err("a trace is not a JSON object".to_string()),
+    };
     let top = itf(json)?;
     let field = |name: &str| match &top {
         Value::Record(r) => match r.get(name) {
@@ -112,7 +122,7 @@ pub fn parse_trace(text: &str) -> Result<Trace, String> {
             other => panic!("a state is not a record: {other:?}"),
         })
         .collect();
-    Ok(Trace { vars, states })
+    Ok(Trace { vars, meta, states })
 }
 
 fn short(name: &str) -> &str {
@@ -389,6 +399,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.vars, vec!["x"]);
+        assert_eq!(t.meta.get("format").str(), "ITF");
         let x = t.states[0].get("x");
         assert_eq!(x.get("n").int(), -12);
         assert_eq!(

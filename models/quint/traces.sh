@@ -20,14 +20,24 @@ FIXED_SIM_TRACES=10
 SIM_TRACES=${SIM_TRACES:-6}
 SIM_STEPS=40
 
-# The scenarios without messages between instances (not part of the shell yet) and without two shell workers on
-# one instance (the shell has one at a time, CONC-001): versionConflictTest has two.
+# The scenarios that the shell can run, by module of scenarios.qnt: none with messages between instances (not part of
+# the shell yet) and none with two shell workers on one instance (the shell has one at a time, CONC-001):
+# versionConflictTest has two. The scenarios of withdraw, messages from outside and the event-based gateway have one.
+# The cancel of a scope is left out.
 SCENARIOS=(
   happyPathTest crashBeforeDispatchTest zombieWorkerTest crashBeforeHandOutTest duplicateReportTest
   retriesExhaustedTest lateLastAttemptTest heldBackThenCrashTest lastAttemptNotHeldBackTest
   storeErrorDurableTest storeErrorHaltsDispatchTest storeErrorHaltsFiringTest storeErrorLostTest
   timerTest timerNotBeforeDeadlineTest timerOnceTest
 )
+WORKFLOW_SCENARIOS=(
+  timerWinsRaceTest withdrawWinsRaceTest withdrawBeforeDeadlineTest crashAfterWithdrawTest
+  crashBeforeWithdrawRetryTest effectWithdrawnTest timerAfterWithdrawTest leasedBeforeWithdrawTest
+  messageBufferedTest messageDuplicateTest messageBusyTest messageAfterCompletionTest completeWithMessageTest
+  messageIdsDurableTest messageIdAcrossNamesTest messageAgainAfterCompletionTest
+  gatewayMessageWinsTest gatewayTimerWinsTest
+)
+MESSAGE_SCENARIOS=(messageWakesTest)
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -46,10 +56,12 @@ trap 'rm -rf "$raw"' EXIT
 
 # Drops the empty state that ends a scenario whose last step must fail (`.fail()`), the stuttering at the end of a
 # run (the action `quiescent` repeats a final state), the metadata of the tool (it carries the time of the run) and
-# the whitespace.
+# the whitespace. Adds to the metadata the constants of the module the trace comes from that the driver of the tests
+# needs for its net (`constants`): the instances that may request effects and the budgets of effects, timers and
+# catches.
 tidy() {
   python3 - "$1" "$2" <<'EOF'
-import json, sys
+import json, re, sys
 src, dst = sys.argv[1], sys.argv[2]
 t = json.load(open(src))
 states = t["states"]
@@ -59,20 +71,35 @@ for s in states:
     s.pop("#meta", None)
 while len(states) > 1 and states[-1] == states[-2]:
     states.pop()
-t["#meta"] = {"format": "ITF", "source": t["#meta"].get("source", "")}
+module = t["vars"][0].split("::")[0]
+blocks = {}
+for f in ["checks.qnt", "scenarios.qnt", "mutants.qnt"]:
+    blocks.update(re.findall(r'module (\w+) \{\n  import protocol\((.*?)\)\.\* from', open(f).read(), re.S))
+consts = dict(re.findall(r'(\w+) = (.*?),?\n', blocks[module]))
+constants = {k: int(consts[k]) for k in ["MAX_EFFECTS", "MAX_TIMERS", "MAX_CATCHES"]}
+constants["EFFECT_INSTANCES"] = re.findall(r'"(\w+)"', consts["EFFECT_INSTANCES"])
+t["#meta"] = {"format": "ITF", "source": t["#meta"].get("source", ""), "constants": constants}
 json.dump(t, open(dst, "w"), separators=(",", ":"), sort_keys=True)
 EOF
 }
 
 echo "== scenarios"
-match="^($(IFS='|'; echo "${SCENARIOS[*]}"))\$"
-"${QUINT[@]}" test scenarios.qnt --main=scenarios --match="$match" --max-samples=1 --seed="$seed" \
-  --out-itf="$raw/{test}.itf.json" >/dev/null || fail "scenarios"
-for t in "${SCENARIOS[@]}"; do
-  [[ -f "$raw/$t.itf.json" ]] || fail "no trace of $t"
-  tidy "$raw/$t.itf.json" "$out/scenarios/$t.itf.json"
-done
-echo "${#SCENARIOS[@]} scenarios"
+# Writes the traces of the scenarios of module $1, named in the remaining arguments.
+scenarios() {
+  local module=$1
+  shift
+  local match="^($(IFS='|'; echo "$*"))\$"
+  "${QUINT[@]}" test scenarios.qnt --main="$module" --match="$match" --max-samples=1 --seed="$seed" \
+    --out-itf="$raw/{test}.itf.json" >/dev/null || fail "scenarios of $module"
+  for t in "$@"; do
+    [[ -f "$raw/$t.itf.json" ]] || fail "no trace of $t"
+    tidy "$raw/$t.itf.json" "$out/scenarios/$t.itf.json"
+  done
+}
+scenarios scenarios "${SCENARIOS[@]}"
+scenarios workflowScenarios "${WORKFLOW_SCENARIOS[@]}"
+scenarios messageScenarios "${MESSAGE_SCENARIOS[@]}"
+echo "$((${#SCENARIOS[@]} + ${#WORKFLOW_SCENARIOS[@]} + ${#MESSAGE_SCENARIOS[@]})) scenarios"
 
 echo "== simulation"
 "${QUINT[@]}" run checks.qnt --main=shell --invariant=Safety --max-steps="$SIM_STEPS" \
@@ -86,7 +113,7 @@ echo "$SIM_TRACES runs"
 echo "== mutants"
 n=0
 while read -r name expected config; do
-  [[ "$config" == effects && "$expected" != terminal ]] || continue
+  [[ "$config" =~ ^(effects|withdraw|gateway)$ && "$expected" != terminal ]] || continue
   if "${QUINT[@]}" run mutants.qnt --main="shell_$name" --invariant="$expected" --max-steps="$SIM_STEPS" \
       --max-samples=5000 --seed="$seed" --out-itf="$raw/mutant.itf.json" >/dev/null 2>&1; then
     echo "skip $name (no violation of $expected found)"

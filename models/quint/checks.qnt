@@ -57,9 +57,12 @@ module effects {
   ).* from "./protocol"
 }
 
-/// `effects` with one shell worker, for the model-based tests of the shell: the shell works on an instance with one
-/// firing worker at a time (CONC-001), so two workers on the one instance are not a run of the shell. The version
-/// check still meets conflicts: an inbox token may commit between the read of a firing and its commit.
+/// `effects` with one shell worker, withdraw and a message from outside, for the model-based tests of the shell: the
+/// shell works on an instance with one firing worker at a time (CONC-001), so two workers on the one instance are not
+/// a run of the shell. The version check still meets conflicts: an inbox token or a message may commit between the
+/// read of a firing and its commit. Firings may withdraw the effect and the timer (NET-010, FIRE-012); one catch waits
+/// for a message `pay`, of which the sender sends two, each up to twice, so that the store answers accepted, already
+/// accepted, busy and complete (STORE-012, EXEC-006). The cancel of a scope is left out.
 module shell {
   import protocol(
     INSTANCES = Set("a"),
@@ -75,12 +78,12 @@ module shell {
     MAX_REPORTS = 2,
     MAX_CRASHES = 1,
     MAX_STORE_ERRORS = 1,
-    WITHDRAW_PLACES = Set(),
+    WITHDRAW_PLACES = Set("results", "timers"),
     CANCEL_PLACES = Set(),
-    MESSAGE_NAMES = Set(),
-    EXTERNAL = Set(),
-    MAX_SENDS = 0,
-    MAX_CATCHES = 0,
+    MESSAGE_NAMES = Set("pay"),
+    EXTERNAL = Set(("pay", 0), ("pay", 1)),
+    MAX_SENDS = 2,
+    MAX_CATCHES = 1,
     BUGS = Set()
   ).* from "./protocol"
 }

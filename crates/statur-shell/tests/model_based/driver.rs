@@ -2,14 +2,14 @@
 //! ITF trace, step by step against the state machine of the shell over a store, and compares the two after every
 //! step.
 //!
-//! **The net.** The model's net core is abstract: an instance may request one effect, set one timer, consume the
-//! oldest token of an inbox place, or complete once it has no token and no open outbox entry. [`net`] is a net with
-//! exactly these choices: the places `E0`/`T0` hold the budget of the effect and the timer, `E1`/`T1` stand for an
-//! effect or a timer under way (requested, and not yet answered or not yet consumed), and `ED`/`TD` for one that is
-//! done; the four `FINISH` transitions consume what is left of `E0`/`ED` and `T0`/`TD`. A finishing transition is
-//! enabled exactly when the model's completion is, and its firing leaves the instance without a token, so the store
-//! completes it in the same transaction (FIRE-008): the model's `complete` record corresponds to the firing of a
-//! finishing transition and the completion record after it. Every other firing corresponds to one record.
+//! **The net.** The model's net core is abstract: an instance may request effects, set timers and begin catches up
+//! to its budgets, consume the oldest token of an inbox place, withdraw the results or the timers, catch the oldest
+//! message of a message place, or complete once nothing is under way. [`Shape`] is a net with exactly these choices,
+//! built from the budgets that the trace names in its metadata and the message names of its state: a finishing
+//! transition is enabled exactly when the model's completion is, and its firing leaves the instance without a token
+//! outside the message places, so the store completes it in the same transaction (FIRE-008): the model's `complete`
+//! record corresponds to the firing of a finishing transition and the completion record after it. Every other firing
+//! corresponds to one record.
 //!
 //! **The steps.** Traces of `quint test` carry no action names, so the driver infers the action of every step from
 //! the change of state (the phase of a shell worker, the clock, the reports, the attempts of the outbox entries, ...)
@@ -28,33 +28,38 @@
 //! | `timerFire` | the timer service writes the timer token |
 //! | `tick` | the clock moves by one tick, [`TICK`] milliseconds |
 //! | `crash` | the machine and everything under way are dropped, the store is reopened and the machine starts again |
+//! | `receiveMessage` | the store takes the message as `Engine::message` does, and an accepted message wakes the instance |
 //!
 //! The model lets the shell hand an attempt out at any time before it watches the expiry; the shell decides when the
 //! machine takes the reply to the lease (CONC-010). The driver gives the reply as late as the model's step allows: a
 //! `holdBack` and the `dispatch` of the last attempt at the current time, the `dispatch` of an earlier attempt at the
 //! time of the lease (the machine took the reply at once, and the attempt reached its worker later). The shell must
-//! then hand out or hold back as the model did.
+//! then hand out or hold back as the model did. A firing that withdraws an entry keeps its reply for the model's
+//! `reply`: from then on the shell must ask nothing for the entry (FIRE-012, CONC-010).
 //!
 //! **The comparison.** After every step the durable state of the store is projected onto the model's (versions,
-//! journals, inbox tokens, outbox entries with attempts and leases, completion) and must be equal. Of the volatile
-//! state the driver compares what the shell exposes: whether the machine has stopped, the attempts handed out, the
-//! replies, the ready hints of instances that no worker holds, and that the timer service writes no token and the
-//! effect worker expires no lease before the model may.
+//! journals with the accepted messages, inbox and message tokens, outbox entries with attempts, leases and outcomes,
+//! completion) and must be equal. Of the volatile state the driver compares what the shell exposes: whether the
+//! machine has stopped, the attempts handed out, the replies, the answers to senders of messages, the ready hints of
+//! instances that no worker holds, the watched leases, and that the timer service writes no token and the effect
+//! worker expires no lease before the model may. After the last step the clock passes every deadline and lease, and
+//! the shell must still ask nothing for the entries it has seen withdrawn.
 
 use super::itf::{Trace, Value};
 use crate::common::transition;
-use statur_core::net::{Net, Request, Timestamp};
+use statur_core::net::{Net, Request, Timestamp, Transition};
 use statur_shell::choice;
 use statur_shell::effects::{self, Report};
+use statur_shell::engine::{Delivery, Rejection};
 use statur_shell::machine::{self, Command, Event, Last, Machine, Notice, Plan, Prepared};
 use statur_shell::read::{self, View};
 use statur_shell::{outbox, timers};
 use statur_store::driver::{Description, TransitionSpec};
 use statur_store::fault::{Durability, Kind};
 use statur_store::{
-    Answer, Attempt, Commit, Data, Deployed, EffectSpec, EntryKind, EntryState, Fault, Faulty,
-    FireArgs, Instance, InstanceId, OutboxEntry, OutboxId, Outcome, ProcessId, Record, Store,
-    StoreError, Version,
+    Answer, Attempt, Bundle, Commit, Data, Deployed, EffectSpec, EntryKind, EntryState, Fault,
+    Faulty, FireArgs, InboxKind, Instance, InstanceId, Message, OutboxEntry, OutboxId, Outcome,
+    Process, ProcessId, Record, Store, StoreError, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -66,7 +71,7 @@ pub const TICK: Timestamp = 1000;
 pub const LEASE_TICKS: u64 = 1;
 pub const MAX_ATTEMPTS: Attempt = 2;
 
-/// Places of [`net`].
+/// Places of the abstract net (see [`Shape`]); the message places follow from [`MESSAGES`] on, one per message name.
 const E0: usize = 0;
 const E1: usize = 1;
 const ED: usize = 2;
@@ -76,54 +81,240 @@ const T0: usize = 5;
 const T1: usize = 6;
 const TD: usize = 7;
 const TIM: usize = 8;
-const PLACES: usize = 9;
+const C0: usize = 9;
+const C1: usize = 10;
+const CD: usize = 11;
+const RUN: usize = 12;
+const MESSAGES: usize = 13;
 
-/// Transitions of [`net`].
+/// Transitions of the abstract net with a fixed index; the withdraws, catches and finishing transitions follow.
 const REQUEST: usize = 0;
 const SET_TIMER: usize = 1;
 const TAKE_RESULT: usize = 2;
 const TAKE_FAILURE: usize = 3;
 const TAKE_TIMER: usize = 4;
-const FINISH: [usize; 4] = [5, 6, 7, 8];
+const AWAIT: usize = 5;
 
-/// The net of the model's abstract net core, with a timer of `deadline` ticks (see the module documentation).
-pub fn net(deadline: u64) -> Net {
-    let t = |pre: &[(usize, usize)], post: &[(usize, usize)], requests| {
-        transition(PLACES, pre, post, requests)
-    };
-    Net::new(
-        PLACES,
-        vec![RES, FAIL, TIM],
-        vec![
-            t(
-                &[(E0, 1)],
-                &[(E1, 1)],
-                vec![Request::Effect {
-                    result: RES,
-                    failure: FAIL,
-                }],
-            ),
-            t(
-                &[(T0, 1)],
-                &[(T1, 1)],
-                vec![Request::Timer {
-                    place: TIM,
-                    duration: deadline * TICK,
-                }],
-            ),
-            t(&[(RES, 1), (E1, 1)], &[(ED, 1)], vec![]),
-            t(&[(FAIL, 1), (E1, 1)], &[(ED, 1)], vec![]),
-            t(&[(TIM, 1), (T1, 1)], &[(TD, 1)], vec![]),
-            t(&[(E0, 1), (T0, 1)], &[], vec![]),
-            t(&[(E0, 1), (TD, 1)], &[], vec![]),
-            t(&[(ED, 1), (T0, 1)], &[], vec![]),
-            t(&[(ED, 1), (TD, 1)], &[], vec![]),
-        ],
-    )
-    .unwrap()
+/// The budgets of an instance in the model: how many effects it may request (`MAX_EFFECTS` if it is one of
+/// `EFFECT_INSTANCES`, else none), timers it may set (`MAX_TIMERS`) and catches it may begin (`MAX_CATCHES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budgets {
+    pub effects: usize,
+    pub timers: usize,
+    pub catches: usize,
 }
 
-/// The description of [`net`]: the effect has the model's attempt limit and lease (CONC-008).
+/// What a transition of the abstract net stands for: the kind of the model's firing, its place (the place of a
+/// consumption, a withdraw or a catch, else empty) and, for a withdraw, how many effects or timers under way it takes
+/// back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fires {
+    kind: &'static str,
+    place: String,
+    weight: usize,
+}
+
+/// The net of the model's abstract net core for one instance, with its initial counts and its message places.
+///
+/// The budget of each kind of request is a place with one token per request: `E0` for effects, `T0` for timers, `C0`
+/// for catches. A token moves to `E1`, `T1` or `C1` while its effect, timer or catch is under way (requested, and not
+/// yet answered and consumed, or withdrawn; begun and not yet caught), and on to `ED`, `TD` or `CD` once it is done.
+/// The inbox places are `RES` and `FAIL` (the model's `results`), `TIM` (`timers`) and one message place per message
+/// name. The transitions:
+///
+/// - `REQUEST`, `SET_TIMER`, `AWAIT`: from the budget to under way, with the request of an effect or a timer;
+/// - `TAKE_RESULT`, `TAKE_FAILURE`, `TAKE_TIMER`: a token of the inbox place and one under way to done (the model's
+///   consumption);
+/// - one withdraw per place and number `j` of requests under way: `j` tokens from `E1` (or `T1`) to `ED` (or `TD`),
+///   with a reset of `RES` and `FAIL` (or `TIM`); the driver takes the one for all that are under way, as the model's
+///   withdraw takes back the place and every open entry that answers into it (NET-010, FIRE-012);
+/// - one catch per message place: a token of the place and one of `C1` to `CD`;
+/// - one finishing transition per way to split each budget between its budget place and its done place, which also
+///   takes the token of `RUN`.
+///
+/// A finishing transition is enabled exactly when the model's completion is (no effect, timer or catch under way, so
+/// no token in an inbox place outside the message places and no open entry), and its firing leaves the instance
+/// without a token outside the message places, so the store completes it in the same transaction (FIRE-008, EXEC-007):
+/// the model's `complete` record corresponds to the firing of a finishing transition and the completion record after
+/// it. Every other firing of the model is enabled exactly when its transition is, and corresponds to one record.
+pub struct Shape {
+    pub net: Net,
+    pub counts: Vec<usize>,
+    /// The kinds of the message places, by place.
+    pub inbox: BTreeMap<usize, InboxKind>,
+    /// The message names, the name of place `MESSAGES + k` at `k`.
+    names: Vec<String>,
+    /// What each transition stands for.
+    fires: Vec<Fires>,
+}
+
+impl Shape {
+    /// The net for an instance with `budgets` and the message places `names`, with timers of `deadline` ticks.
+    pub fn new(budgets: Budgets, names: &[String], deadline: u64) -> Shape {
+        let places = MESSAGES + names.len();
+        let mut transitions = Vec::new();
+        let mut fires = Vec::new();
+        let mut add = |kind: &'static str,
+                       place: &str,
+                       weight: usize,
+                       pre: &[(usize, usize)],
+                       post: &[(usize, usize)],
+                       requests: Vec<Request>,
+                       withdraw: Vec<usize>| {
+            let pre: Vec<_> = pre.iter().copied().filter(|&(_, w)| w > 0).collect();
+            let post: Vec<_> = post.iter().copied().filter(|&(_, w)| w > 0).collect();
+            transitions.push(Transition {
+                withdraw,
+                ..transition(places, &pre, &post, requests)
+            });
+            fires.push(Fires {
+                kind,
+                place: place.to_string(),
+                weight,
+            });
+        };
+        let effect = Request::Effect {
+            result: RES,
+            failure: FAIL,
+        };
+        let timer = Request::Timer {
+            place: TIM,
+            duration: deadline * TICK,
+        };
+        add(
+            "effect",
+            "",
+            0,
+            &[(E0, 1)],
+            &[(E1, 1)],
+            vec![effect],
+            vec![],
+        );
+        add("timer", "", 0, &[(T0, 1)], &[(T1, 1)], vec![timer], vec![]);
+        add(
+            "consume",
+            "results",
+            0,
+            &[(RES, 1), (E1, 1)],
+            &[(ED, 1)],
+            vec![],
+            vec![],
+        );
+        add(
+            "consume",
+            "results",
+            0,
+            &[(FAIL, 1), (E1, 1)],
+            &[(ED, 1)],
+            vec![],
+            vec![],
+        );
+        add(
+            "consume",
+            "timers",
+            0,
+            &[(TIM, 1), (T1, 1)],
+            &[(TD, 1)],
+            vec![],
+            vec![],
+        );
+        add("await", "", 0, &[(C0, 1)], &[(C1, 1)], vec![], vec![]);
+        for j in 1..=budgets.effects {
+            add(
+                "withdraw",
+                "results",
+                j,
+                &[(E1, j)],
+                &[(ED, j)],
+                vec![],
+                vec![RES, FAIL],
+            );
+        }
+        for j in 1..=budgets.timers {
+            add(
+                "withdraw",
+                "timers",
+                j,
+                &[(T1, j)],
+                &[(TD, j)],
+                vec![],
+                vec![TIM],
+            );
+        }
+        for (k, name) in names.iter().enumerate() {
+            add(
+                "catch",
+                name,
+                0,
+                &[(C1, 1), (MESSAGES + k, 1)],
+                &[(CD, 1)],
+                vec![],
+                vec![],
+            );
+        }
+        for e in 0..=budgets.effects {
+            for t in 0..=budgets.timers {
+                for c in 0..=budgets.catches {
+                    let pre = [
+                        (RUN, 1),
+                        (E0, e),
+                        (ED, budgets.effects - e),
+                        (T0, t),
+                        (TD, budgets.timers - t),
+                        (C0, c),
+                        (CD, budgets.catches - c),
+                    ];
+                    add("complete", "", 0, &pre, &[], vec![], vec![]);
+                }
+            }
+        }
+        let mut inbox_places = vec![RES, FAIL, TIM];
+        inbox_places.extend((0..names.len()).map(|k| MESSAGES + k));
+        let net = Net::new(places, inbox_places, transitions).unwrap();
+        let mut counts = vec![0; places];
+        counts[E0] = budgets.effects;
+        counts[T0] = budgets.timers;
+        counts[C0] = budgets.catches;
+        counts[RUN] = 1;
+        let inbox = names
+            .iter()
+            .enumerate()
+            .map(|(k, name)| {
+                (
+                    MESSAGES + k,
+                    InboxKind::Message {
+                        name: name.clone(),
+                        writes: Default::default(),
+                    },
+                )
+            })
+            .collect();
+        Shape {
+            net,
+            counts,
+            inbox,
+            names: names.to_vec(),
+            fires,
+        }
+    }
+
+    /// The message name of place `place`, if it is a message place.
+    fn name_of(&self, place: usize) -> Option<&str> {
+        place
+            .checked_sub(MESSAGES)
+            .and_then(|k| self.names.get(k))
+            .map(String::as_str)
+    }
+
+    /// The transition that stands for a firing of `kind` in `place` that takes back `weight` requests.
+    fn find(&self, kind: &str, place: &str, weight: usize) -> Option<usize> {
+        self.fires
+            .iter()
+            .position(|f| f.kind == kind && f.place == place && f.weight == weight)
+    }
+}
+
+/// The description of the abstract net: the effect has the model's attempt limit and lease (CONC-008).
 pub fn description() -> Description {
     Description {
         schema: Default::default(),
@@ -141,18 +332,11 @@ pub fn description() -> Description {
     }
 }
 
-/// The initial counts of an instance of [`net`]: the budget of one effect and one timer.
-fn counts() -> Vec<usize> {
-    let mut c = vec![0; PLACES];
-    c[E0] = 1;
-    c[T0] = 1;
-    c
-}
-
 /// How a replay ended early.
 #[derive(Debug)]
 pub enum Divergence {
-    /// The step is not one the shell can take by design (two shell workers on one instance, a message).
+    /// The step is not one the shell can take by design (two shell workers on one instance, a message between
+    /// instances).
     NotShellRun { step: usize, why: String },
     /// The driver cannot tell which action the step takes: the trace is of another model, or the model has an
     /// action the driver does not know.
@@ -212,6 +396,7 @@ enum Action {
     Recheck,
     Commit {
         inst: String,
+        firing: Value,
         error: Option<Durability>,
     },
     Reply {
@@ -240,8 +425,14 @@ enum Action {
     },
     Tick,
     Crash,
+    /// A sender outside the engine sends a message.
+    Receive {
+        inst: String,
+        name: String,
+        mid: i64,
+    },
     /// A step of message delivery between instances, which the shell does not have yet.
-    Message,
+    Deliver,
     Stutter,
 }
 
@@ -252,7 +443,9 @@ impl Action {
             Action::Begin { .. } => "begin".into(),
             Action::ClearHint { .. } => "clearHint".into(),
             Action::Recheck => "recheck".into(),
-            Action::Commit { error: None, inst } => {
+            Action::Commit {
+                error: None, inst, ..
+            } => {
                 let replying = next
                     .get("shell")
                     .get("workers")
@@ -290,7 +483,8 @@ impl Action {
             Action::TimerFire { .. } => "timerFire".into(),
             Action::Tick => "tick".into(),
             Action::Crash => "crash".into(),
-            Action::Message => "message".into(),
+            Action::Receive { .. } => "receiveMessage".into(),
+            Action::Deliver => "deliver".into(),
             Action::Stutter => "stutter".into(),
         }
     }
@@ -310,7 +504,8 @@ impl Action {
                 firing.get("place").str()
             ),
             Action::ClearHint { inst } => format!("clearHint({inst})"),
-            Action::Commit { inst, error } => format!("commit({inst}, {error:?})"),
+            Action::Commit { inst, error, .. } => format!("commit({inst}, {error:?})"),
+            Action::Receive { inst, name, mid } => format!("receiveMessage({inst}, {name}, {mid})"),
             Action::Reply { inst } => format!("reply({inst})"),
             other => format!("{other:?}"),
         }
@@ -369,6 +564,7 @@ fn infer(prev: &Value, next: &Value) -> Result<Action, String> {
             ("checking", "idle") => Action::Recheck,
             ("fired", _) => Action::Commit {
                 inst: inst(before),
+                firing: before.get("firing").clone(),
                 error: (ng.get("storeErrors").int() > pg.get("storeErrors").int()).then(|| {
                     if prev.get("db") != next.get("db") {
                         Durability::Durable
@@ -385,8 +581,18 @@ fn infer(prev: &Value, next: &Value) -> Result<Action, String> {
     if ne.get("now").int() != pe.get("now").int() {
         return Ok(Action::Tick);
     }
+    for (k, n) in ne.get("sent").pairs() {
+        if pe.get("sent").at(k) != Some(n) {
+            let t = k.items();
+            return Ok(Action::Receive {
+                inst: t[0].str().to_string(),
+                name: t[1].str().to_string(),
+                mid: t[2].int(),
+            });
+        }
+    }
     if ns.get("toClose") != ps.get("toClose") || ns.get("inFlight") != ps.get("inFlight") {
-        return Ok(Action::Message);
+        return Ok(Action::Deliver);
     }
     for (k, n) in ne.get("reports").pairs() {
         if pe.get("reports").at(k) != Some(n) {
@@ -419,7 +625,7 @@ fn infer(prev: &Value, next: &Value) -> Result<Action, String> {
             "effect" if before.get("attempt").int() == 0 => return Ok(Action::Issue { id }),
             "effect" => return Ok(Action::Expire { id }),
             "timer" => return Ok(Action::TimerFire { id }),
-            "message" => return Ok(Action::Message),
+            "message" => return Ok(Action::Deliver),
             other => return Err(format!("an outbox entry of kind {other} changed")),
         }
     }
@@ -468,7 +674,7 @@ struct Durable {
 struct Inst {
     version: i64,
     journal: Vec<Rec>,
-    /// The tokens of the inbox places `results` and `timers`, in commit order.
+    /// The tokens of the inbox places `results` and `timers` and of the message places, by place, in commit order.
     inbox: BTreeMap<String, Vec<Tok>>,
     done: bool,
 }
@@ -490,6 +696,8 @@ struct Tok {
     src: ModelId,
     attempt: i64,
     deadline: i64,
+    /// The id of a message from outside.
+    mid: i64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -517,6 +725,11 @@ fn model_tok(t: &Value) -> Tok {
         } else {
             -1
         },
+        mid: if kind == "external" {
+            t.get("mid").int()
+        } else {
+            -1
+        },
         src: model_id(t.get("src")),
         kind,
     }
@@ -539,7 +752,7 @@ fn model_durable(state: &Value) -> Durable {
                     Rec {
                         base: r.get("base").int(),
                         place: r.get("place").str().to_string(),
-                        token: matches!(kind.as_str(), "consume" | "inbox")
+                        token: matches!(kind.as_str(), "consume" | "catch" | "inbox")
                             .then(|| model_tok(r.get("token"))),
                         deadline: if kind == "timer" {
                             r.get("deadline").int()
@@ -627,7 +840,7 @@ struct Step<'a> {
 pub struct Driver<S: Store> {
     store: Option<Faulty<S>>,
     reopen: Box<dyn Fn(S) -> S>,
-    net: Net,
+    shape: Shape,
     description: Description,
     config: machine::Config,
     machine: Machine,
@@ -650,8 +863,15 @@ pub struct Driver<S: Store> {
     timer_wake: Option<Timestamp>,
     now: Timestamp,
     ids: BTreeMap<String, InstanceId>,
-    /// Whether the current step was a `clearHint` of an instance that the shell has already forgotten as complete.
-    cleared_complete: bool,
+    /// The entries that the machine has been told a firing withdrew, and what the shell asked for them afterwards: a
+    /// timer token, a lease or a hand-out (FIRE-012, CONC-010: nothing is carried out for them any more).
+    seen_closed: BTreeSet<OutboxId>,
+    after_closing: Vec<String>,
+    /// The answers to the senders of messages from outside: instance, name, message id and outcome.
+    answered: BTreeSet<(String, String, i64, String)>,
+    /// The kind of the current step for the statistics, where it is not that of its action: a `clearHint` of an
+    /// instance that the shell has already forgotten as complete, a message by its answer.
+    kind: Option<String>,
 }
 
 impl<S: Store> Driver<S> {
@@ -662,7 +882,15 @@ impl<S: Store> Driver<S> {
         let mut d = Driver {
             store: Some(Faulty::new(store)),
             reopen: Box::new(reopen),
-            net: net(1),
+            shape: Shape::new(
+                Budgets {
+                    effects: 0,
+                    timers: 0,
+                    catches: 0,
+                },
+                &[],
+                1,
+            ),
             description: description(),
             config,
             machine,
@@ -678,7 +906,10 @@ impl<S: Store> Driver<S> {
             timer_wake: None,
             now: 0,
             ids: BTreeMap::new(),
-            cleared_complete: false,
+            seen_closed: BTreeSet::new(),
+            after_closing: Vec::new(),
+            answered: BTreeSet::new(),
+            kind: None,
         };
         d.take(commands);
         d
@@ -702,14 +933,68 @@ impl<S: Store> Driver<S> {
             deadlines.len() <= 1,
             "one net serves one deadline: {deadlines:?}"
         );
-        self.net = net(deadlines.first().map_or(1, |&d| d as u64));
-        // The net of the run, as a process version of its own.
-        let process = crate::common::deploy(
-            self.store.as_mut().unwrap(),
-            &self.net,
-            &counts(),
-            &self.description,
+        // The budgets and the message places of the instances, the same for all.
+        let constants = trace.meta.get("constants");
+        let effect_instances: BTreeSet<&str> = constants
+            .get("EFFECT_INSTANCES")
+            .items()
+            .iter()
+            .map(Value::str)
+            .collect();
+        let budgets: BTreeSet<_> = first
+            .get("db")
+            .get("store")
+            .pairs()
+            .iter()
+            .map(|(name, inst)| {
+                let budget = |k: &str| constants.get(k).int() as usize;
+                let names: Vec<String> = inst
+                    .get("m")
+                    .get("inbox")
+                    .pairs()
+                    .iter()
+                    .map(|(p, _)| p.str().to_string())
+                    .filter(|p| !["results", "messages", "timers"].contains(&p.as_str()))
+                    .collect();
+                let effects = if effect_instances.contains(name.str()) {
+                    budget("MAX_EFFECTS")
+                } else {
+                    0
+                };
+                let budgets = Budgets {
+                    effects,
+                    timers: budget("MAX_TIMERS"),
+                    catches: budget("MAX_CATCHES"),
+                };
+                (budgets.effects, budgets.timers, budgets.catches, names)
+            })
+            .collect();
+        assert!(
+            budgets.len() == 1,
+            "one net serves instances of the same budgets: {budgets:?}"
         );
+        let (effects, timers, catches, mut names) = budgets.into_iter().next().unwrap();
+        names.sort();
+        let budgets = Budgets {
+            effects,
+            timers,
+            catches,
+        };
+        self.shape = Shape::new(budgets, &names, deadlines.first().map_or(1, |&d| d as u64));
+        // The net of the run, as a process version of its own, with its message places.
+        let mut process = Process::from_net(
+            "test",
+            &self.shape.net,
+            &self.shape.counts,
+            self.description.clone(),
+        );
+        process.inbox.extend(self.shape.inbox.clone());
+        let process = self
+            .store()
+            .deploy(&Bundle::of(vec![process]))
+            .unwrap()
+            .processes[0]
+            .id;
         for (name, inst) in first.get("db").get("store").pairs() {
             assert_eq!(
                 inst.get("version").int(),
@@ -739,22 +1024,52 @@ impl<S: Store> Driver<S> {
             let action =
                 infer(prev, next).map_err(|why| Divergence::Unknown { step: index, why })?;
             self.notices.clear();
-            self.cleared_complete = false;
+            self.kind = None;
             let step = Step {
                 index,
                 action: &action,
             };
-            self.apply(&action, prev, &step)?;
-            let kind = if self.cleared_complete {
-                "clearHint-complete".to_string()
-            } else {
-                action.kind(next)
-            };
+            self.apply(&action, prev, next, &step)?;
+            let kind = self.kind.take().unwrap_or_else(|| action.kind(next));
+            // A committed firing also counts by its kind and place, so that the coverage sees withdraws and catches.
+            if let (Action::Commit { firing, .. }, "commit") = (&action, kind.as_str()) {
+                let mut fired = format!("fired-{}", firing.get("kind").str());
+                if firing.get("kind").str() == "withdraw" {
+                    fired = format!("{fired}-{}", firing.get("place").str());
+                }
+                *stats.steps.entry(fired).or_default() += 1;
+            }
             *stats.steps.entry(kind).or_default() += 1;
             self.poke_timers();
+            self.refuse_closed_timers(&step)?;
             self.check(next, &step)?;
         }
+        self.sweep(trace.states.len() - 1)?;
         Ok(stats)
+    }
+
+    /// After the last step the clock passes every deadline and lease: the shell must not ask for a timer token, a lease
+    /// or a hand-out of an entry whose withdraw it has seen (FIRE-012, CONC-010). Within the run such a request may
+    /// never come, since the clock moves only while something is pending in the model.
+    fn sweep(&mut self, last: usize) -> Result<(), Divergence> {
+        if self.machine.is_stopped() {
+            return Ok(());
+        }
+        let later = self.now + 1000 * TICK;
+        self.event(Event::Timers(timers::Event::Now(later)));
+        self.event(Event::Effects(effects::Event::Now(later)));
+        if self.after_closing.is_empty() {
+            Ok(())
+        } else {
+            Err(Divergence::Mismatch {
+                step: last,
+                action: "the clock passes every deadline and lease".to_string(),
+                why: format!(
+                    "the shell asks for withdrawn entries after it has seen their closing: {:?}",
+                    self.after_closing
+                ),
+            })
+        }
     }
 
     fn mismatch(&self, step: &Step, why: impl Into<String>) -> Divergence {
@@ -771,8 +1086,34 @@ impl<S: Store> Driver<S> {
         self.take(commands);
     }
 
+    /// Gives the machine the reply of a commit of instance `id`.
+    fn reply(&mut self, id: InstanceId, result: Result<Commit, StoreError>) {
+        if let Ok(commit) = &result {
+            self.seen_closed.extend(commit.withdrawn.iter().copied());
+        }
+        self.event(Event::Fired { id, result });
+    }
+
     fn take(&mut self, commands: Vec<Command>) {
         let mut returned = Vec::new();
+        for c in &commands {
+            let asked = match c {
+                Command::Outbox(outbox::Command::Timers(timers::Command::Answer(e))) => {
+                    Some(("a timer token", *e))
+                }
+                Command::Outbox(outbox::Command::Effects(effects::Command::Lease {
+                    entry,
+                    ..
+                })) => Some(("a lease", *entry)),
+                Command::Outbox(outbox::Command::Effects(effects::Command::HandOut(call))) => {
+                    Some(("a hand-out", call.entry))
+                }
+                _ => None,
+            };
+            if let Some((what, e)) = asked.filter(|(_, e)| self.seen_closed.contains(e)) {
+                self.after_closing.push(format!("{what} of {e}"));
+            }
+        }
         for c in commands {
             match c {
                 Command::Notify(n) => {
@@ -811,15 +1152,60 @@ impl<S: Store> Driver<S> {
         }
     }
 
-    /// Gives the machine the replies of commits it has not taken yet: a later step needs the outbox entries they
-    /// created. The model may take its `reply` later; the reply is then already given.
+    /// Gives the machine the replies of commits it has not taken yet that created outbox entries: a later step needs
+    /// those entries. The model may take its `reply` later; the reply is then already given. A commit that created
+    /// none, such as a withdraw, keeps its reply for the model's `reply`, so that the shell sees the closing of the
+    /// entries it withdrew when the model does (CONC-010).
     fn flush(&mut self) {
-        for (id, result) in std::mem::take(&mut self.fired) {
+        let creating: Vec<InstanceId> = self
+            .fired
+            .iter()
+            .filter(|(_, r)| r.as_ref().is_ok_and(|c| !c.entries.is_empty()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in creating {
+            let result = self.fired.remove(&id).unwrap();
             if let Ok(commit) = &result {
                 self.early.insert((id, commit.version));
             }
-            self.event(Event::Fired { id, result });
+            self.reply(id, result);
         }
+    }
+
+    /// Carries out the timer tokens that the timer service asked for entries that are closed by now: a firing withdrew
+    /// the timer before the machine took the reply of its commit. The store refuses each, and the machine is told;
+    /// the model has no step for them (STORE-010).
+    fn refuse_closed_timers(&mut self, step: &Step) -> Result<(), Divergence> {
+        let asked: Vec<OutboxId> = self
+            .pending
+            .iter()
+            .filter_map(|c| match c {
+                Command::Outbox(outbox::Command::Timers(timers::Command::Answer(e))) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        for entry in asked {
+            let open = self
+                .store()
+                .outbox(entry.instance)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.id == entry && e.state == EntryState::Open);
+            if open {
+                continue;
+            }
+            self.take_pending(|c| matches!(c, Command::Outbox(outbox::Command::Timers(timers::Command::Answer(e))) if *e == entry));
+            match self.store().answer(entry, Answer::Timer) {
+                Err(error) => self.event(Event::AnswerRefused { entry, error }),
+                Ok(_) => {
+                    return Err(self.mismatch(
+                        step,
+                        format!("the store takes a timer token for the closed entry {entry}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn inst(&self, name: &str) -> InstanceId {
@@ -870,7 +1256,13 @@ impl<S: Store> Driver<S> {
         }
     }
 
-    fn apply(&mut self, action: &Action, prev: &Value, step: &Step) -> Result<(), Divergence> {
+    fn apply(
+        &mut self,
+        action: &Action,
+        prev: &Value,
+        next: &Value,
+        step: &Step,
+    ) -> Result<(), Divergence> {
         match action {
             Action::Begin {
                 worker,
@@ -918,7 +1310,7 @@ impl<S: Store> Driver<S> {
                 let t = self
                     .transition_for(firing, &instance)
                     .map_err(|w| self.mismatch(step, w))?;
-                let Some(binding) = instance.marking.lowest_binding(&self.net, t) else {
+                let Some(binding) = instance.marking.lowest_binding(&self.shape.net, t) else {
                     return Err(self.mismatch(step, format!("transition {t} is not enabled")));
                 };
                 let last = match last {
@@ -985,18 +1377,18 @@ impl<S: Store> Driver<S> {
                                 self.mismatch(step, format!("the shell does not read {inst}"))
                             );
                         }
-                        self.cleared_complete = true;
+                        self.kind = Some("clearHint-complete".to_string());
                     }
                 }
             }
             Action::Recheck | Action::Stutter => {}
-            Action::Message => {
+            Action::Deliver => {
                 return Err(Divergence::NotShellRun {
                     step: step.index,
                     why: "messages between instances are not part of the shell yet".into(),
                 });
             }
-            Action::Commit { inst, error } => {
+            Action::Commit { inst, error, .. } => {
                 let id = self.inst(inst);
                 let Some(Command::Fire { fire, .. }) =
                     self.take_pending(|c| matches!(c, Command::Fire { id: i, .. } if *i == id))
@@ -1017,18 +1409,50 @@ impl<S: Store> Driver<S> {
                     Ok(commit) if error.is_none() => {
                         self.fired.insert(id, Ok(commit));
                     }
-                    result => self.event(Event::Fired { id, result }),
+                    result => self.reply(id, result),
                 }
             }
             Action::Reply { inst } => {
                 let id = self.inst(inst);
                 match self.fired.remove(&id) {
-                    Some(result) => self.event(Event::Fired { id, result }),
+                    Some(result) => self.reply(id, result),
                     None if self.early.iter().any(|(i, _)| *i == id) => {}
                     None => {
                         return Err(
                             self.mismatch(step, format!("the shell has no reply for {inst}"))
                         );
+                    }
+                }
+                // CONC-010: once the shell has seen that the firing closed entries, it hands out no attempt for them.
+                // The leases of such attempts that wait for their reply leave the model's `toDispatch` with this step;
+                // the machine takes their replies now and must not hand the attempts out.
+                let (pd, nd) = (
+                    set_of(prev.get("shell").get("toDispatch")),
+                    set_of(next.get("shell").get("toDispatch")),
+                );
+                for k in pd.difference(&nd) {
+                    let t = k.items();
+                    let (id, attempt) = (model_id(&t[0]), t[1].int() as Attempt);
+                    let entry = self.entry(&id);
+                    let Some((result, _)) = entry.and_then(|e| self.leases.remove(&e)) else {
+                        return Err(
+                            self.mismatch(step, format!("no lease of {id:?} waits for its reply"))
+                        );
+                    };
+                    let entry = entry.unwrap();
+                    let now = self.now;
+                    self.event(Event::Effects(effects::Event::Leased {
+                        entry,
+                        result,
+                        now,
+                    }));
+                    if self.handed.contains(&(entry, attempt)) {
+                        return Err(self.mismatch(
+                            step,
+                            format!(
+                                "the shell hands out attempt {attempt} of the closed entry {entry}"
+                            ),
+                        ));
                     }
                 }
             }
@@ -1184,6 +1608,62 @@ impl<S: Store> Driver<S> {
                     Err(error) => self.event(Event::AnswerRefused { entry, error }),
                 }
             }
+            Action::Receive { inst, name, mid } => {
+                // As `Engine::message` does: the store answers, the answer becomes a delivery, and an accepted message
+                // wakes its instance (STORE-012, EXEC-006, CONC-009).
+                let id = self.inst(inst);
+                let message = Message {
+                    name: name.clone(),
+                    id: mid.to_string(),
+                    time: self.now,
+                    values: Data::new(),
+                };
+                let answer = { self.store.as_mut().unwrap().message(id, &message) };
+                let delivery = Delivery::of(answer).map_err(|e| {
+                    self.mismatch(step, format!("the store fails the message: {e}"))
+                })?;
+                let outcome = match delivery {
+                    Delivery::Accepted(_) => {
+                        self.event(Event::Messaged(id));
+                        "accepted"
+                    }
+                    Delivery::AlreadyAccepted => "already",
+                    Delivery::Rejected(Rejection::Waiting) => "busy",
+                    Delivery::Rejected(Rejection::Complete) => "complete",
+                    Delivery::Rejected(r) => {
+                        return Err(self.mismatch(step, format!("the message is rejected: {r:?}")));
+                    }
+                };
+                // The model's answer is the one the step adds; a sender that sends again may get an answer it got
+                // before, which adds nothing.
+                let answers = |state: &Value| -> BTreeSet<String> {
+                    state
+                        .get("ghost")
+                        .get("answered")
+                        .items()
+                        .iter()
+                        .map(Value::items)
+                        .filter(|a| a[0].str() == inst && a[1].str() == name && a[2].int() == *mid)
+                        .map(|a| a[3].str().to_string())
+                        .collect()
+                };
+                let (before, after) = (answers(prev), answers(next));
+                let added: Vec<&String> = after.difference(&before).collect();
+                let fits = match added.as_slice() {
+                    [a] => a.as_str() == outcome,
+                    [] => after.contains(outcome),
+                    _ => false,
+                };
+                if !fits {
+                    return Err(self.mismatch(
+                        step,
+                        format!("the store answers {outcome}, the model {added:?} (given before: {before:?})"),
+                    ));
+                }
+                self.answered
+                    .insert((inst.clone(), name.clone(), *mid, outcome.to_string()));
+                self.kind = Some(format!("receiveMessage-{outcome}"));
+            }
             Action::Tick => self.now += TICK,
             Action::Crash => self.crash(),
         }
@@ -1208,24 +1688,47 @@ impl<S: Store> Driver<S> {
         self.take(commands);
     }
 
-    /// The transition of [`net`] for the model's firing `f`.
+    /// The transition of the abstract net for the model's firing `f` on `instance`.
     fn transition_for(&self, f: &Value, instance: &Instance) -> Result<usize, String> {
         let kind = f.get("kind").str();
-        Ok(match kind {
-            "effect" => REQUEST,
-            "timer" => SET_TIMER,
-            "consume" => match (f.get("place").str(), f.get("token").get("kind").str()) {
-                ("results", "result") => TAKE_RESULT,
-                ("results", "failure") => TAKE_FAILURE,
-                ("timers", _) => TAKE_TIMER,
+        let place = f.get("place").str();
+        let under_way = |p: usize| {
+            instance
+                .marking
+                .token_slice()
+                .iter()
+                .filter(|t| t.place == p)
+                .count()
+        };
+        let enabled = |t: &usize| {
+            instance
+                .marking
+                .lowest_binding(&self.shape.net, *t)
+                .is_some()
+        };
+        let found = match kind {
+            "effect" => Some(REQUEST),
+            "timer" => Some(SET_TIMER),
+            "await" => Some(AWAIT),
+            "consume" => match (place, f.get("token").get("kind").str()) {
+                ("results", "result") => Some(TAKE_RESULT),
+                ("results", "failure") => Some(TAKE_FAILURE),
+                ("timers", _) => Some(TAKE_TIMER),
                 (p, k) => return Err(format!("a consumption of a {k} token from {p}")),
             },
-            "complete" => *FINISH
-                .iter()
-                .find(|&&t| instance.marking.lowest_binding(&self.net, t).is_some())
-                .ok_or("no finishing transition is enabled")?,
+            "catch" => self.shape.find("catch", place, 0),
+            // All effects or timers under way are taken back.
+            "withdraw" => match place {
+                "results" => self.shape.find("withdraw", place, under_way(E1)),
+                "timers" => self.shape.find("withdraw", place, under_way(T1)),
+                p => return Err(format!("a withdraw of {p}")),
+            },
+            "complete" => (0..self.shape.fires.len())
+                .filter(|&t| self.shape.fires[t].kind == "complete")
+                .find(enabled),
             other => return Err(format!("a firing of kind {other}")),
-        })
+        };
+        found.ok_or_else(|| format!("no transition stands for the firing {kind} {place}"))
     }
 
     /// The durable state of the store, projected onto the model's. Three parts of a journal record are derived rather
@@ -1233,7 +1736,9 @@ impl<S: Store> Driver<S> {
     /// produced), the token a consumption takes is the oldest in the place by the journal (the binding is not
     /// mapped back), and the attempt of a result or failure token is the attempt of its entry (the store accepts a
     /// token only for the current attempt and keeps it when it closes the entry). With at most one token per inbox
-    /// place, as in the traces, the second is exact; a wrong token would show in the marking.
+    /// place, as in the traces, the second is exact; a wrong token would show in the marking. A message token carries
+    /// the message id as the model's `mid`, the ids are the model's written out; the accepted ids of an instance are
+    /// those of its message records.
     fn durable(&mut self) -> Result<Durable, StoreError> {
         let mut instances = BTreeMap::new();
         let mut outbox = BTreeMap::new();
@@ -1255,7 +1760,8 @@ impl<S: Store> Driver<S> {
             };
             let mut recs = Vec::new();
             let mut tokens: BTreeMap<OutboxId, Tok> = BTreeMap::new();
-            let mut queues: BTreeMap<&str, Vec<Tok>> = BTreeMap::new();
+            let mut messages: BTreeMap<String, Tok> = BTreeMap::new();
+            let mut queues: BTreeMap<String, Vec<Tok>> = BTreeMap::new();
             let mut tid = 0;
             for (k, r) in journal.iter().enumerate() {
                 let base = k as i64;
@@ -1276,29 +1782,28 @@ impl<S: Store> Driver<S> {
                         // The entry a firing creates has its journal position: the version it produced.
                         let created = entries.iter().find(|e| e.id.position == base as u64 + 1);
                         let entry = created.map(|e| (name.clone(), index(e.id)));
-                        match *transition {
-                            REQUEST => recs.push(rec("effect", "", None, -1, entry)),
-                            SET_TIMER => {
+                        let fires = &self.shape.fires[*transition];
+                        match fires.kind {
+                            "effect" => recs.push(rec("effect", "", None, -1, entry)),
+                            "timer" => {
                                 let deadline = match created.map(|e| &e.kind) {
                                     Some(EntryKind::Timer { deadline, .. }) => ticks(*deadline),
                                     _ => -1,
                                 };
                                 recs.push(rec("timer", "", None, deadline, entry));
                             }
-                            TAKE_RESULT | TAKE_FAILURE | TAKE_TIMER => {
-                                let place = if *transition == TAKE_TIMER {
-                                    "timers"
-                                } else {
-                                    "results"
-                                };
-                                let queue = queues.entry(place).or_default();
+                            "consume" | "catch" => {
+                                let queue = queues.entry(fires.place.clone()).or_default();
                                 let token = (!queue.is_empty()).then(|| queue.remove(0));
-                                recs.push(rec("consume", place, token, -1, None));
+                                recs.push(rec(fires.kind, &fires.place, token, -1, None));
                             }
-                            t if FINISH.contains(&t) => {
-                                recs.push(rec("complete", "", None, -1, None))
+                            "withdraw" => {
+                                queues.remove(&fires.place);
+                                recs.push(rec("withdraw", &fires.place, None, -1, None));
                             }
-                            t => panic!("transition {t}"),
+                            "await" => recs.push(rec("await", "", None, -1, None)),
+                            "complete" => recs.push(rec("complete", "", None, -1, None)),
+                            other => panic!("a transition of kind {other}"),
                         }
                     }
                     Record::Inbox {
@@ -1323,37 +1828,75 @@ impl<S: Store> Driver<S> {
                                 attempt_of(*answers)
                             },
                             deadline: if kind == "timer" { ticks(*time) } else { -1 },
+                            mid: -1,
                         };
                         tid += 1;
                         tokens.insert(*answers, tok.clone());
-                        queues.entry(group).or_default().push(tok.clone());
+                        queues
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(tok.clone());
                         recs.push(rec("inbox", group, Some(tok), -1, None));
                     }
                     Record::Complete => {}
-                    // The configuration `shell` of the model sends no message from outside.
-                    Record::Message { .. } => {
-                        panic!("a message in a run of the configuration shell")
+                    Record::Message { place, message, .. } => {
+                        let group = self
+                            .shape
+                            .name_of(*place)
+                            .unwrap_or_else(|| panic!("a message in place {place}"));
+                        let tok = Tok {
+                            tid,
+                            kind: "external".to_string(),
+                            src: (String::new(), -1),
+                            attempt: -1,
+                            deadline: -1,
+                            mid: message.parse().expect("a message id of the model"),
+                        };
+                        tid += 1;
+                        messages.insert(message.clone(), tok.clone());
+                        queues
+                            .entry(group.to_string())
+                            .or_default()
+                            .push(tok.clone());
+                        recs.push(rec("inbox", group, Some(tok), -1, None));
                     }
                 }
             }
-            // The inbox tokens of the marking, by the entries they answer, in token id order.
-            let mut inbox: BTreeMap<String, Vec<Tok>> = [
-                ("results".to_string(), vec![]),
-                ("timers".to_string(), vec![]),
-            ]
-            .into();
+            // The inbox tokens of the marking, by the entries they answer or the messages that wrote them, in token
+            // id order.
+            let mut inbox: BTreeMap<String, Vec<Tok>> = ["results", "timers"]
+                .into_iter()
+                .chain(self.shape.names.iter().map(String::as_str))
+                .map(|p| (p.to_string(), vec![]))
+                .collect();
             for token in instance.marking.token_slice() {
-                let group = match token.place {
-                    RES | FAIL => "results",
-                    TIM => "timers",
-                    _ => continue,
+                let (group, tok) = match token.place {
+                    RES | FAIL | TIM => (
+                        if token.place == TIM {
+                            "timers"
+                        } else {
+                            "results"
+                        },
+                        instance
+                            .answers
+                            .iter()
+                            .find(|(t, _)| *t == token.id)
+                            .and_then(|(_, e)| tokens.get(e).cloned())
+                            .expect("an inbox token answers an entry"),
+                    ),
+                    p => match self.shape.name_of(p) {
+                        Some(name) => (
+                            name,
+                            instance
+                                .messages
+                                .iter()
+                                .find(|(t, _)| *t == token.id)
+                                .and_then(|(_, m)| messages.get(m).cloned())
+                                .expect("a message token has its message"),
+                        ),
+                        None => continue,
+                    },
                 };
-                let tok = instance
-                    .answers
-                    .iter()
-                    .find(|(t, _)| *t == token.id)
-                    .and_then(|(_, e)| tokens.get(e).cloned())
-                    .expect("an inbox token answers an entry");
                 inbox.get_mut(group).unwrap().push(tok);
             }
             for e in &entries {
@@ -1459,6 +2002,40 @@ impl<S: Store> Driver<S> {
                 format!("replies: model {model_replies:?}, shell {:?}", self.replies),
             ));
         }
+        // The answers to the senders of messages (STORE-012).
+        let model_answered: BTreeSet<(String, String, i64, String)> = state
+            .get("ghost")
+            .get("answered")
+            .items()
+            .iter()
+            .map(|a| {
+                let a = a.items();
+                (
+                    a[0].str().to_string(),
+                    a[1].str().to_string(),
+                    a[2].int(),
+                    a[3].str().to_string(),
+                )
+            })
+            .collect();
+        if model_answered != self.answered {
+            return Err(self.mismatch(
+                step,
+                format!(
+                    "answers to senders: model {model_answered:?}, shell {:?}",
+                    self.answered
+                ),
+            ));
+        }
+        if !self.after_closing.is_empty() {
+            return Err(self.mismatch(
+                step,
+                format!(
+                    "the shell asks for withdrawn entries after it has seen their closing: {:?}",
+                    self.after_closing
+                ),
+            ));
+        }
         if halted || stopped {
             return Ok(());
         }
@@ -1493,9 +2070,17 @@ impl<S: Store> Driver<S> {
                 ));
             }
         }
-        // Watched leases (FIRE-006): the effect worker holds every leased entry, or its lease waits for its reply.
-        let model_watched: BTreeSet<ModelId> =
-            shell.get("watched").items().iter().map(model_id).collect();
+        // Watched leases (FIRE-006): the effect worker holds every leased entry, or its lease waits for its reply. Only
+        // open entries count: the model keeps watching an entry that a withdraw closed, the effect worker lets go of
+        // it once the machine has seen the closing (FIRE-012), and neither leads to a step.
+        let open = |id: &ModelId| entry_of(state, id).get("open").bool();
+        let model_watched: BTreeSet<ModelId> = shell
+            .get("watched")
+            .items()
+            .iter()
+            .map(model_id)
+            .filter(open)
+            .collect();
         let held: Vec<OutboxId> = self
             .machine
             .outbox()
@@ -1505,8 +2090,11 @@ impl<S: Store> Driver<S> {
             .map(|(id, _)| *id)
             .chain(self.leases.keys().copied())
             .collect();
-        let real_watched: BTreeSet<ModelId> =
-            held.into_iter().map(|e| self.model_entry(e)).collect();
+        let real_watched: BTreeSet<ModelId> = held
+            .into_iter()
+            .map(|e| self.model_entry(e))
+            .filter(open)
+            .collect();
         if model_watched != real_watched {
             return Err(self.mismatch(
                 step,
@@ -1543,7 +2131,20 @@ impl<S: Store> Driver<S> {
                     && e.get("attempt").int() >= 1
                     && now > e.get("leaseUntil").int()
             });
-            if !expirable {
+            // An entry that a withdraw has closed, held by the effect worker until the machine sees the closing: its
+            // expiry leads to a lease that the store refuses (FIRE-012, CONC-010).
+            let held: Vec<OutboxId> = self
+                .machine
+                .outbox()
+                .effects
+                .open()
+                .map(|(id, _)| *id)
+                .collect();
+            let withdrawn = held.into_iter().any(|e| {
+                let id = self.model_entry(e);
+                entry_of(state, &id).get("outcome").str() == "withdrawn"
+            });
+            if !expirable && !withdrawn {
                 let at = self.machine.outbox().effects.wake_at();
                 return Err(self.mismatch(
                     step,

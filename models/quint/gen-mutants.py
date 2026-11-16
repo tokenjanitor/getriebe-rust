@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generate mutants.qnt: one module per mutation in mutations.txt, for the
-configuration named in the file, and for the mutations of `effects` also one
-for `shell`."""
+configuration named in the file, and for the mutations of `effects`, `withdraw`
+and `gateway` also one for `shell`."""
 import re
 import sys
 from pathlib import Path
 
 here = Path(__file__).parent
+SHELL = ["effects", "withdraw", "gateway"]
 configs = dict(re.findall(
     r'module (\w+) \{\n(  import protocol\(.*?\)\.\* from "\./protocol")\n\}',
     (here / "checks.qnt").read_text(), re.S))
@@ -25,8 +26,9 @@ for line in (here / "mutations.txt").read_text().splitlines():
     if not line or line.startswith("#"):
         continue
     name, _expected, config = line.split()
-    # The mutants of `effects` also exist for `shell`, whose counterexamples the model-based tests replay.
-    for c in [config] + (["shell"] if config == "effects" else []):
+    # The mutants of `effects`, `withdraw` and `gateway` also exist for `shell`, whose counterexamples the model-based
+    # tests replay: `shell` has what these configurations have.
+    for c in [config] + (["shell"] if config in SHELL else []):
         body = configs[c].replace("BUGS = Set()", f'BUGS = Set("{name}")')
         out.append(f"\nmodule {c}_{name} {{\n{body}\n}}")
 text = "\n".join(out) + "\n"
