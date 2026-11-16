@@ -177,3 +177,33 @@ fn a_loop_diagnostic_names_the_cycle_after_a_prefix() {
         ["loop_a", "loop_b"]
     );
 }
+
+// SOUND-005, SOUND-012: a consumer blocked by a false guard or an unset control guard owns the diagnosis;
+// the marked place's producer does not. All input tokens are present, so this is not a missing-token join.
+#[test]
+fn blocked_guards_name_the_consumer() {
+    for guard in [
+        statur_store::expr::boolean(false),
+        statur_store::expr::var("flag"),
+    ] {
+        let mut m = Model::new();
+        let p = m.place("producer_edge", 1);
+        m.variable(
+            "flag",
+            statur_store::Variable::new(statur_store::Type::Bool).control(),
+        );
+        let t = m.transition("consumer", &[p], &[]);
+        m.guard(t, guard);
+        let mut p = m.build();
+        p.places[0].node = "producer".into();
+        p.places[0].line = 2;
+        p.transitions[t].line = 9;
+        let report = check(&p, &Configuration::default()).unwrap();
+        let d = report
+            .diagnostics(&p)
+            .into_iter()
+            .find(|d| d.code == "E-SOUND-STUCK")
+            .unwrap();
+        assert_eq!((&*d.origin.node, d.origin.line), ("consumer", 9));
+    }
+}

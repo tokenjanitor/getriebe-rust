@@ -989,15 +989,25 @@ impl<'a> Explorer<'a> {
         Ok(())
     }
 
-    /// Reconstructs just the reachable graph after a loop counterexample, with firing labels on edges. The report
-    /// stays independent of explorer internals; this extra search is needed only to render a loop diagnostic.
-    pub(crate) fn loop_transitions(
+    /// The blocked consumers of a quiet stuck state, including false or unevaluable guards (SOUND-005).
+    /// If moves remain, reconstructs the reachable graph to identify the transitions on nonterminating cycles.
+    pub(crate) fn stuck_transitions(
         &self,
         run: &crate::Counterexample,
     ) -> Result<Vec<usize>, CheckError> {
         let state = self.replay_state(run)?;
         if self.expand(&state)?.quiet {
-            return Ok(Vec::new());
+            let counts = self.counts(&state);
+            // Quiet means no firing is possible. Every consumer holding an input token is blocked, whether
+            // it lacks another token or its guard or data function cannot proceed. The place's origin may
+            // name its producer, so it cannot identify the waiting node.
+            return Ok(self
+                .needs
+                .iter()
+                .enumerate()
+                .filter(|(_, inputs)| inputs.iter().any(|&(place, _)| counts[place] > 0))
+                .map(|(transition, _)| transition)
+                .collect());
         }
         let mut visited = HashMap::from([(self.key(&state), 0usize)]);
         let mut queue = VecDeque::from([(0usize, state)]);

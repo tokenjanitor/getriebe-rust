@@ -139,3 +139,38 @@ fn an_inlined_counterexample_keeps_the_called_source() {
             .any(|s| s.origin.file == "called.statur" && s.origin.node == "a")
     );
 }
+
+// SOUND-005, SOUND-012, LANG-007, TRANS-001: an unset control guard blocks its consumer, not the task
+// that produced the marked edge; source data and the CLI must point to the gateway's declaration.
+#[test]
+fn an_unset_approval_guard_names_the_waiting_gateway() {
+    let file = "examples/intro/approval.statur";
+    let text = include_str!("../../../examples/intro/approval.statur");
+    let bundle = compile(&[Source { file, text }]).unwrap();
+    let p = &bundle.processes[0];
+    let report = statur_check::check(p, &Configuration::default()).unwrap();
+    let d = report
+        .diagnostics(p)
+        .into_iter()
+        .find(|d| d.code == "E-SOUND-STUCK")
+        .unwrap();
+    assert_eq!(
+        (&*d.origin.node, &*d.origin.file, d.origin.line),
+        ("decide", file, 11)
+    );
+    assert!(d.related.iter().all(|origin| origin.node == "decide"));
+    assert!(
+        report
+            .source_text(p)
+            .contains("approval.statur:11: E-SOUND-STUCK")
+    );
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/intro/approval.statur");
+    let output = Command::new(env!("CARGO_BIN_EXE_staturc"))
+        .arg("check")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("approval.statur:11: E-SOUND-STUCK"));
+}

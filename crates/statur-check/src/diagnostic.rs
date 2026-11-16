@@ -104,11 +104,11 @@ impl Report {
                             .iter()
                             .map(|w| transition(process, w.transition))
                             .collect();
-                        // When the shortest run ends before a nonterminating loop, its marking names the
-                        // prefix, not the loop. Use cycles of the reachable state graph instead.
+                        // Locate the blocked consumers in the replayed state, including guard failures.
+                        // If moves remain, locate the cycle beyond any prefix of the counterexample.
                         if let Ok(explorer) =
                             crate::explore::Explorer::new(process, &self.configuration)
-                            && let Ok(transitions) = explorer.loop_transitions(counterexample)
+                            && let Ok(transitions) = explorer.stuck_transitions(counterexample)
                             && !transitions.is_empty()
                         {
                             d.related = transitions
