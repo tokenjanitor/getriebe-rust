@@ -119,6 +119,25 @@ pub enum Delivery {
     Rejected(Rejection),
 }
 
+impl Delivery {
+    /// What became of a message from the answer of the store to `Store::message` (STORE-012): a duplicate id is
+    /// `AlreadyAccepted`, a refusal for a reason of the message is `Rejected`, and any other failure of the store stays
+    /// an error.
+    pub fn of(answer: Result<Accepted, StoreError>) -> Result<Delivery, StoreError> {
+        let rejected = |r| Ok(Delivery::Rejected(r));
+        match answer {
+            Ok(accepted) => Ok(Delivery::Accepted(accepted)),
+            Err(StoreError::Duplicate(_)) => Ok(Delivery::AlreadyAccepted),
+            Err(StoreError::NoInstance(_)) => rejected(Rejection::UnknownInstance),
+            Err(StoreError::Completed(_)) => rejected(Rejection::Complete),
+            Err(StoreError::NoMessagePlace(_)) => rejected(Rejection::NoMessagePlace),
+            Err(StoreError::MessageWaiting(_)) => rejected(Rejection::Waiting),
+            Err(StoreError::Data(e)) => rejected(Rejection::Data(e)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Why a message from outside was rejected (STORE-012, DATA-007).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -461,21 +480,15 @@ impl<S> Engine<S> {
                 values,
             },
         };
-        let rejected = |r| Ok(Delivery::Rejected(r));
-        match self.call(write) {
-            Ok(Reply::Accepted(accepted)) => {
-                let _ = self.events.send(Input::Event(Event::Messaged(id)));
-                Ok(Delivery::Accepted(accepted))
-            }
-            Ok(other) => unreachable!("a message replied {other:?}"),
-            Err(StoreError::Duplicate(_)) => Ok(Delivery::AlreadyAccepted),
-            Err(StoreError::NoInstance(_)) => rejected(Rejection::UnknownInstance),
-            Err(StoreError::Completed(_)) => rejected(Rejection::Complete),
-            Err(StoreError::NoMessagePlace(_)) => rejected(Rejection::NoMessagePlace),
-            Err(StoreError::MessageWaiting(_)) => rejected(Rejection::Waiting),
-            Err(StoreError::Data(e)) => rejected(Rejection::Data(e)),
-            Err(e) => Err(e),
+        let answer = self.call(write).map(|reply| match reply {
+            Reply::Accepted(accepted) => accepted,
+            other => unreachable!("a message replied {other:?}"),
+        });
+        let delivery = Delivery::of(answer)?;
+        if let Delivery::Accepted(_) = delivery {
+            let _ = self.events.send(Input::Event(Event::Messaged(id)));
         }
+        Ok(delivery)
     }
 
     /// Waits until the engine is idle: no instance has a hint and nothing is under way. Fails with `Stopped` if the

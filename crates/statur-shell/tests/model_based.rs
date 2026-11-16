@@ -8,8 +8,8 @@
 //! difference; every counterexample must diverge, since the shell does not have the defect of its mutant. With
 //! `STATUR_TRACES=<dir>` the tests read the traces from `<dir>` instead (the same layout), for fresh traces.
 //!
-//! FIRE-002, FIRE-003, FIRE-006, FIRE-007, FIRE-008, STORE-004, STORE-005, CONC-001, CONC-002, CONC-003, CONC-008,
-//! CONC-009, CONC-010, TIME-001
+//! FIRE-002, FIRE-003, FIRE-006, FIRE-007, FIRE-008, FIRE-012, NET-010, STORE-004, STORE-005, STORE-010, STORE-012,
+//! CONC-001, CONC-002, CONC-003, CONC-008, CONC-009, CONC-010, EXEC-006, EXEC-007, TIME-001
 
 mod common;
 #[path = "model_based/driver.rs"]
@@ -113,7 +113,9 @@ fn the_shell_parts_from_every_counterexample_of_a_mutant() {
     }
 }
 
-/// The fixed traces take every kind of step at least once, so that each mapping of the driver is exercised.
+/// The fixed traces take every kind of step at least once, so that each mapping of the driver is exercised: among
+/// them a committed withdraw of each place, await and catch (`fired-<kind>`), and a message from outside with each
+/// answer of the store (`receiveMessage-<answer>`).
 #[test]
 fn the_traces_cover_every_kind_of_step() {
     let mut stats = Stats::default();
@@ -141,6 +143,14 @@ fn the_traces_cover_every_kind_of_step() {
         "timerFire",
         "tick",
         "crash",
+        "fired-withdraw-results",
+        "fired-withdraw-timers",
+        "fired-await",
+        "fired-catch",
+        "receiveMessage-accepted",
+        "receiveMessage-already",
+        "receiveMessage-busy",
+        "receiveMessage-complete",
     ] {
         assert!(
             stats.steps.get(kind).is_some_and(|&n| n > 0),
