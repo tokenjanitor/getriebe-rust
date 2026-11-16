@@ -894,6 +894,58 @@ impl<'a> Explorer<'a> {
         })
     }
 
+    /// Replays the actual report, by step identity rather than the graph's parent slots (SOUND-011).
+    /// `expand` takes each move through the reference stepper and checks the guard and writes under SOUND-004:
+    /// exact control data, recorded open guards, and only the recorded legal choices of the environment.
+    pub fn replay(&self, run: &crate::Counterexample) -> Result<(), CheckError> {
+        let invalid =
+            |what: &str| CheckError::Internal(format!("counterexample does not replay: {what}"));
+        let data: Data = run.start.iter().cloned().collect();
+        if data.len() != run.start.len()
+            || data.iter().any(|(name, value)| {
+                !self
+                    .controls
+                    .iter()
+                    .any(|c| c.name == *name && c.domain.contains(value))
+            })
+            || self
+                .controls
+                .iter()
+                .any(|c| c.set_at_start && !data.contains_key(&c.name))
+        {
+            return Err(invalid("invalid start data"));
+        }
+        let mut state = State::create(
+            &self.net,
+            &self.process.description,
+            &self.process.inbox,
+            0,
+            &self.process.counts,
+            START,
+            &data,
+        )
+        .map_err(|_| invalid("creation refused"))?;
+        self.normalize(&mut state);
+        for (i, step) in run.steps.iter().enumerate() {
+            let next = self
+                .expand(&state)?
+                .moves
+                .into_iter()
+                .find(|m| m.step == *step)
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "step {} is not enabled with its recorded choices",
+                        i + 1
+                    ))
+                })?;
+            state = next.next;
+        }
+        if self.end_state(&state) != run.end {
+            return Err(invalid("end state differs"));
+        }
+        Ok(())
+    }
+
     /// The end state of a counterexample (SOUND-011).
     fn end_state(&self, s: &State) -> EndState {
         let counts = self.counts(s);

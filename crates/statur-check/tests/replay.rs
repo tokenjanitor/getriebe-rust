@@ -1,0 +1,147 @@
+//! A returned counterexample replays, and a corrupted one is a checker error.
+mod common;
+
+use common::Model;
+use statur_check::{CheckError, Configuration, Finding, Property, check, replay};
+use statur_store::Value;
+
+fn flawed() -> statur_check::Process {
+    let mut m = Model::new();
+    let s = m.place("s", 1);
+    let a = m.place("a", 0);
+    let b = m.place("b", 0);
+    m.transition("choose", &[s], &[a]);
+    m.transition("join", &[a, b], &[]);
+    m.build()
+}
+
+// SOUND-011: replay uses the recorded steps and start data, and confirms the entire end state.
+#[test]
+fn returned_runs_replay_and_corruptions_are_errors() {
+    let process = flawed();
+    let config = Configuration::default();
+    let report = check(&process, &config).unwrap();
+    let Finding::Stuck { counterexample, .. } = &report.property(Property::Complete).findings[0]
+    else {
+        panic!("expected stuck");
+    };
+    replay(&process, &config, counterexample).unwrap();
+    let mut bad = counterexample.clone();
+    bad.steps[0].transition = 99;
+    assert!(matches!(
+        replay(&process, &config, &bad),
+        Err(CheckError::Internal(_))
+    ));
+    let mut bad = counterexample.clone();
+    bad.end.tokens.clear();
+    assert!(replay(&process, &config, &bad).is_err());
+    let mut bad = counterexample.clone();
+    bad.start.push(("unknown".into(), Value::Bool(true)));
+    assert!(replay(&process, &config, &bad).is_err());
+    let mut bad = counterexample.clone();
+    bad.steps[0].open_guard = true;
+    assert!(replay(&process, &config, &bad).is_err());
+}
+
+// SOUND-004, SOUND-011: an abstract guard can fire with a recorded open choice; result omissions keep
+// control data unset, and neither kind of choice can be replaced by a different record.
+#[test]
+fn abstract_guards_and_omitted_results_replay() {
+    use statur_compiler::{Source, compile};
+    let text = "process p\ndata flag: bool control\ndata raw: bool\nstart s\nservice ask [out=flag]\nxor x\nend e\ns -> ask -> x\nx -[raw and flag]-> e\nx ==> e\n";
+    let bundle = compile(&[Source {
+        file: "p.statur",
+        text,
+    }])
+    .unwrap();
+    let p = &bundle.processes[0];
+    let c = Configuration::default();
+    let report = check(p, &c).unwrap();
+    let Finding::Stuck {
+        counterexample: run,
+        ..
+    } = &report.property(Property::Complete).findings[0]
+    else {
+        panic!("stuck when flag stays unset");
+    };
+    assert!(run.steps.iter().any(|s| {
+        s.choices
+            .iter()
+            .any(|(name, v)| name == "flag" && v.is_none())
+    }));
+    replay(p, &c, run).unwrap();
+    let mut bad = run.clone();
+    let answer = bad
+        .steps
+        .iter_mut()
+        .find(|s| !s.choices.is_empty())
+        .unwrap();
+    answer.choices[0].1 = Some(Value::Int(100));
+    assert!(replay(p, &c, &bad).is_err());
+
+    let mut m = Model::new();
+    let s = m.place("s", 1);
+    let a = m.place("a", 0);
+    m.variable("raw", statur_store::Variable::new(statur_store::Type::Bool));
+    let t = m.transition("open", &[s], &[a]);
+    m.guard(t, statur_store::expr::var("raw"));
+    let p = m.build();
+    let report = check(&p, &c).unwrap();
+    let Finding::Stuck {
+        counterexample: run,
+        ..
+    } = &report.property(Property::Complete).findings[0]
+    else {
+        panic!("stuck");
+    };
+    assert!(run.steps[0].open_guard);
+    replay(&p, &c, run).unwrap();
+    let mut bad = run.clone();
+    bad.steps[0].open_guard = false;
+    assert!(replay(&p, &c, &bad).is_err());
+}
+
+// LANG-007, SOUND-006, SOUND-010, SOUND-012: codes retain their identity while policy changes severity.
+#[test]
+fn unsafe_and_unknown_diagnostics_follow_policy() {
+    use statur_check::{Policy, Severity};
+    let mut m = Model::new();
+    let s = m.place("s", 1);
+    let a = m.place("a", 0);
+    m.transition("double", &[s], &[a, a]);
+    let p = m.build();
+    let c = Configuration::default();
+    let report = check(&p, &c).unwrap();
+    let diagnostics = report.diagnostics(&p);
+    let unsafe_place = diagnostics
+        .iter()
+        .find(|d| d.code == "E-SOUND-UNSAFE")
+        .unwrap();
+    assert_eq!(unsafe_place.origin.node, "a");
+    assert_eq!(unsafe_place.trace[0].origin.node, "double");
+    assert_eq!(unsafe_place.severity, Severity::Warning);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "I-SOUND-UNKNOWN" && d.severity == Severity::Information)
+    );
+    let report = check(&p, &c.with_policy(Property::Safe, Policy::Enforce)).unwrap();
+    assert!(
+        report
+            .diagnostics(&p)
+            .iter()
+            .any(|d| d.code == "E-SOUND-UNSAFE" && d.severity == Severity::Error)
+    );
+    let c = Configuration::default()
+        .with_budget(0)
+        .with_policy(Property::Complete, Policy::Enforce);
+    let report = check(&p, &c).unwrap();
+    assert!(
+        report
+            .diagnostics(&p)
+            .iter()
+            .any(|d| d.code == "I-SOUND-UNKNOWN"
+                && d.property == Some(Property::Complete)
+                && d.severity == Severity::Error)
+    );
+}
