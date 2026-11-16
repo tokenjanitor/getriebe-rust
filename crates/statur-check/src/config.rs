@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-/// A named budget (SOUND-009). The values are provisional until the measurement of the explorer fixes them.
+/// A named budget (SOUND-009), fixed by the measurement of the explorer (`docs/benchmark.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Quick,
