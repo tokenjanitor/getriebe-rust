@@ -58,6 +58,7 @@ const ORDER: Scenario = Scenario {
     next,
     shifted: &["nudge.timer"],
     max_shift: 2 * (LEASE + 1),
+    parallel: false,
     child: "timeout_cancel_child",
 };
 
