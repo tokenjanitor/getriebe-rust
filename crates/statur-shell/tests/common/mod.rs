@@ -740,7 +740,11 @@ impl<S> Running<S> {
             return Ok(p);
         }
         let process = Process::from_net("test", &self.net, counts, self.description.clone());
-        let p = match self.engine.deploy(Bundle::of(vec![process])) {
+        let p = match self
+            .engine
+            .deploy_with(Bundle::of(vec![process]), &statur_shell::check::SkipCheck)
+            .map(|checked| checked.deployment)
+        {
             Ok(d) => d.processes[0].id,
             Err(DeployError::Store(e)) => return Err(e),
             Err(e) => panic!("the deployment of a test net failed: {e}"),

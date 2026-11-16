@@ -139,7 +139,10 @@ impl Example {
         let store = SqliteStore::open(&scratch.db(), Profile::Dev).unwrap();
         let own = store.reader().unwrap();
         let (engine, notices) = engine(store, &clock, handlers);
-        engine.deploy(bundle(files)).unwrap();
+        engine
+            .deploy_with(bundle(files), &statur_shell::check::SkipCheck)
+            .map(|checked| checked.deployment)
+            .unwrap();
         Example {
             engine,
             notices,

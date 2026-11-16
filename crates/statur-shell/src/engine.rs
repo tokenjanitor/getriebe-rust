@@ -35,6 +35,7 @@
 //! `StoreHandle::failed`, so it may stop before it has taken the replies of the last commits; their notices are then
 //! missing. A later start, with its scan, recovers.
 
+use crate::check::{CheckError, CheckedDeployment, ModelCheck, ProcessReport};
 use crate::choice::Refused;
 use crate::clock::Clock;
 use crate::effects;
@@ -46,9 +47,8 @@ use crate::timers;
 use statur_core::net::Timestamp;
 use statur_store::thread::{self as store_thread, Ended};
 use statur_store::{
-    Accepted, Answer, Bundle, Data, DataError, Deployment, GroupStore, InstanceId, Message,
-    OutboxEntry, OutboxId, ProcessId, Reader, Reply, StoreError, StoreHandle, StoreThread, Write,
-    deploy,
+    Accepted, Answer, Bundle, Data, DataError, GroupStore, InstanceId, Message, OutboxEntry,
+    OutboxId, ProcessId, Reader, Reply, StoreError, StoreHandle, StoreThread, Write, deploy,
 };
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -201,9 +201,14 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// Why a deployment was rejected; nothing was stored.
+/// Why a deployment did not return committed versions. A policy or input rejection stores nothing; after a store
+/// commit error the outcome may be unknown (STORE-005).
 #[derive(Debug)]
-pub enum DeployError {
+pub enum DeployError<R = (), E = std::convert::Infallible> {
+    /// Every process was checked; at least one report rejects its model. Nothing was stored.
+    Rejected(Vec<ProcessReport<R>>),
+    /// The check failed, rather than finding a flaw of the model. Nothing was stored.
+    Check { process: String, error: E },
     /// The lease of an effect is not longer than the margin of the shell (LANG-009, CONC-010): no attempt but the
     /// last could ever reach its handler. `lease` and `margin` are milliseconds; `transition` is the transition of the
     /// process whose effect spec has the lease.
@@ -219,8 +224,14 @@ pub enum DeployError {
     Store(StoreError),
 }
 
-impl From<StoreError> for DeployError {
-    fn from(e: StoreError) -> DeployError {
+/// A deployment result with the supplied checker's full report and error types.
+pub type DeployResult<C> = Result<
+    CheckedDeployment<<C as ModelCheck>::Report>,
+    DeployError<<C as ModelCheck>::Report, <C as ModelCheck>::Error>,
+>;
+
+impl<R, E> From<StoreError> for DeployError<R, E> {
+    fn from(e: StoreError) -> DeployError<R, E> {
         match e {
             StoreError::Bundle(reason) => DeployError::Bundle(reason),
             e => DeployError::Store(e),
@@ -228,9 +239,13 @@ impl From<StoreError> for DeployError {
     }
 }
 
-impl fmt::Display for DeployError {
+impl<R, E: fmt::Display> fmt::Display for DeployError<R, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DeployError::Rejected(_) => write!(f, "the model check rejected the bundle"),
+            DeployError::Check { process, error } => {
+                write!(f, "model check of {process:?} failed: {error}")
+            }
             DeployError::Lease {
                 process,
                 transition,
@@ -247,7 +262,7 @@ impl fmt::Display for DeployError {
     }
 }
 
-impl std::error::Error for DeployError {}
+impl<R: fmt::Debug, E: std::error::Error + 'static> std::error::Error for DeployError<R, E> {}
 
 /// The margin of a lease of `lease` milliseconds (CONC-010): the time, in whole milliseconds, that must be left of it
 /// when an attempt would be handed out, `margin` percent of the lease (above 100 counts as 100), rounded up as the
@@ -262,6 +277,10 @@ pub fn lease_margin(lease: u64, margin: u64) -> u64 {
 /// Checks the leases of `bundle` against the margin of the shell (LANG-009): every lease must be longer than its
 /// margin. Returns the first that is not.
 pub fn check_leases(bundle: &Bundle, margin: u64) -> Result<(), DeployError> {
+    check_leases_for(bundle, margin)
+}
+
+fn check_leases_for<R, E>(bundle: &Bundle, margin: u64) -> Result<(), DeployError<R, E>> {
     for process in &bundle.processes {
         for (transition, spec) in process.description.transitions.iter().enumerate() {
             for effect in &spec.effects {
@@ -383,20 +402,69 @@ impl<S: GroupStore + Send + 'static> Engine<S> {
 }
 
 impl<S> Engine<S> {
-    /// Deploys `bundle` (TRANS-002, STORE-013): every process of it becomes a new version of its name, stored with the
-    /// bundle in one transaction. Returns the versions it created, after the commit; the engine serves them from then
-    /// on. The whole bundle is rejected, and nothing stored, if the lease of an effect is not longer than its margin
-    /// (LANG-009, [`check_leases`]), or if the store rejects it (`Bundle::validate`). A deployment through
-    /// [`Engine::store`] bypasses the check of the leases.
-    pub fn deploy(&self, bundle: Bundle) -> Result<Deployment, DeployError> {
-        check_leases(&bundle, self.margin)?;
+    /// Deploys with the checker's default configuration: `warn` for every property and the `quick` profile
+    /// (SOUND-010). The embedding selects the checker type; the shell does not link an explorer. Use `deploy_with`
+    /// for another policy, budget or start-data assumption, or an explicit `SkipCheck` to opt out.
+    pub fn deploy<C: ModelCheck + Default>(&self, bundle: Bundle) -> DeployResult<C> {
+        self.deploy_with(bundle, &C::default())
+    }
+
+    /// Deploys `bundle` atomically (TRANS-002, SOUND-010, SOUND-013). After validating the bundle and its leases,
+    /// checks every process before the single store transaction. A rejected report rejects the whole bundle and
+    /// returns all reports; a failed check returns its process and error. Neither stores anything. Accepted reports
+    /// are returned with the deployment and are never persisted. An embedding that does not check passes `SkipCheck`.
+    /// The embedding's usual checker defaults to `warn` with `quick`; its policy decides acceptance, including that
+    /// unknown under `enforce` rejects and experimental findings never reject (SOUND-014).
+    pub fn deploy_with<C: ModelCheck + ?Sized>(
+        &self,
+        bundle: Bundle,
+        checker: &C,
+    ) -> DeployResult<C> {
+        check_leases_for(&bundle, self.margin)?;
+        bundle.validate().map_err(DeployError::Bundle)?;
+        let mut reports = Vec::new();
+        if !checker.all_skipped() {
+            for process in &bundle.processes {
+                let checked = checker.check(process).map_err(|error| DeployError::Check {
+                    process: process.name.clone(),
+                    error,
+                })?;
+                reports.push(ProcessReport {
+                    process: process.name.clone(),
+                    checked,
+                });
+            }
+        }
+        if reports.iter().any(|r| !r.checked.accepted) {
+            return Err(DeployError::Rejected(reports));
+        }
         let write = Write::Deploy {
             bundle: Arc::new(bundle),
         };
         match self.call(write)? {
-            Reply::Deployed(deployment) => Ok(deployment),
+            Reply::Deployed(deployment) => Ok(CheckedDeployment {
+                deployment,
+                reports,
+            }),
             other => unreachable!("a deployment replied {other:?}"),
         }
+    }
+
+    /// Checks one stored process version (SOUND-013) without changing it or storing the report. `checker` may use
+    /// another policy or profile than deployment did. The reading lock is released before the expensive check.
+    /// For a check without a running engine, use [`crate::check::check_version`] on a store reader.
+    pub fn check<C: ModelCheck + ?Sized>(
+        &self,
+        version: ProcessId,
+        checker: &C,
+    ) -> Result<Option<C::Report>, CheckError<C::Error>> {
+        let process = self
+            .queries
+            .lock()
+            .map_err(|_| CheckError::Store(StoreError::Stopped))?
+            .process(version)
+            .map_err(CheckError::Store)?;
+        crate::check::check_process(&process.process, checker)
     }
 
     /// Creates an instance of the process version `start` names, with the start data `data` (DATA-007), and wakes it.
