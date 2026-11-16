@@ -108,6 +108,24 @@ impl Abstract<'_> {
         }
     }
 
+    /// Keeps exact leaves for the reference evaluator and replaces discarded boolean leaves with false.
+    /// For a guard known true in strong Kleene logic, any choice of the unknown leaves keeps it true.
+    /// An open guard instead takes its outcome from the recorded run (SOUND-011).
+    pub(crate) fn replay_guard(&self, expr: &Expr) -> Result<Expr, EvalError> {
+        Ok(match expr {
+            Expr::Not(e) => Expr::Not(Box::new(self.replay_guard(e)?)),
+            Expr::Binary(op @ (Op::And | Op::Or), l, r) => Expr::Binary(
+                *op,
+                Box::new(self.replay_guard(l)?),
+                Box::new(self.replay_guard(r)?),
+            ),
+            _ => match self.leaf(expr)? {
+                Val::Unknown => statur_store::expr::boolean(false),
+                Val::Known(_) => expr.clone(),
+            },
+        })
+    }
+
     /// The value of an expression.
     pub fn value(&self, expr: &Expr) -> Result<Val, EvalError> {
         match expr {

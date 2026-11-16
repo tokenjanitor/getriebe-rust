@@ -11,6 +11,8 @@
 //! The explorer is tested, not proven; a `Holds` rests on its completeness (ADR 0005, trusted base).
 
 mod config;
+mod cycles;
+mod diagnostic;
 mod explore;
 mod guard;
 mod process;
@@ -18,6 +20,7 @@ mod properties;
 mod report;
 
 pub use config::{Configuration, Cost, Maturity, Mode, Policy, Profile, Property};
+pub use diagnostic::{Diagnostic, LocatedStep, Severity};
 pub use explore::CheckError;
 pub use guard::{Abstract, Tri, Val, Write};
 pub use process::Names;
@@ -64,7 +67,7 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
     let explorer = explore::Explorer::new(process, configuration)?;
     let graph = explorer.explore()?;
     let properties = properties::evaluate(&explorer, &graph, configuration)?;
-    Ok(Report {
+    let report = Report {
         configuration: configuration.clone(),
         exploration: Exploration {
             states: graph.nodes.len(),
@@ -76,7 +79,30 @@ pub fn check(process: &Process, configuration: &Configuration) -> Result<Report,
         assumptions: assumptions(configuration),
         properties,
         hints,
-    })
+    };
+    // SOUND-011: validate the returned records, rather than trusting the graph's parent slots.
+    for property in &report.properties {
+        for finding in &property.findings {
+            match finding {
+                Finding::Stuck { counterexample, .. } | Finding::Unsafe { counterexample, .. } => {
+                    explorer.replay(counterexample)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Replays a recorded counterexample through the reference stepper under its abstract choices (SOUND-011).
+/// This confirms the run and its end state, not the verdict or the existence of concrete data for an open guard.
+/// A record that cannot replay is an error of the checker, never a finding about the model.
+pub fn replay(
+    process: &Process,
+    configuration: &Configuration,
+    run: &Counterexample,
+) -> Result<(), CheckError> {
+    explore::Explorer::new(process, configuration)?.replay(run)
 }
 
 /// The assumptions the verdicts rest on (SOUND-012): those of every exhaustive search, and the start data that the

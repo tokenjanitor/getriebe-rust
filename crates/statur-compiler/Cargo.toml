@@ -12,6 +12,7 @@ name = "staturc"
 path = "src/bin/staturc.rs"
 
 [dependencies]
+statur-check = { path = "../statur-check" }
 statur-core = { path = "../statur-core" }
 statur-store = { path = "../statur-store" }
 

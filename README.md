@@ -60,3 +60,34 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work, as defined
 in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+## Checking a process model
+
+`cargo run -p statur-compiler --bin staturc -- check <file.statur>...` checks a bundle structurally, translates it,
+then checks each process model. The default profile is `quick` and every property uses `warn`: findings are reported
+with source locations and node-id traces, and the command accepts the bundle. `--no-sound` runs only the structural
+checks. A checker error is reported separately from model findings and exits with code 2.
+
+```sh
+staturc check --profile standard --policy enforce model.statur
+staturc check --policy P-COMPLETE=enforce --policy P-LIVE=warn model.statur
+staturc check --no-sound model.statur
+```
+
+`--profile` accepts `quick`, `standard` and `thorough`; `--policy` accepts `enforce`, `warn` and `skip`, for all
+properties or one named property (`P-COMPLETE`, `P-SAFE`, `P-LIVE`). Repeated policy options apply in order.
+`enforce` rejects both violated and unknown verdicts (exit code 1); warnings and information keep exit code 0.
+If all properties are skipped, the model check is not called.
+
+A repeated `--start-set <control-variable>` assumes that every instance's start data set that control variable;
+it applies to every process in the bundle, and a name absent from a process is an input error. The report lists the
+assumptions. Without this option, unset control variables are included among the initial states. An effect result
+may still leave a variable unset: supplying start data does not promise that a later result writes it.
+
+Library callers receive the report as data from `statur_check::check`, including counterexamples replayed through
+the reference stepper before they are returned. `Report::diagnostics(process)` maps findings to source nodes,
+severities and located steps; `Report::source_text(process)` renders them with the assumptions and end states.
+Rendering a nonterminating loop diagnosis reconstructs the reachable graph from the recorded state to identify
+transitions on cycles; quiet stuck states need no such search.
+`statur_check::replay` also validates an existing counterexample against its process and configuration; it confirms
+the abstract run, not the existence of concrete data for an unknown guard.
