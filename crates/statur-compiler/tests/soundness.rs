@@ -174,3 +174,63 @@ fn an_unset_approval_guard_names_the_waiting_gateway() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("approval.statur:11: E-SOUND-STUCK"));
 }
+
+// SOUND-004, SOUND-010, SOUND-013: CLI enforce exercises the real example with its explicit assumption, rather than
+// treating the success of default warn as proof. Missing start data remain a real finding for the corrected file.
+#[test]
+fn cli_checks_main_example_four_under_enforce() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/main");
+    for (file, start_set, exit) in [
+        ("flawed-release.statur", true, 1),
+        ("corrected-release.statur", true, 0),
+        ("corrected-release.statur", false, 1),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_staturc"));
+        command.args(["check", "--policy", "enforce"]);
+        if start_set {
+            command.args(["--start-set", "large"]);
+        }
+        let output = command.arg(root.join(file)).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{file}: {stderr}");
+        assert!(!stderr.contains("I-SOUND-UNKNOWN"));
+        assert_eq!(stderr.contains("E-SOUND-STUCK"), exit == 1);
+        if exit == 0 {
+            assert!(
+                !stderr.contains("E-SOUND-") && !stderr.contains("W-SOUND-DEAD"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+// SOUND-004, SOUND-010, SOUND-013: every introductory example and main example 1 also passes the CLI under enforce,
+// with the same assumptions as the data-API verdict test. No warning policy hides a violated property.
+#[test]
+fn cli_enforces_the_positive_entry_examples() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for (files, start_set) in [
+        (vec!["intro/approval.statur"], Some("approved")),
+        (
+            vec!["intro/parallel.statur", "intro/invoicing.statur"],
+            None,
+        ),
+        (vec!["intro/waiting.statur"], Some("reminders")),
+        (vec!["main/crash-recovery.statur"], None),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_staturc"));
+        command.args(["check", "--policy", "enforce"]);
+        if let Some(variable) = start_set {
+            command.args(["--start-set", variable]);
+        }
+        let output = command
+            .args(files.iter().map(|f| root.join(f)))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{files:?}: {stderr}");
+        for code in ["E-SOUND-", "W-SOUND-DEAD", "I-SOUND-UNKNOWN"] {
+            assert!(!stderr.contains(code), "{files:?}: {stderr}");
+        }
+    }
+}

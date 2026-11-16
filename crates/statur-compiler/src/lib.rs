@@ -73,3 +73,6 @@ pub fn compile(sources: &[Source<'_>]) -> Result<Bundle, Vec<Diagnostic>> {
     let processes = check(sources)?;
     translate::bundle(&processes, sources)
 }
+
+#[cfg(test)]
+mod soundness_catalog;

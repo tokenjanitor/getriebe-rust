@@ -80,3 +80,49 @@ fn the_examples_have_no_dead_transition() {
         assert_eq!(dead, expected, "{}", process.name);
     }
 }
+
+// SOUND-004, SOUND-008, SOUND-009, SOUND-010: accepting under warn is not evidence of soundness. Every translated
+// example has explicit expectations, and every corrected/positive model holds under its documented start assumptions.
+#[test]
+fn examples_have_explicit_verdicts_and_start_assumptions() {
+    let (files, skipped) = translatable(example_files());
+    assert_eq!(skipped.len(), 2);
+    let bundle = compile(&sources(&files)).unwrap();
+    for process in &bundle.processes {
+        let start_set = match process.name.as_str() {
+            "order_approval" => Some("approved"),
+            "payment_wait" => Some("reminders"),
+            "order_release" | "order_release_corrected" => Some("large"),
+            "order_multi_approval" => Some("reviewers"),
+            _ => None,
+        };
+        let mut configuration = Configuration::default();
+        for property in Property::ALL {
+            configuration = configuration.with_policy(property, statur_check::Policy::Enforce);
+        }
+        if let Some(variable) = start_set {
+            let unconstrained = check(process, &configuration).unwrap();
+            assert_eq!(
+                unconstrained.verdict(Property::Complete),
+                Verdict::Violated,
+                "{}",
+                process.name
+            );
+            configuration = configuration.with_start_set(variable);
+        }
+        let report = check(process, &configuration).unwrap();
+        assert!(report.exploration.exhaustive, "{}", process.name);
+        let expected = if process.name == "order_release" {
+            [Verdict::Violated, Verdict::Holds, Verdict::Violated]
+        } else {
+            [Verdict::Holds; 3]
+        };
+        assert_eq!(
+            Property::ALL.map(|p| report.verdict(p)),
+            expected,
+            "{}: {}",
+            process.name,
+            report.source_text(process)
+        );
+    }
+}

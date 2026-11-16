@@ -7,13 +7,13 @@ generated from them. A few reference models in BPMN 2.0 XML check conformance.
 The example files pass the checks of the compiler (`staturc check` on their files, and a test in every gate), except
 the drafts whose constructs it does not translate yet; for them a test shows that `E-NOT-YET` is all it has against
 them. The introductory examples (approval, parallel work, waiting) and the first three main examples are compiled from
-their files and run on the engine; the fourth main example passes the checks but has no tests on the engine yet. The
+their files and run on the engine; the fourth main example tests the deployment policies through the engine and the real model check. The
 only files the compiler does not translate yet are the collaboration of an order and its payment in
 `intro/`, which needs messages between instances and has two files, `ordering.statur` and `payment.statur`.
 
-Three introductory examples show the basic constructs: approval, parallel work and waiting. Planned: four main
+Three introductory examples show the basic constructs: approval, parallel work and waiting. Four main
 examples (crash and recovery, timeout and cancel, multi-instance approval, a flawed model), in the same order-handling
-setting. The first three are here; the fourth is drafted.
+setting. Each has tests for its claim.
 
 ## Introductory examples
 
@@ -63,7 +63,7 @@ Each main example makes a claim that a test checks.
 | [Crash and recovery](main/crash-recovery.statur) | Wherever the process crashes, the result is the same as without the crash, and no effect is lost. | [crash_recovery.rs](../crates/statur-shell/tests/crash_recovery.rs) | tested |
 | [Timeout and cancel](main/timeout-cancel.statur) | When the deadline expires before the payment arrives, the payment part of the order is cancelled as a whole: the payment request, the reminder timer and the wait for the payment, whichever is open, are taken back, no token and no open entry is left, and the order ends as cancelled; a payment that arrives after the cancel is taken by nothing and rejected once the order is complete. When the payment arrives first, the deadline timer is taken back. Either outcome of the race is allowed; as a rule the earlier event wins. Wherever the process crashes around the cancel, the order ends as without the crash. The model check finds the model sound. | [timeout_cancel.rs](../crates/statur-shell/tests/timeout_cancel.rs), [timeout_cancel_crash.rs](../crates/statur-shell/tests/timeout_cancel_crash.rs), [cancel.rs](../crates/statur-check/tests/cancel.rs) | tested |
 | [Multi-approval](main/multi-approval.statur) | With three reviewers two approvals are enough, whichever two come first: the third review is still carried out, its token is consumed and the order is complete only after it; no token is left behind. With two reviewers both approvals are needed. The number of reviewers is known only when the order starts (two to five). A range that starts below the two approvals that the join waits for is rejected when the model is compiled. Wherever the process crashes around the join, the order ends as without the crash. The model check finds the model sound, for orders whose start data set the number of reviewers. | [multi_approval.rs](../crates/statur-shell/tests/multi_approval.rs), [multi_approval_crash.rs](../crates/statur-shell/tests/multi_approval_crash.rs), [joins.rs](../crates/statur-check/tests/joins.rs) | tested |
-| [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. The corrected model has no finding of kind `E-` or `W-`, and neither have the introductory examples and the first main example. | - | draft |
+| [A flawed model](main/flawed-release.statur), [corrected](main/corrected-release.statur) | Under the policy `enforce`, the engine rejects the flawed model with a run that shows where it gets stuck; under `warn` it accepts the model and returns the same report. With start data setting `large`, the corrected model holds for all three properties. The introductory examples and first main example also hold under the assumptions below. | [check.rs](../crates/statur-shell/tests/check.rs)::main_example_four_rejects_the_flaw_and_accepts_the_correction, [examples.rs](../crates/statur-check/tests/examples.rs)::examples_have_explicit_verdicts_and_start_assumptions | tested |
 
 **Crash and recovery.** A parallel split requests a payment (an effect) in one branch and starts a payment deadline
 (a timer) in the other; once the payment has come back and the deadline has passed, the join lets the order ship (a
@@ -174,15 +174,50 @@ lower bound, and nothing in the engine refuses such a start yet.
 
 **A flawed model.** An order is released before it is packed: a large order by an approval, any other order
 automatically. The author meant "both done" and used a parallel join, but the exclusive split sends the token down one
-of the two branches, so the join waits for ever. The compiler accepts the model, since every node and edge is well
-formed; the model check ([soundness](../docs/spec/soundness.md)) finds the run that gets stuck. An expected
-counterexample: the order is placed, the check is answered with `large = true`, the split takes the branch to the
-approval, and the approval is answered; the token then lies on the edge from the approval to the join, and the edge
-from the automatic release has none. The run for `large = false` is as short and equally valid, so a test names either
-one. The expected diagnostic is `E-SOUND-STUCK` at the join, with the hint that an `and` join waits for every incoming
-edge, that only one branch can fire, and that an `xor` merges alternatives. In the corrected model the join is an `xor`
-and the check finds no flaw (`E-` or `W-` codes); it reports only the hint for each task whose failure has no catcher
-(`I-SOUND-FAILURE`). The draft is not checked by the model check yet.
+branch only. With `large` assumed set by the start data, the shortest counterexample fires `check`, answers it,
+finishes it, takes `route` to `release`, starts and answers `release`, and finishes it. The report gives those seven
+steps as node ids `check, check, check, route, release, release, release`, with their kinds and source positions.
+The end state has one token on `release->join`, no open request, and `join` waiting for `approve->join`:
+`E-SOUND-STUCK` at `join`. The equally short approval branch also hangs. The join and all nodes after it are dead
+(`W-SOUND-DEAD`). The tests assert codes, node ids and the end state, rather than diagnostic wording.
+
+[The engine acceptance test](../crates/statur-shell/tests/check.rs) compiles the actual files and deploys them through
+the engine over SQLite. `enforce` rejects the flawed bundle before storing any version or consuming a deployment id;
+`warn` stores it and returns the same findings, counterexample, exploration and assumptions (configuration and severity
+reflect the different policy). Replacing the join with `xor` makes every property hold under `enforce`, with only
+`I-SOUND-FAILURE` hints for tasks without catchers. The CLI acceptance test in
+[soundness.rs](../crates/statur-compiler/tests/soundness.rs) checks the same files and assumption:
+
+```sh
+cargo run -p statur-compiler --bin staturc -- check --policy enforce --start-set large examples/main/flawed-release.statur
+# exit 1: E-SOUND-STUCK at join
+cargo run -p statur-compiler --bin staturc -- check --policy enforce --start-set large examples/main/corrected-release.statur
+# exit 0: every property holds
+```
+
+**Model-check assumptions.** A successful invocation with the default `warn` policy is no soundness proof. The
+[example verdict test](../crates/statur-check/tests/examples.rs)::`examples_have_explicit_verdicts_and_start_assumptions`
+checks all translated files with `quick` and `enforce`, requires an exhaustive search, and checks every verdict.
+All positive examples hold; the flawed release has `P-COMPLETE` and `P-LIVE` violated and `P-SAFE` holds. The two
+collaboration drafts remain structural `E-NOT-YET` cases. The explicit start assumptions are:
+
+| Process | Start data assumed set |
+|---|---|
+| `order_approval` | `approved` (for example `false`, before the check may overwrite it) |
+| `payment_wait` | `reminders` (the runtime example starts with `0`; the check covers every value of 0..3) |
+| `order_release`, `order_release_corrected` | `large` (either boolean value, before the check may overwrite it) |
+| `order_multi_approval` | `reviewers` (every value of 2..5) |
+| All other translated examples, including crash and recovery | none |
+
+Without these assumptions each named process has a real `P-COMPLETE` finding. In particular the corrected release
+and the approval can hang before their gateway when the task result omits the control variable. An omitted effect
+result preserves the previous value, so setting it at the start suffices in these models; that is not a guarantee for
+models with a later data function that explicitly unsets or copies an unset value. The engine does not enforce start
+assumptions. They restrict the instances covered by the report. Uncaught effect failures remain excluded as stated in
+[soundness.md](../docs/spec/soundness.md); the existing runtime failure tests remain relevant.
+
+The [known-flaw catalogue](../docs/model-check-catalog.md) records the baseline cases, the extensions for cancel and
+joins, and why the structural prerequisites are retained.
 
 ## Diagrams
 
@@ -437,5 +472,63 @@ flowchart LR
     n_release --> n_released
     classDef end_event stroke-width:4px
     class n_released end_event
+```
+<!-- end diagram -->
+
+
+### Flawed release and correction
+
+The parallel join waits for both exclusive alternatives. The corrected model changes only that join to `xor`.
+Both model checks use the explicit start assumption for `large` described above.
+
+<!-- diagram: main/flawed-release.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    n_check("Check order (user)")
+    n_route{"× Large order?"}
+    n_approve("Approve large order (user)")
+    n_release("Release small order (service)")
+    n_join{"#43; Both done"}
+    n_pack("Pack order (service)")
+    n_ship("Ship order (service)")
+    n_shipped(("Shipped"))
+    n_placed --> n_check
+    n_check --> n_route
+    n_route -->|"large"| n_approve
+    n_route ==>|"default"| n_release
+    n_approve --> n_join
+    n_release --> n_join
+    n_join --> n_pack
+    n_pack --> n_ship
+    n_ship --> n_shipped
+    classDef end_event stroke-width:4px
+    class n_shipped end_event
+```
+<!-- end diagram -->
+
+<!-- diagram: main/corrected-release.statur -->
+```mermaid
+flowchart LR
+    n_placed(("Order placed"))
+    n_check("Check order (user)")
+    n_route{"× Large order?"}
+    n_approve("Approve large order (user)")
+    n_release("Release small order (service)")
+    n_join{"× Either done"}
+    n_pack("Pack order (service)")
+    n_ship("Ship order (service)")
+    n_shipped(("Shipped"))
+    n_placed --> n_check
+    n_check --> n_route
+    n_route -->|"large"| n_approve
+    n_route ==>|"default"| n_release
+    n_approve --> n_join
+    n_release --> n_join
+    n_join --> n_pack
+    n_pack --> n_ship
+    n_ship --> n_shipped
+    classDef end_event stroke-width:4px
+    class n_shipped end_event
 ```
 <!-- end diagram -->

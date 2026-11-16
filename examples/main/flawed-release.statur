@@ -1,11 +1,11 @@
-// Draft. Main example 4: a flawed model. An order is released before it is packed: a large order by an approval, any
+// Main example 4: a flawed model. An order is released before it is packed: a large order by an approval, any
 // other order automatically. The author meant "both done" and used a parallel join, but the exclusive split sends a
 // token down one branch only, so the join waits for ever. The compiler accepts the model, since every node and edge is
 // well formed; the model check finds the run that gets stuck. The corrected model is `corrected-release.statur`.
 process order_release
 
 data total: int
-data large: bool control
+data large: bool control  // model-check assumption: start data set this value; check may overwrite it
 
 start    placed     "Order placed"
 user     check      "Check order"          [in=total out=large]
