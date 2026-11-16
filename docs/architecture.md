@@ -63,10 +63,17 @@ id and the message name. How an instance of a deployed process runs is one trans
 
 The engine (`statur_shell::Engine`) offers these calls to an embedding:
 
-- **deploy** (`Engine::deploy`) a compiled bundle: the compiler's output, a type of `statur-store`, so that the shell
-  does not depend on the compiler. It returns the process versions it created. The whole bundle is rejected if a lease
-  is not longer than its margin (LANG-009; the margin of CONC-010 is a share of the lease, so that is a lease of at
-  most one millisecond at the default share of one half) or the store rejects it (STORE-013).
+- **deploy** (`Engine::deploy(bundle, checker)`) a compiled bundle: the compiler's output, a type of `statur-store`,
+  so that the shell does not depend on the compiler. A configured `ModelCheck` supplied by the embedding checks every
+  process before the single store transaction (SOUND-013). It returns a `CheckedDeployment`: the created versions in
+  `deployment` and the per-process `reports`, in bundle order. A policy rejection returns every report in
+  `DeployError::Rejected` and stores nothing. A failed check is `DeployError::Check`, distinct from a finding. The
+  whole bundle is also rejected if a lease is not longer than its margin (LANG-009) or the bundle is invalid
+  (STORE-013). A store commit failure still has the unknown outcome of STORE-005.
+- **check** (`Engine::check(version, checker)`) a stored process version, with another policy or budget if wanted.
+  It returns the report, including findings, without redeploying or storing it. The same operation without a running
+  engine is `statur_shell::check::check_version(reader, version, checker)`; it needs only a store reader, no compiler.
+  An entirely skipped check returns `None` and never calls the checker; deployment then returns no reports.
 - **start** (`Engine::create`) a process by name (the latest version at the time of the start) or by version, with
   start data. It returns the id of the new instance, or why it was rejected: unknown process or version, data that
   fail the check (DATA-007), or, for a process with a correlation variable, a key that is missing or used already
@@ -84,3 +91,11 @@ The engine (`statur_shell::Engine`) offers these calls to an embedding:
 
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).
+
+The model checker is injected per call through `statur_shell::check::ModelCheck`, whose report and error types belong
+to the embedding. The checker holds its configuration and returns the full report with its policy decision: stable
+properties under `enforce` must hold (including rejection of `unknown`); `warn` accepts with the report, and
+experimental properties never reject. The default configuration is `warn` for every property with the `quick`
+profile. The [application adapter](../crates/statur-shell/examples/support/soundness.rs) shows the wiring to
+`statur-check` and is exercised by the shell's acceptance tests. `SkipCheck` explicitly opts out for an embedding that
+does not link the explorer. Raw deployments through `Engine::store()` bypass these shell checks.

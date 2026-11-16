@@ -590,7 +590,10 @@ pub fn child(scenario: &Scenario) {
     // next child deploys it again (STORE-013). The order starts by the name of the process, with its start data
     // (DATA-007).
     if reader.processes().unwrap().is_empty() {
-        engine.deploy(bundle).unwrap();
+        engine
+            .deploy(bundle, &statur_shell::check::SkipCheck)
+            .map(|checked| checked.deployment)
+            .unwrap();
     }
     if reader.instances().unwrap().is_empty() {
         let created = engine.create(

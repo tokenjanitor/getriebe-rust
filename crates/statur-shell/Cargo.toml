@@ -12,6 +12,8 @@ statur-core = { path = "../statur-core" }
 statur-store = { path = "../statur-store" }
 
 [dev-dependencies]
+# Deployment acceptance exercises the real explorer through the embedding trait.
+statur-check = { path = "../statur-check" }
 # The tests of the introductory examples compile them; the library does not depend on the compiler.
 statur-compiler = { path = "../statur-compiler" }
 

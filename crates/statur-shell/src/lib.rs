@@ -15,6 +15,7 @@
 //! - `timers`: the timer service;
 //! - `engine`: the driver on threads and channels: the engine.
 
+pub mod check;
 pub mod choice;
 pub mod clock;
 pub mod effects;
