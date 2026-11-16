@@ -56,6 +56,8 @@ pub enum CheckError {
     Refused { what: String, refusal: Refusal },
     /// The explorer contradicts itself.
     Internal(String),
+    /// The configuration names a variable as set by the start data that is not a control variable of the process.
+    StartData(String),
 }
 
 impl fmt::Display for CheckError {
@@ -76,6 +78,10 @@ impl fmt::Display for CheckError {
                 write!(f, "the stepper refused {what}: {refusal}")
             }
             CheckError::Internal(what) => write!(f, "internal error of the model check: {what}"),
+            CheckError::StartData(name) => write!(
+                f,
+                "the configuration assumes the start sets {name:?}, which is not a control variable of the process"
+            ),
         }
     }
 }
@@ -86,6 +92,8 @@ impl std::error::Error for CheckError {}
 struct Control {
     name: String,
     domain: Vec<Value>,
+    /// Whether the configuration assumes that the start data set it, so that no initial state leaves it unset.
+    set_at_start: bool,
 }
 
 /// The domain of a control variable: `false`, `true`; the values of a range in ascending order; the allowed values of
@@ -294,8 +302,17 @@ impl<'a> Explorer<'a> {
                 controls.push(Control {
                     name: name.clone(),
                     domain: domain_of(name, v)?,
+                    set_at_start: configuration.start_set().contains(name),
                 });
             }
+        }
+        // The description has no empty domain (checked above), so every variable the start sets has a value to take.
+        if let Some(name) = configuration
+            .start_set()
+            .iter()
+            .find(|name| !controls.iter().any(|c| &c.name == *name))
+        {
+            return Err(CheckError::StartData(name.clone()));
         }
         let mut effects = BTreeMap::new();
         let mut timers = BTreeMap::new();
@@ -341,11 +358,17 @@ impl<'a> Explorer<'a> {
     }
 
     /// The number of initial states (SOUND-004): every control variable is unset or holds a value of its domain, and
-    /// each combination is one. Saturates.
+    /// each combination is one; a variable that the configuration assumes set by the start data is never unset.
+    /// Saturates.
     fn initial_states(&self) -> usize {
         self.controls
             .iter()
-            .fold(1usize, |n, c| n.saturating_mul(c.domain.len() + 1))
+            .fold(1usize, |n, c| n.saturating_mul(Self::starts(c)))
+    }
+
+    /// The number of values control variable `c` can have at the start: its domain, and unset unless the start sets it.
+    fn starts(c: &Control) -> usize {
+        c.domain.len() + usize::from(!c.set_at_start)
     }
 
     /// Initial state number `n`, from the creation of an instance with the start data that set the control variables
@@ -355,11 +378,12 @@ impl<'a> Explorer<'a> {
         let mut rest = n;
         let mut values: Vec<(String, Value)> = Vec::new();
         for c in self.controls.iter().rev() {
-            let radix = c.domain.len() + 1;
+            let radix = Self::starts(c);
             let digit = rest % radix;
             rest /= radix;
-            if digit > 0 {
-                values.push((c.name.clone(), c.domain[digit - 1].clone()));
+            let unset = usize::from(!c.set_at_start);
+            if digit >= unset {
+                values.push((c.name.clone(), c.domain[digit - unset].clone()));
             }
         }
         let data: Data = values.into_iter().collect();

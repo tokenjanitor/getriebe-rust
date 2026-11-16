@@ -25,6 +25,8 @@ struct Case {
     /// The files of the bundle that is compiled, and the process of it that is measured.
     files: Vec<(String, String)>,
     process: String,
+    /// The control variables that the start data are assumed to set (SOUND-004).
+    start: Vec<&'static str>,
 }
 
 // The generated models. Each is text in the notation, so that the compiler translates it like a model of a user.
@@ -128,12 +130,51 @@ fn decisions(n: usize) -> String {
     s
 }
 
+/// Main example 3 with up to `k` reviewers: a multi-instance user task whose number of copies is a start variable in
+/// `2..k`, and a partial join that waits for two of them.
+fn multi(k: usize) -> String {
+    format!(
+        "process multi\ndata total: int\ndata reviewers: int[2..{k}] control\nstart s\n\
+         user review [multi=parallel count=reviewers in=total,index]\nand quorum [wait=2]\nservice release\nend e\n\
+         s -> review -> quorum -> release -> e\n"
+    )
+}
+
+/// `k` parallel copies of a user task, a fixed number, and a partial join that waits for two of them.
+fn multi_fixed(k: usize) -> String {
+    format!(
+        "process multi_fixed\nstart s\nuser review [multi=parallel count={k} in=index]\nand quorum [wait=2]\n\
+         service release\nend e\ns -> review -> quorum -> release -> e\n"
+    )
+}
+
+/// Up to `k` copies of a user task one after the other, their number a start variable in `1..k`.
+fn multi_sequential(k: usize) -> String {
+    format!(
+        "process multi_sequential\ndata n: int[1..{k}] control\nstart s\n\
+         user review [multi=sequential count=n in=index]\nend e\ns -> review -> e\n"
+    )
+}
+
+/// An inclusive block with `b` conditional branches of one service task each, the conditions on start variables.
+fn inclusive(b: usize) -> String {
+    let mut s = String::from(
+        "process inclusive\nstart s\nor split\nor join\nend e\ns -> split\njoin -> e\n",
+    );
+    for i in 0..b {
+        s += &format!("data x{i}: bool control\nservice t{i}\nsplit -[x{i}]-> t{i} -> join\n");
+    }
+    s += "service d\nsplit ==> d -> join\n";
+    s
+}
+
 fn generated(quick: bool) -> Vec<Case> {
     let single = |family: &'static str, name: String, text: String| Case {
         family,
         name,
         files: vec![("gen.statur".into(), text)],
         process: String::new(),
+        start: Vec::new(),
     };
     let mut cases = Vec::new();
     let ns: &[usize] = if quick {
@@ -186,6 +227,38 @@ fn generated(quick: bool) -> Vec<Case> {
     for &n in ns {
         cases.push(single("decisions", format!("decisions({n})"), decisions(n)));
     }
+    let ks: &[usize] = if quick {
+        &[2, 3, 4]
+    } else {
+        &[2, 3, 4, 5, 6, 7, 8, 9, 10]
+    };
+    for &k in ks {
+        let mut case = single("multi", format!("multi({k})"), multi(k));
+        case.start = vec!["reviewers"];
+        cases.push(case);
+    }
+    for &k in ks {
+        cases.push(single(
+            "multi-fixed",
+            format!("multi-fixed({k})"),
+            multi_fixed(k),
+        ));
+    }
+    for &k in ks {
+        let mut case = single(
+            "multi-sequential",
+            format!("multi-sequential({k})"),
+            multi_sequential(k),
+        );
+        case.start = vec!["n"];
+        cases.push(case);
+    }
+    let bs: &[usize] = if quick { &[2, 3] } else { &[2, 3, 4] };
+    for &b in bs {
+        let mut case = single("inclusive", format!("inclusive({b})"), inclusive(b));
+        case.start = ["x0", "x1", "x2", "x3"][..b].to_vec();
+        cases.push(case);
+    }
     cases
 }
 
@@ -200,6 +273,7 @@ fn cases(quick: bool) -> (Vec<Case>, Vec<String>) {
             name: format!("{} ({})", p.name, p.source),
             files: files.clone(),
             process: p.name.clone(),
+            start: Vec::new(),
         })
         .collect();
     cases.extend(generated(quick));
@@ -232,7 +306,10 @@ fn measure(case: &Case, budget: usize, reps: usize) -> Measured {
         .iter()
         .find(|p| case.process.is_empty() || p.name == case.process)
         .expect("the process is in the bundle");
-    let configuration = Configuration::new(Profile::Thorough).with_budget(budget);
+    let configuration = case.start.iter().fold(
+        Configuration::new(Profile::Thorough).with_budget(budget),
+        |c, name| c.with_start_set(name),
+    );
     let mut times = Vec::new();
     let mut last = None;
     for _ in 0..reps {
@@ -360,7 +437,8 @@ fn main() {
             "usage: bench-check.sh [--quick] [--budget <states>] [--reps <n>] [--family <name>]\n\n\
              Measures the model check: states, edges and time on the examples and on generated models.\n\
              --quick   fewer and smaller models, once each\n\
-             --family  one family: example, wide, wide-choice, wide-flawed, blocks, chain, counters, decisions\n\
+             --family  one family: example, wide, wide-choice, wide-flawed, blocks, chain, counters,\n\
+                       decisions, multi, multi-fixed, multi-sequential, inclusive\n\
              --budget  the states a check may create (default {MEASURE_BUDGET})\n\
              --reps    the runs of a case for the median (default 5, 1 with --quick)"
         );
