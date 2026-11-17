@@ -3,8 +3,8 @@
 //! step.
 //!
 //! **The net.** The model's net core is abstract: an instance may request effects, set timers and begin catches up
-//! to its budgets, consume the oldest token of an inbox place, withdraw the results or the timers, catch the oldest
-//! message of a message place, or complete once nothing is under way. [`Shape`] is a net with exactly these choices,
+//! to its budgets, consume the oldest token of an inbox place, withdraw the results or the timers, cancel a scope,
+//! catch the oldest message of a message place, or complete once nothing is under way. [`Shape`] is a net with exactly these choices,
 //! built from the budgets that the trace names in its metadata and the message names of its state: a finishing
 //! transition is enabled exactly when the model's completion is, and its firing leaves the instance without a token
 //! outside the message places, so the store completes it in the same transaction (FIRE-008): the model's `complete`
@@ -105,6 +105,8 @@ pub struct Budgets {
     pub catches: usize,
     pub withdraw_results: bool,
     pub withdraw_timers: bool,
+    pub cancel_results: bool,
+    pub cancel_timers: bool,
 }
 
 /// What a transition of the abstract net stands for: the kind of the model's firing, its place (the place of a
@@ -131,6 +133,8 @@ struct Fires {
 /// - one withdraw per place that firings may withdraw and number `j` of requests under way: `j` tokens from `E1` (or `T1`) to `ED` (or `TD`),
 ///   with a reset of `RES` and `FAIL` (or `TIM`); the driver takes the one for all that are under way, as the model's
 ///   withdraw takes back the place and every open entry that answers into it (NET-010, FIRE-012);
+/// - cancel variants reset the ordinary places and inbox places of the scope; the trace chooses
+///   the variant for the current number under way, as for withdraw; message places stay;
 /// - one catch per message place: a token of the place and one of `C1` to `CD`;
 /// - one finishing transition per way to split each budget between its budget place and its done place, which also
 ///   takes the token of `RUN`.
@@ -243,6 +247,52 @@ impl Shape {
                 vec![],
                 vec![TIM],
             );
+        }
+        // NET-010, TRANS-005: choose the variant for the current number under way.
+        // Reset the ordinary places as well as the inbox places; the done counters
+        // live outside the scope. RUN keeps the instance alive until `complete`.
+        // As for withdraw, the trace chooses the variant that takes everything.
+        if budgets.cancel_results || budgets.cancel_timers {
+            for e in 0..=if budgets.cancel_results {
+                budgets.effects
+            } else {
+                0
+            } {
+                for t in 0..=if budgets.cancel_timers {
+                    budgets.timers
+                } else {
+                    0
+                } {
+                    for c in 0..=budgets.catches {
+                        if e + t + c == 0 {
+                            continue;
+                        }
+                        let trigger = if e > 0 {
+                            E1
+                        } else if t > 0 {
+                            T1
+                        } else {
+                            C1
+                        };
+                        let mut reset = vec![C1];
+                        if budgets.cancel_results {
+                            reset.extend([E1, RES, FAIL]);
+                        }
+                        if budgets.cancel_timers {
+                            reset.extend([T1, TIM]);
+                        }
+                        add(
+                            "cancel",
+                            &format!("{e}/{t}/{c}"),
+                            0,
+                            &[(RUN, 1), (trigger, 1)],
+                            &[(RUN, 1), (ED, e), (TD, t), (CD, c)],
+                            vec![],
+                            reset,
+                        );
+                    }
+                }
+            }
         }
         for (k, name) in names.iter().enumerate() {
             add(
@@ -680,6 +730,7 @@ struct Inst {
     /// The tokens of the inbox places `results` and `timers` and of the message places, by place, in commit order.
     inbox: BTreeMap<String, Vec<Tok>>,
     done: bool,
+    waiting: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -788,6 +839,7 @@ fn model_durable(state: &Value) -> Durable {
                     journal,
                     inbox,
                     done: m.get("done").bool(),
+                    waiting: m.get("waiting").int() as usize,
                 },
             )
         })
@@ -892,6 +944,8 @@ impl<S: Store> Driver<S> {
                     catches: 0,
                     withdraw_results: false,
                     withdraw_timers: false,
+                    cancel_results: false,
+                    cancel_timers: false,
                 },
                 &[],
                 1,
@@ -954,6 +1008,7 @@ impl<S: Store> Driver<S> {
             list("WITHDRAW_PLACES"),
             list("MESSAGE_NAMES"),
         );
+        let cancel = list("CANCEL_PLACES");
         let budgets: BTreeSet<Budgets> = first
             .get("db")
             .get("store")
@@ -973,6 +1028,8 @@ impl<S: Store> Driver<S> {
                 },
                 withdraw_results: withdraw.contains("results"),
                 withdraw_timers: withdraw.contains("timers"),
+                cancel_results: cancel.contains("results"),
+                cancel_timers: cancel.contains("timers"),
             })
             .collect();
         assert!(
@@ -1783,6 +1840,19 @@ impl<S: Store> Driver<S> {
                 "timers" => self.shape.find("withdraw", place, under_way(T1)),
                 p => return Err(format!("a withdraw of {p}")),
             },
+            "cancel" => {
+                let resets = |p| {
+                    self.shape
+                        .net
+                        .transitions()
+                        .iter()
+                        .any(|t| t.withdraw.contains(&p))
+                };
+                let e = if resets(E1) { under_way(E1) } else { 0 };
+                let t = if resets(T1) { under_way(T1) } else { 0 };
+                self.shape
+                    .find("cancel", &format!("{e}/{t}/{}", under_way(C1)), 0)
+            }
             "complete" => (0..self.shape.fires.len())
                 .filter(|&t| self.shape.fires[t].kind == "complete")
                 .find(enabled),
@@ -1860,6 +1930,16 @@ impl<S: Store> Driver<S> {
                             "withdraw" => {
                                 queues.remove(&fires.place);
                                 recs.push(rec("withdraw", &fires.place, None, -1, None));
+                            }
+                            "cancel" => {
+                                let tr = &self.shape.net.transitions()[*transition];
+                                if tr.withdraw.contains(&RES) {
+                                    queues.remove("results");
+                                }
+                                if tr.withdraw.contains(&TIM) {
+                                    queues.remove("timers");
+                                }
+                                recs.push(rec("cancel", "", None, -1, None));
                             }
                             "await" => recs.push(rec("await", "", None, -1, None)),
                             "complete" => recs.push(rec("complete", "", None, -1, None)),
@@ -1996,6 +2076,12 @@ impl<S: Store> Driver<S> {
                     journal: recs,
                     inbox,
                     done: instance.completed,
+                    waiting: instance
+                        .marking
+                        .token_slice()
+                        .iter()
+                        .filter(|t| t.place == C1)
+                        .count(),
                 },
             );
         }

@@ -342,7 +342,7 @@ table when the model changes.
 | Apalache, bounded | `effects`, `withdraw`, `gateway`, 4 steps | no violation of `Safety`; 6 min for the three. `full` took about 20 min for 4 steps before its second message name and is not checked by default; 6 steps of `effects` take more than 10 min |
 | mutants, simulator (seed 1, 5000 runs) | as named in `mutations.txt` | 39 of 39 invariant mutants detected; the six terminal-state mutants need TLC |
 | mutants, TLC | as named in `mutations.txt` | 45 of 45 detected; counterexamples of 2 to 22 states; 7 min |
-| model-based tests of the shell (fixed set, seed 1) | `scenarios`, `workflowScenarios`, `messageScenarios`, `shell` | 35 scenarios and 10 simulated runs replay against the shell; the counterexamples of 28 of 28 invariant mutants of `shell` part from it |
+| model-based tests of the shell (fixed set, seed 1) | `scenarios`, `workflowScenarios`, `messageScenarios`, `cancelScenarios`, `scopeScenarios`, `shell`, `cancel`, `cancelmsg`, `scope` | 51 scenarios and 40 simulated runs replay against the shell; the counterexamples of 33 of 33 invariant mutants of the replayed configurations part from it |
 
 The times were measured while other work kept all cores busy (load average 50 to 120 on 12 cores), and are about 1.5
 to 2.5 times those of an idle machine; TLC took 1 h 45 min for all ten configurations. `withdraw` and `scope` have the
@@ -372,20 +372,19 @@ Runs of the model drive tests of the shell ([crates/statur-shell/tests/model_bas
 driver in `model_based/driver.rs`), so that the Rust code is held to the protocol that the checks above verify:
 
 1. [traces.sh](traces.sh) writes runs as ITF traces (JSON): the scenarios of `scenarios.qnt` that the shell can run
-   (`quint test`), random runs of the simulator on the configuration `shell` of `checks.qnt` (`quint run`), and one
-   counterexample per mutant of `shell` that violates an invariant. `shell` is `effects` with one shell worker, with
+   (`quint test`), random runs of the simulator on `shell`, `cancel`, `cancelmsg` and `scope` of `checks.qnt` (`quint run`), and
+   counterexamples of their invariant mutants. `shell` is `effects` with one shell worker, with
    withdraw of the effect and the timer and with one catch that waits for a message `pay` from outside, of which the
    sender sends two, each up to twice, so that the store gives each of its answers. The shell works on an instance with
    one firing worker at a time (CONC-001), so a run with two workers on the one instance is not one the shell can take;
    the version check still meets conflicts, since an inbox token or a message may commit between the read of a firing
    and its commit. The scenarios come from `scenarios`, `workflowScenarios` (withdraw, messages from outside, the
-   event-based gateway) and `messageScenarios`. Messages between instances are not part of the shell yet, so the
-   scenarios with them are left out, and so is `versionConflictTest` (two workers on one instance). The cancel of a
-   scope is left out too: `shell` has no cancelled places, and `cancelScenarios` is not read. The mutants of `shell`
+   event-based gateway), `messageScenarios` and all 15 runs of `cancelScenarios`, plus `scopeScenarios` for a timer outside the cancelled scope. Messages between instances are not part of the shell yet, so the
+   scenarios with them are left out, and so is `versionConflictTest` (two workers on one instance). The additional configurations cover cancel with effects, a waiting catch and messages, and a timer outside the cancelled scope. The mutants of `shell`
    are those of `effects`, `withdraw` and `gateway` and the three of the cancel whose defect concerns a withdraw too
-   (`accept_withdrawn_result`, `lease_after_withdraw`, `keep_handouts_after_close`). Each trace carries in its
+   (`accept_withdrawn_result`, `lease_after_withdraw`, `keep_handouts_after_close`); the five `cancel_*` mutants run in their original configurations, including `scope` for the closing of an entry outside the scope. Each trace carries in its
    metadata the constants of its module that the driver needs for its net (`constants`: the budgets of effects,
-   timers and catches, the places firings may withdraw, the message names, the attempts and the lease).
+   timers and catches, the places firings may withdraw or cancel, the message names, the attempts and the lease).
 2. The driver reads a trace and replays it step by step against the state machine of the shell (ADR 0007), over the
    model store and over the SQLite store. Traces of `quint test` carry no action names, so the driver infers the
    action of every step from the change of state and maps it onto the shell: a firing worker's read answered with the
@@ -395,11 +394,12 @@ driver in `model_based/driver.rs`), so that the Rust code is held to the protoco
    reopening the store, a message from outside by `Store::message`, with the answers of `Engine::message` (STORE-012).
    The model's abstract net core is a net with the same choices, built from the budgets of the trace: places for the
    budget, the requests under way and those done, withdraw transitions that take back every effect or timer under way
-   with a reset of its inbox places (NET-010), await and catch with a message place per name, and a completion that is
+   with a reset of its inbox places (NET-010), await and catch with a message place per name, cancel variants that reset the scope
+   (ordinary places and inbox places, leaving message places alone), and a completion that is
    the firing of a finishing transition, which the store completes in the same transaction (FIRE-008, EXEC-007).
 3. After each step the driver projects the durable state of the store (instance versions, journals with the message
    records and so the accepted message ids, inbox and message tokens, outbox entries with attempts, leases and
-   outcomes such as `withdrawn`, completion) onto the model's and compares the two. Of the volatile state it compares
+   outcomes such as `withdrawn`, waiting catches, completion) onto the model's and compares the two. Of the volatile state it compares
    what the shell exposes: whether it has stopped after a store error, the attempts handed out, the replies, the
    answers to senders, the watched leases of open entries, the ready hints, and that the timer service and the effect
    worker, told the time when they ask to be woken as the engine tells them, write no timer token and expire no lease
@@ -409,7 +409,8 @@ driver in `model_based/driver.rs`), so that the Rust code is held to the protoco
    token that the timer service asked for before it saw the withdraw is refused by the store, a step the model does
    not have. A run that ends after a store error is compared once more on the store opened again, since the stopped
    store cannot be read.
-4. Every scenario and every simulated run must replay without a difference. Every counterexample of a mutant must part
+4. Every scenario and every simulated run must replay without a difference. A final `.fail()` and assertions of
+   `enabledFirings` are checked by Quint; their empty or unchanged states do not drive an additional shell action. Every counterexample of a mutant must part
    from the shell, which does not have the defect, at a step the shell takes differently (the test prints where). This
    check is weaker than the replays: a run may part from the shell for another reason before its defect shows, so a
    shell with the defect does not always follow the counterexample to its end.

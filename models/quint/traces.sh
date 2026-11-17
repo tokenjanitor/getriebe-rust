@@ -6,7 +6,7 @@
 #   ./traces.sh <dir> [seed]   write fresh traces into <dir> (a random seed unless given)
 #
 # Each set has three folders: `scenarios` (the scenarios of scenarios.qnt that the shell can run), `simulation`
-# (runs of the simulator on the configuration `shell`) and `mutants` (one counterexample per mutant of `shell` that
+# (runs of the simulator on `shell`, `cancel`, `cancelmsg` and `scope`) and `mutants` (one counterexample per supported invariant mutant that
 # violates an invariant). Requirements: Node.js and `npm ci` in this directory, python3.
 set -euo pipefail
 
@@ -23,7 +23,7 @@ SIM_STEPS=40
 # The scenarios that the shell can run, by module of scenarios.qnt: none with messages between instances (not part of
 # the shell yet) and none with two shell workers on one instance (the shell has one at a time, CONC-001):
 # versionConflictTest has two. The scenarios of withdraw, messages from outside and the event-based gateway have one.
-# The cancel of a scope is left out.
+# Scope cancel scenarios also run on this single-worker driver.
 SCENARIOS=(
   happyPathTest crashBeforeDispatchTest zombieWorkerTest crashBeforeHandOutTest duplicateReportTest
   retriesExhaustedTest lateLastAttemptTest heldBackThenCrashTest lastAttemptNotHeldBackTest
@@ -38,6 +38,12 @@ WORKFLOW_SCENARIOS=(
   gatewayMessageWinsTest gatewayTimerWinsTest
 )
 MESSAGE_SCENARIOS=(messageWakesTest)
+CANCEL_SCENARIOS=(
+  cancelRunningEffectTest cancelLastAttemptTest resultBeforeCancelTest resultWinsRaceTest
+  cancelWinsTimerTest timerWinsCancelTest staleHandOutTest noHandOutAfterSeenTest
+  crashAfterCancelTest crashBeforeCancelTest cancelWaitingCatchTest cancelKeepsMessagesTest
+  messageAfterCancelTest cancelNothingTest goOnAfterCancelTest
+)
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -86,7 +92,7 @@ def names(k):
     assert re.fullmatch(r'Set\(("\w+"(, "\w+")*)?\)', consts[k]), f"{module}: {k} = {consts[k]}"
     return re.findall(r'"(\w+)"', consts[k])
 constants = {k: number(k) for k in ["MAX_EFFECTS", "MAX_TIMERS", "MAX_CATCHES", "MAX_ATTEMPTS", "LEASE"]}
-constants.update({k: names(k) for k in ["EFFECT_INSTANCES", "WITHDRAW_PLACES", "MESSAGE_NAMES"]})
+constants.update({k: names(k) for k in ["EFFECT_INSTANCES", "WITHDRAW_PLACES", "CANCEL_PLACES", "MESSAGE_NAMES"]})
 t["#meta"] = {"format": "ITF", "source": t["#meta"].get("source", ""), "constants": constants}
 json.dump(t, open(dst, "w"), separators=(",", ":"), sort_keys=True)
 EOF
@@ -108,16 +114,20 @@ scenarios() {
 scenarios scenarios "${SCENARIOS[@]}"
 scenarios workflowScenarios "${WORKFLOW_SCENARIOS[@]}"
 scenarios messageScenarios "${MESSAGE_SCENARIOS[@]}"
-echo "$((${#SCENARIOS[@]} + ${#WORKFLOW_SCENARIOS[@]} + ${#MESSAGE_SCENARIOS[@]})) scenarios"
+scenarios cancelScenarios "${CANCEL_SCENARIOS[@]}"
+scenarios scopeScenarios cancelLeavesOutsideTimerTest
+echo "$((${#SCENARIOS[@]} + ${#WORKFLOW_SCENARIOS[@]} + ${#MESSAGE_SCENARIOS[@]} + ${#CANCEL_SCENARIOS[@]} + 1)) scenarios"
 
 echo "== simulation"
-"${QUINT[@]}" run checks.qnt --main=shell --invariant=Safety --max-steps="$SIM_STEPS" \
-  --max-samples="$SIM_TRACES" --n-traces="$SIM_TRACES" --seed="$seed" \
-  --out-itf="$raw/run_{seq}.itf.json" >/dev/null || fail "simulation of shell"
-for f in "$raw"/run_*.itf.json; do
-  tidy "$f" "$out/simulation/$(basename "$f")"
+for config in shell cancel cancelmsg scope; do
+  "${QUINT[@]}" run checks.qnt --main="$config" --invariant=Safety --max-steps="$SIM_STEPS" \
+    --max-samples="$SIM_TRACES" --n-traces="$SIM_TRACES" --seed="$seed" \
+    --out-itf="$raw/${config}_{seq}.itf.json" >/dev/null || fail "simulation of $config"
+  for f in "$raw"/"${config}"_*.itf.json; do
+    tidy "$f" "$out/simulation/$(basename "$f")"
+  done
 done
-echo "$SIM_TRACES runs"
+echo "$((4 * SIM_TRACES)) runs"
 
 echo "== mutants"
 # The mutants that have a module for `shell` (gen-mutants.py) and must violate an invariant run MUTANT_JOBS at a
@@ -127,18 +137,24 @@ trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$raw"' EXIT
 shell_mutants() {
   grep -v '^#' mutations.txt | grep -v '^[[:space:]]*$' \
     | while read -r name expected config; do
-        [[ "$expected" != terminal ]] && grep -q "^module shell_$name {" mutants.qnt && echo "$name $expected"
+        if [[ "$expected" != terminal ]]; then
+          if [[ "$name" == cancel_* ]]; then
+            echo "$name $expected ${config}_$name"
+          elif grep -q "^module shell_$name {" mutants.qnt; then
+            echo "$name $expected shell_$name"
+          fi
+        fi
       done
 }
-while read -r name expected; do
+while read -r name expected module; do
   while (( $(jobs -rp | wc -l) >= MUTANT_JOBS )); do sleep 0.2; done
-  ("${QUINT[@]}" run mutants.qnt --main="shell_$name" --invariant="$expected" --max-steps="$SIM_STEPS" \
+  ("${QUINT[@]}" run mutants.qnt --main="$module" --invariant="$expected" --max-steps="$SIM_STEPS" \
       --max-samples=5000 --seed="$seed" --out-itf="$raw/mutant_$name.itf.json" >/dev/null 2>&1 \
     && touch "$raw/mutant_$name.none" || true) &
 done < <(shell_mutants)
 wait
 n=0
-while read -r name expected; do
+while read -r name expected module; do
   if [[ -f "$raw/mutant_$name.none" ]]; then
     echo "skip $name (no violation of $expected found)"
     continue
