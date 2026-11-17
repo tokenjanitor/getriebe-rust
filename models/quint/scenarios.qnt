@@ -943,3 +943,50 @@ module cancelScenarios {
         answers(a1).size() == 1,
       })
 }
+
+/// A timer outside the scope survives cancel of the effect (FIRE-012, TRANS-005).
+module scopeScenarios {
+  import protocol(
+    INSTANCES = Set("a"),
+    EFFECT_INSTANCES = Set("a"),
+    SENDERS = Set("a"),
+    WORKERS = Set(1),
+    MAX_EFFECTS = 1,
+    MAX_MESSAGES = 0,
+    MAX_TIMERS = 1,
+    DEADLINES = Set(1),
+    MAX_ATTEMPTS = 2,
+    LEASE = 1,
+    MAX_REPORTS = 1,
+    MAX_CRASHES = 1,
+    MAX_STORE_ERRORS = 1,
+    WITHDRAW_PLACES = Set("timers"),
+    CANCEL_PLACES = Set("results"),
+    MESSAGE_NAMES = Set(),
+    EXTERNAL = Set(),
+    MAX_SENDS = 0,
+    MAX_CATCHES = 0,
+    BUGS = Set()
+  ).* from "./protocol"
+
+  action fire(kind: str, place: str): bool = {
+    nondet f = enabledFirings("a").filter(f => f.kind == kind and f.place == place).oneOf()
+    begin(1, "a", f).then(commit(1, "none")).then(reply(1))
+  }
+
+  run cancelLeavesOutsideTimerTest =
+    init
+      .then(fire("timer", ""))
+      .then(fire("effect", ""))
+      .then(fire("cancel", ""))
+      .expect(and {
+        Safety,
+        db.outbox.get(("a", 0)).open,
+        db.outbox.get(("a", 1)).outcome == "withdrawn",
+      })
+      .then(tick)
+      .then(timerFire(("a", 0)))
+      .then(fire("consume", "timers"))
+      .then(fire("complete", ""))
+      .expect(and { Safety, db.store.get("a").m.done })
+}

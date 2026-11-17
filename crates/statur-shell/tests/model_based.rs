@@ -3,12 +3,13 @@
 //! "Model-based testing of the shell"). The driver is in `model_based/driver.rs`.
 //!
 //! The traces in `tests/traces` are a fixed set, written by `models/quint/traces.sh`: the scenarios of
-//! `scenarios.qnt` that the shell can run, runs of the simulator on the configuration `shell` of `checks.qnt`, and
-//! counterexamples of the mutants of that configuration. Every scenario and every simulated run must replay without a
+//! `scenarios.qnt` that the shell can run, runs of the simulator on `shell`, `cancel`, `cancelmsg` and `scope` of `checks.qnt`, and
+//! counterexamples of their supported invariant mutants. Every scenario and every simulated run must replay without a
 //! difference; every counterexample must diverge, since the shell does not have the defect of its mutant. With
 //! `STATUR_TRACES=<dir>` the tests read the traces from `<dir>` instead (the same layout), for fresh traces.
 //!
 //! FIRE-002, FIRE-003, FIRE-006, FIRE-007, FIRE-008, FIRE-012, NET-010, STORE-004, STORE-005, STORE-010, STORE-012,
+//! TRANS-005, TRANS-023, CONC-011,
 //! CONC-001, CONC-002, CONC-003, CONC-008, CONC-009, CONC-010, EXEC-006, EXEC-007, TIME-001
 
 mod common;
@@ -145,6 +146,7 @@ fn the_traces_cover_every_kind_of_step() {
         "crash",
         "fired-withdraw-results",
         "fired-withdraw-timers",
+        "fired-cancel",
         "fired-await",
         "fired-catch",
         "receiveMessage-accepted",

@@ -46,7 +46,7 @@ quick() {
     "${QUINT[@]}" typecheck "$f" >/dev/null || fail "type check of $f"
   done
   echo "== scenarios"
-  for m in scenarios workflowScenarios messageScenarios cancelScenarios; do
+  for m in scenarios workflowScenarios messageScenarios cancelScenarios scopeScenarios; do
     "${QUINT[@]}" test scenarios.qnt --main="$m" --max-samples=1 || fail "scenarios of $m"
   done
   echo "== simulation"
