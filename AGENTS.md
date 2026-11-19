@@ -1,4 +1,4 @@
-# Statur
+# Getriebe
 
 A small, persistent workflow engine prototype with durable execution, Petri-net-style semantics and a formally
 verified core. The repository is in an early stage.
@@ -17,7 +17,7 @@ Commands and requirements are in `README.md`, the stages and their rules in `doc
 every commit and `scripts/s1.sh` before asking for a merge; `scripts/doctor.sh` says what is missing. Call cargo
 through the scripts or with the pinned toolchain first on `PATH`.
 
-- `statur-core` stays inside the Rust subset that Verus supports and does no I/O. Every trusted shortcut
+- `getriebe-core` stays inside the Rust subset that Verus supports and does no I/O. Every trusted shortcut
   (`external_body`, `assume`, `admit`) carries a comment that says why it is needed.
 - Tests run in S0 and must stay fast. Slow tests are marked `#[ignore]`; they run outside S0 and S1.
 - A proof, model or test names the requirement ids it establishes in a comment (for example `// NET-003`), and its

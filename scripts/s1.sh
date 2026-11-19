@@ -4,7 +4,7 @@
 # Runs the checks of S0, then two checks behind path filters, each only if the branch touches something it depends
 # on, compared with the merge base of $S1_BASE (default origin/main):
 #
-#   verify  Verus verification of statur-core (budget 2 min); --verify forces it
+#   verify  Verus verification of getriebe-core (budget 2 min); --verify forces it
 #   quint   models/quint/check.sh quick (budget 2 min); --quint forces it
 #
 # --all forces both. A check runs as well when the merge base cannot be found.
@@ -21,8 +21,8 @@ for arg in "$@"; do
   esac
 done
 
-# Paths whose change can change the verification result of statur-core.
-VERIFY_PATHS='^(crates/statur-core/|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|verus-version$|scripts/(lib|s1|verify)\.sh$)'
+# Paths whose change can change the verification result of getriebe-core.
+VERIFY_PATHS='^(crates/getriebe-core/|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|verus-version$|scripts/(lib|s1|verify)\.sh$)'
 # Paths whose change can change the result of the quick checks of the protocol model. The model reads no Rust code.
 QUINT_PATHS='^(models/quint/|scripts/(lib|s1)\.sh$)'
 
@@ -51,7 +51,7 @@ why="$(reason $force_verify "$VERIFY_PATHS")"
 if [ -n "$why" ]; then
   echo "verification needed: $why"
   use_pinned_verus
-  step --budget 120 verify cargo verus verify -p statur-core --quiet
+  step --budget 120 verify cargo verus verify -p getriebe-core --quiet
 else
   echo "==> verify skipped: nothing that verification depends on has changed"
 fi

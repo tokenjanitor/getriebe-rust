@@ -33,20 +33,20 @@ MAX_VERIFY_SECONDS=60
 # Verification in a target folder of its own, so that the cache of the developer's builds is not used or touched.
 VERIFY_TARGET="$ROOT/target/s2-verify"
 
-# Verifies statur-core and vstd from nothing, as after a fresh clone.
+# Verifies getriebe-core and vstd from nothing, as after a fresh clone.
 verify_fresh() {
   cargo clean --quiet --target-dir "$VERIFY_TARGET" &&
-    CARGO_TARGET_DIR="$VERIFY_TARGET" cargo verus verify -p statur-core
+    CARGO_TARGET_DIR="$VERIFY_TARGET" cargo verus verify -p getriebe-core
 }
 
-# Verifies statur-core again with other solver seeds. Verus caches results regardless of its arguments, so each run
-# first removes the results of statur-core. A run that fails, where the default seed passed, is an unstable proof.
+# Verifies getriebe-core again with other solver seeds. Verus caches results regardless of its arguments, so each run
+# first removes the results of getriebe-core. A run that fails, where the default seed passed, is an unstable proof.
 verify_seeds() {
   local s t0 secs slowest=0 failed=0
   for s in $(seq 1 "$seeds"); do
-    cargo clean --quiet --target-dir "$VERIFY_TARGET" -p statur-core || return 1
+    cargo clean --quiet --target-dir "$VERIFY_TARGET" -p getriebe-core || return 1
     t0=$SECONDS
-    if CARGO_TARGET_DIR="$VERIFY_TARGET" cargo verus verify -p statur-core -- --smt-option smt.random_seed="$s"; then
+    if CARGO_TARGET_DIR="$VERIFY_TARGET" cargo verus verify -p getriebe-core -- --smt-option smt.random_seed="$s"; then
       echo "seed $s: verified in $((SECONDS - t0)) s"
     else
       echo "seed $s: FAILED"
@@ -71,14 +71,14 @@ quint() {
   (cd models/quint && "$@")
 }
 
-# Checks that the fixed traces of the model-based tests (crates/statur-shell/tests/traces, run in S0) are current with
+# Checks that the fixed traces of the model-based tests (crates/getriebe-shell/tests/traces, run in S0) are current with
 # the model, then replays fresh traces against the shell: the scenarios, simulated runs with a random seed and
 # counterexamples of the mutants (models/quint/traces.sh, which prints the seed).
 fresh_traces() {
   local dir="$RUN_TMP/traces"
   quint ./traces.sh check || return 1
   SIM_TRACES=40 quint ./traces.sh "$dir" || return 1
-  STATUR_TRACES="$dir" cargo test --quiet -p statur-shell --test model_based
+  GETRIEBE_TRACES="$dir" cargo test --quiet -p getriebe-shell --test model_based
 }
 
 if $weekly; then

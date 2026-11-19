@@ -1,5 +1,5 @@
 {
-  "name": "statur-protocol-model",
+  "name": "getriebe-protocol-model",
   "private": true,
   "description": "Development tools for the Quint protocol model",
   "devDependencies": {

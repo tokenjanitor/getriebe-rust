@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 30
     env:
       # The runner keeps no history; nothing to record.
-      STATUR_STATE: none
+      GETRIEBE_STATE: none
       CARGO_TERM_COLOR: never
       # Checksum of the Linux release of the Verus version in verus-version. Update both together.
       VERUS_SHA256: f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c

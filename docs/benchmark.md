@@ -6,7 +6,7 @@ today, so that later changes can be compared with them.
 
 ## What it measures
 
-- **Reference net:** the example net of the net core (`crates/statur-core/src/example.rs`): a split into two parallel
+- **Reference net:** the example net of the net core (`crates/getriebe-core/src/example.rs`): a split into two parallel
   branches, a choice on one of them (`work`, or `divide` and `merge`) and a join. The lowest enabled transition fires,
   as in the driver, so an instance takes three firings (`split`, `work`, `join`). The net has no requests and no
   instance data.
@@ -109,7 +109,7 @@ these results; the engine was that of `6ba6c55`:
 
 ## Model check
 
-The same kind of basis for the explorer of `statur-check` ([soundness.md](spec/soundness.md), SOUND-008 and
+The same kind of basis for the explorer of `getriebe-check` ([soundness.md](spec/soundness.md), SOUND-008 and
 SOUND-009): how many states and edges it creates and how long it takes, on the example models and on models that are
 big on purpose. It fixes the budgets of the profiles. Nothing fails because a number is high.
 
@@ -166,18 +166,18 @@ and edges are exact.
 
 | model | states | edges | search ended | verdicts | time | states/s | peak RSS | reps |
 |---|---|---|---|---|---|---|---|---|
-| order_approval (intro/approval.statur) | 22 | 23 | yes | VHH | 0.04 ms | 515633 | 3 MiB | 5 |
-| invoicing (intro/invoicing.statur) | 5 | 4 | yes | HHH | 0.02 ms | 284366 | 3 MiB | 5 |
-| fulfilment (intro/parallel.statur) | 66 | 113 | yes | HHH | 0.12 ms | 540063 | 4 MiB | 5 |
-| payment_wait (intro/waiting.statur) | 108 | 187 | yes | VHH | 0.25 ms | 429352 | 4 MiB | 5 |
-| order_release_corrected (main/corrected-release.statur) | 36 | 37 | yes | VHH | 0.07 ms | 542030 | 4 MiB | 5 |
-| order_settlement (main/crash-recovery.statur) | 22 | 30 | yes | HHH | 0.04 ms | 623371 | 3 MiB | 5 |
-| order_release (main/flawed-release.statur) | 20 | 21 | yes | VHV | 0.09 ms | 216022 | 4 MiB | 5 |
-| order_multi_approval (main/multi-approval.statur) | 6216 | 21680 | yes | VHH | 41 ms | 149911 | 9 MiB | 5 |
-| order_payment_deadline (main/timeout-cancel.statur) | 62 | 142 | yes | HHH | 0.14 ms | 436365 | 4 MiB | 5 |
+| order_approval (intro/approval.getriebe) | 22 | 23 | yes | VHH | 0.04 ms | 515633 | 3 MiB | 5 |
+| invoicing (intro/invoicing.getriebe) | 5 | 4 | yes | HHH | 0.02 ms | 284366 | 3 MiB | 5 |
+| fulfilment (intro/parallel.getriebe) | 66 | 113 | yes | HHH | 0.12 ms | 540063 | 4 MiB | 5 |
+| payment_wait (intro/waiting.getriebe) | 108 | 187 | yes | VHH | 0.25 ms | 429352 | 4 MiB | 5 |
+| order_release_corrected (main/corrected-release.getriebe) | 36 | 37 | yes | VHH | 0.07 ms | 542030 | 4 MiB | 5 |
+| order_settlement (main/crash-recovery.getriebe) | 22 | 30 | yes | HHH | 0.04 ms | 623371 | 3 MiB | 5 |
+| order_release (main/flawed-release.getriebe) | 20 | 21 | yes | VHV | 0.09 ms | 216022 | 4 MiB | 5 |
+| order_multi_approval (main/multi-approval.getriebe) | 6216 | 21680 | yes | VHH | 41 ms | 149911 | 9 MiB | 5 |
+| order_payment_deadline (main/timeout-cancel.getriebe) | 62 | 142 | yes | HHH | 0.14 ms | 436365 | 4 MiB | 5 |
 
 These example measurements use no start assumptions: the `VHH` rows include runs with unset control data. The
-[example acceptance test](../crates/statur-check/tests/examples.rs)::`examples_have_explicit_verdicts_and_start_assumptions`
+[example acceptance test](../crates/getriebe-check/tests/examples.rs)::`examples_have_explicit_verdicts_and_start_assumptions`
 checks the same files under the explicit start assumptions documented in [examples/README.md](../examples/README.md),
 under which all positive models hold. This does not change the measured numbers or budgets above.
 

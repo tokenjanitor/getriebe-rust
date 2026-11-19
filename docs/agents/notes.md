@@ -15,9 +15,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   `scripts/verify.sh` (or S1) checks them.
 - **`cargo verus verify` caches regardless of Verus arguments.** A second run with another
   `--smt-option smt.random_seed=<n>` reports nothing new. To verify again, remove the results of the crate first
-  (`cargo clean -p statur-core`, in the target folder used); `scripts/s2.sh` does that for its seed runs.
+  (`cargo clean -p getriebe-core`, in the target folder used); `scripts/s2.sh` does that for its seed runs.
 - **Partial verification needs `cargo verus focus`.** `cargo verus verify -- --verify-module m` is refused; use
-  `cargo verus focus -p statur-core -- --verify-module m` while working on one module, and the full run before a commit.
+  `cargo verus focus -p getriebe-core -- --verify-module m` while working on one module, and the full run before a commit.
 - **`vstd::set::Set` is finite.** In the pinned `vstd`, `Set::new` returns an `Option`; infinite sets are `ISet`. Build
   ranges with `Set::range(lo, hi)` (lemma `range_set_properties`).
 - **Loops forget what is not in the invariant.** Ghost values bound before a `while` (for example `let ghost w = ...`)
@@ -43,15 +43,15 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   a predicate in `.expect`.
 - **A mutant that cannot occur in a configuration passes silently.** Check that each mutant is detected; for example
   `consume_any` needs two tokens in one inbox place, which only the `messages` configuration produces.
-- **A failed random store test names its seed after the panic message.** The tests in `crates/statur-store/tests`
-  seed from the clock; the line `<test> failed with STATUR_SEED=<seed>` follows the panic (the seed line at the start
-  is buried under the warnings of the dev profile), and `STATUR_SEED=<seed>` repeats the run. `not exercised within
+- **A failed random store test names its seed after the panic message.** The tests in `crates/getriebe-store/tests`
+  seed from the clock; the line `<test> failed with GETRIEBE_SEED=<seed>` follows the panic (the seed line at the start
+  is buried under the warnings of the dev profile), and `GETRIEBE_SEED=<seed>` repeats the run. `not exercised within
   <n> nets` in the differential test means that the generator has made an outcome unreachable or much rarer, not that
-  the stores differ. `crates/statur-shell/tests/machine.rs` still prints its seed only at the start.
-- **The cross-check of the model check runs on a fixed seed.** `crates/statur-check/tests/cross_check.rs` is ignored
-  and runs in S2; run it with `cargo test --release -p statur-check --test cross_check -- --ignored`. A failure names
-  the net as `STATUR_NET_SEED=<seed>`, which runs that net alone; `STATUR_CROSS_SEED` and `STATUR_CROSS_NETS` run
-  another set (not `STATUR_SEED` of the store tests).
+  the stores differ. `crates/getriebe-shell/tests/machine.rs` still prints its seed only at the start.
+- **The cross-check of the model check runs on a fixed seed.** `crates/getriebe-check/tests/cross_check.rs` is ignored
+  and runs in S2; run it with `cargo test --release -p getriebe-check --test cross_check -- --ignored`. A failure names
+  the net as `GETRIEBE_NET_SEED=<seed>`, which runs that net alone; `GETRIEBE_CROSS_SEED` and `GETRIEBE_CROSS_NETS` run
+  another set (not `GETRIEBE_SEED` of the store tests).
   In a debug build it is many times slower.
 - **`driver::check` checks firings against the description.** It requires that the guard of every fired transition
   held and that its writes are exactly those of its data function, on the replayed data before the firing. A test that
@@ -63,9 +63,9 @@ next agent time too, add it here: one short entry, what happens and what to do. 
   the attempt to the pool, so a test that holds an attempt back with a hanging fake waits for the call
   (`Fake::wait_calls`) before it takes the reply from `Fake::calls`.
 - **`Engine::wait_idle` has no timeout.** A defect in the shell that leaves an instance under way makes an engine test
-  hang instead of fail. Reproduce it with the harness in `crates/statur-shell/tests/common`, which drives the state
+  hang instead of fail. Reproduce it with the harness in `crates/getriebe-shell/tests/common`, which drives the state
   machine step by step over the model store.
-- **The harness keeps the effect worker apart.** In `crates/statur-shell/tests/common`, the writes of the effect worker
+- **The harness keeps the effect worker apart.** In `crates/getriebe-shell/tests/common`, the writes of the effect worker
   wait in `Harness::effects` and the attempts it hands out land in `Harness::calls`; `step` carries out only the other
   commands, `step_effect` one write, and `run` both. `set_time` moves `Harness::now` (the time of the effect worker's
   writes) and tells both the effect worker and the timer service; `clock` tells only the timer service and leaves
@@ -73,7 +73,7 @@ next agent time too, add it here: one short entry, what happens and what to do. 
 - **`quint test` writes no action names, and a run ending in `.fail()` ends with an empty state.** Its ITF traces lack
   `mbt::actionTaken`; the model-based tests infer every step from the change of state. `models/quint/traces.sh`
   drops the empty last state of a run whose last step must fail.
-- **Crash tests slow each other down.** Every crash point of the harness in `crates/statur-shell/tests/crash` syncs its
+- **Crash tests slow each other down.** Every crash point of the harness in `crates/getriebe-shell/tests/crash` syncs its
   log; a child run of main example 2 (108 points) takes about half a second alone and several times that while
   another crash test runs. Measure the time of a crash test on its own.
 - **The `Example` helper of the shell tests counts a dropped report as the end of an attempt.** A report that comes

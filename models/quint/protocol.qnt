@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * Protocol model of Statur: how the shell, the store, external workers, the
+ * Protocol model of Getriebe: how the shell, the store, external workers, the
  * timer service, message delivery and crashes interact over time.
  *
  * The model describes the store contract, not a particular database: every

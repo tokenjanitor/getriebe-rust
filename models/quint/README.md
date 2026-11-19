@@ -368,7 +368,7 @@ for this model (records, maps and lists in every state), so it is not the main e
 
 ## Model-based testing of the shell
 
-Runs of the model drive tests of the shell ([crates/statur-shell/tests/model_based.rs](../../crates/statur-shell/tests/model_based.rs),
+Runs of the model drive tests of the shell ([crates/getriebe-shell/tests/model_based.rs](../../crates/getriebe-shell/tests/model_based.rs),
 driver in `model_based/driver.rs`), so that the Rust code is held to the protocol that the checks above verify:
 
 1. [traces.sh](traces.sh) writes runs as ITF traces (JSON): the scenarios of `scenarios.qnt` that the shell can run
@@ -423,7 +423,7 @@ the attempt must not be handed out. The reply of a commit reaches the machine wi
 a later step needs the outbox entries the commit created; a withdraw creates none, so the shell sees the closing when
 the model does.
 
-A fixed set of traces lies in `crates/statur-shell/tests/traces` (seed 1, `./traces.sh fixed`) and runs in S0 without
+A fixed set of traces lies in `crates/getriebe-shell/tests/traces` (seed 1, `./traces.sh fixed`) and runs in S0 without
 Node.js; it is chosen so that it takes every kind of step the tests require. The nightly stage checks that the fixed
 set is current with the model (`./traces.sh check`), then writes a fresh set with a random seed and replays it
 (`model-based-fresh` in [docs/ci.md](../../docs/ci.md)). The library `quint-connect` was considered and not used: it runs Quint at test time

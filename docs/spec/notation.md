@@ -1,7 +1,7 @@
 # Notation
 
 Process models are written in a small text notation. It is line based: one node per line, edges as arrows,
-sub-processes as indented blocks. Files end in `.statur`, are UTF-8, and describe one process each. The parser turns a
+sub-processes as indented blocks. Files end in `.getriebe`, are UTF-8, and describe one process each. The parser turns a
 file into a process graph (LANG-010); every check and the translation work on the graph.
 
 ## Syntax
@@ -83,7 +83,7 @@ decide ==> reject                          // default edge
   Variables marked `control` have a finite domain and are known exactly to the verifier; conditions over other data
   are treated as a free choice. A name may have dotted parts for the variables of copies (`review.2.approved`,
   `review.count`, DATA-008).
-- **Deployment unit.** A set of `.statur` files compiled together, versioned as a whole (TRANS-002).
+- **Deployment unit.** A set of `.getriebe` files compiled together, versioned as a whole (TRANS-002).
 
 ## Grammar
 

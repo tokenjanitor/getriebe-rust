@@ -1,6 +1,6 @@
 # Architecture
 
-Statur has two layers. A **net layer** is a Petri-net engine whose core is provable. A **workflow layer** follows BPMN
+Getriebe has two layers. A **net layer** is a Petri-net engine whose core is provable. A **workflow layer** follows BPMN
 2.0 and is compiled into a net at deployment.
 
 ## One firing
@@ -18,15 +18,15 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
 
 ## Parts
 
-- **Net core** (crate `statur-core`): marking, enabling, firing. Pure, synchronous, the part that is proven (Rust
+- **Net core** (crate `getriebe-core`): marking, enabling, firing. Pure, synchronous, the part that is proven (Rust
   with Verus, see [ADR 0005](adr/0005-verification-approach.md)).
-- **Store** (crate `statur-store`): satisfies the store contract (see [spec](spec/firing.md)). The embedded
+- **Store** (crate `getriebe-store`): satisfies the store contract (see [spec](spec/firing.md)). The embedded
   implementation is SQLite in WAL mode behind the store thread, which owns the only writing connection, commits the
   writes waiting in its bounded queue together (group commit) and replies only after the commit
   ([ADR 0006](adr/0006-embedded-store-sqlite.md)); readers serve scans and tools. The reference stepper is the
   execution of a deployed process ([spec](spec/execution.md)) as a pure function; an in-memory model store built on it
   serves as test oracle.
-- **Shell** (crate `statur-shell`): input and output around the net core (scheduler, firing workers, effect handlers
+- **Shell** (crate `getriebe-shell`): input and output around the net core (scheduler, firing workers, effect handlers
   with leases, timer service, later delivery of messages between instances). Its logic is a state machine without
   input and output of its own, driven by threads ([ADR 0007](adr/0007-shell-as-sans-io-state-machine.md)): instances
   with a ready hint wait in a queue and take turns; a firing worker reads an instance and prepares its firing, the
@@ -35,11 +35,11 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   once the lease has committed; the result returns as a token. Only the engine reads the injected clock, for the timer
   service, leases, result and failure tokens and the start of an instance; no firing gets it. Not proven, tested; a
   [protocol model in Quint](../models/quint/README.md) checks its interplay with the store and crashes.
-- **Compiler** (crate `statur-compiler`): parses a process model into a process graph, checks it and translates it into
+- **Compiler** (crate `getriebe-compiler`): parses a process model into a process graph, checks it and translates it into
   a deployed process, a net with its description: guards, data functions, effect specs and the kinds of inbox places
   ([translation.md](spec/translation.md), [ADR 0008](adr/0008-workflow-layer-compiled-to-net-and-description.md)). It
-  also draws diagrams from the graph. It does no input and output; the binary `staturc` reads files.
-- **Model check** (crate `statur-check`): a pure function from a deployed process and a configuration to a report
+  also draws diagrams from the graph. It does no input and output; the binary `getriebec` reads files.
+- **Model check** (crate `getriebe-check`): a pure function from a deployed process and a configuration to a report
   ([soundness.md](spec/soundness.md),
   [ADR 0011](adr/0011-model-check-by-explicit-state-exploration.md)). It explores the
   states of the reference stepper, abstracted to the marking, the control variables and the open requests, with the
@@ -47,7 +47,7 @@ inbox --> [ firing: one transaction ] --> store (marking, data, outbox, journal)
   event-based gateway) taken from the stepper, and guards evaluated on three values, in breadth-first order up to a
   budget; the properties are evaluations on the graph. It reads no store and no clock; callers decide when it runs.
   Tested, not proven.
-- **Server** (crate `statur-server`, planned): runs the engine as its own process with an HTTP API, remote handlers
+- **Server** (crate `getriebe-server`, planned): runs the engine as its own process with an HTTP API, remote handlers
   and operation tools; it adds no engine logic of its own ([ADR 0009](adr/0009-standalone-server.md),
   [server.md](server.md)).
 
@@ -61,9 +61,9 @@ deployed while the engine runs is served from its first instance on. A message f
 id and the message name. How an instance of a deployed process runs is one transition system, described in
 [execution.md](spec/execution.md); the store and the shell implement it durably and concurrently.
 
-The engine (`statur_shell::Engine`) offers these calls to an embedding:
+The engine (`getriebe_shell::Engine`) offers these calls to an embedding:
 
-- **deploy** (`Engine::deploy::<Checker>(bundle)`) a compiled bundle: the compiler's output, a type of `statur-store`,
+- **deploy** (`Engine::deploy::<Checker>(bundle)`) a compiled bundle: the compiler's output, a type of `getriebe-store`,
   so that the shell does not depend on the compiler. The embedding selects a `ModelCheck` type; its default configuration checks every
   process before the single store transaction (SOUND-013). `deploy_with(bundle, checker)` instead uses an explicitly
   configured checker. Both return a `CheckedDeployment`: the created versions in
@@ -73,7 +73,7 @@ The engine (`statur_shell::Engine`) offers these calls to an embedding:
   (STORE-013). A store commit failure still has the unknown outcome of STORE-005.
 - **check** (`Engine::check(version, checker)`) a stored process version, with another policy or budget if wanted.
   It returns the report, including findings, without redeploying or storing it. The same operation without a running
-  engine is `statur_shell::check::check_version(reader, version, checker)`; it needs only a store reader, no compiler.
+  engine is `getriebe_shell::check::check_version(reader, version, checker)`; it needs only a store reader, no compiler.
   An entirely skipped check returns `None` and never calls the checker; deployment then returns no reports.
 - **start** (`Engine::create`) a process by name (the latest version at the time of the start) or by version, with
   start data. It returns the id of the new instance, or why it was rejected: unknown process or version, data that
@@ -93,10 +93,10 @@ The engine (`statur_shell::Engine`) offers these calls to an embedding:
 Instances run in parallel, firings inside one instance are serialized, and external work runs side by side. See
 [spec/concurrency.md](spec/concurrency.md) and the ADRs in [adr](adr).
 
-The model checker is selected per call through `statur_shell::check::ModelCheck`, whose report and error types belong
+The model checker is selected per call through `getriebe_shell::check::ModelCheck`, whose report and error types belong
 to the embedding. The checker holds its configuration and returns the full report with its policy decision: stable
 properties under `enforce` must hold (including rejection of `unknown`); `warn` accepts with the report, and
 experimental properties never reject. `Engine::deploy` constructs the adapter with `Default`, which selects `warn` for every property with the `quick`
-profile. The [application adapter](../crates/statur-shell/examples/support/soundness.rs) shows the wiring to
-`statur-check` and is exercised by the shell's acceptance tests. `SkipCheck` explicitly opts out for an embedding that
+profile. The [application adapter](../crates/getriebe-shell/examples/support/soundness.rs) shows the wiring to
+`getriebe-check` and is exercised by the shell's acceptance tests. `SkipCheck` explicitly opts out for an embedding that
 does not link the explorer. Raw deployments through `Engine::store()` bypass these shell checks.

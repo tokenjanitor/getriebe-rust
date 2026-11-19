@@ -2,11 +2,11 @@
 # Writes the diagrams of the example files into examples/README.md (LANG-003). Each diagram stands between two
 # markers, the first naming the file under examples/:
 #
-#   <!-- diagram: intro/approval.statur -->
+#   <!-- diagram: intro/approval.getriebe -->
 #   ...generated Mermaid block...
 #   <!-- end diagram -->
 #
-# The script replaces what is between the markers with the output of `staturc diagram <file>`. With --check it
+# The script replaces what is between the markers with the output of `getriebec diagram <file>`. With --check it
 # changes nothing and fails if a diagram is out of date or cannot be drawn; S2 runs it with --check (docs/ci.md).
 # A line that starts like a marker but is not one is an error, so that a typo cannot hide a diagram from the check.
 # Markers are recognised anywhere in the file, also inside fenced code blocks.
@@ -15,8 +15,8 @@
 #   --check       compare only; exit code 1 if examples/README.md would change
 #   --root <dir>  work on <dir>/examples instead of the examples of this repository
 #
-# STATURC names the compiler binary to use; without it, the script builds staturc with the pinned toolchain.
-# Relative paths in --root and STATURC are taken from the directory the script is called in.
+# GETRIEBEC names the compiler binary to use; without it, the script builds getriebec with the pinned toolchain.
+# Relative paths in --root and GETRIEBEC are taken from the directory the script is called in.
 caller="$PWD"
 source "$(dirname "$0")/lib.sh"
 
@@ -45,18 +45,18 @@ done
 readme="$root/examples/README.md"
 [ -f "$readme" ] || die "$readme not found"
 
-if [ -z "${STATURC:-}" ]; then
+if [ -z "${GETRIEBEC:-}" ]; then
   use_pinned_toolchain
-  cargo build --quiet -p statur-compiler --bin staturc
-  STATURC="${CARGO_TARGET_DIR:-$ROOT/target}/debug/staturc"
+  cargo build --quiet -p getriebe-compiler --bin getriebec
+  GETRIEBEC="${CARGO_TARGET_DIR:-$ROOT/target}/debug/getriebec"
 else
-  STATURC="$(absolute "$STATURC")"
+  GETRIEBEC="$(absolute "$GETRIEBEC")"
 fi
 
 BEGIN_PREFIX='<!-- diagram: '
 END_MARKER='<!-- end diagram -->'
 
-out="$(mktemp "${TMPDIR:-/tmp}/statur-diagrams.XXXXXX")"
+out="$(mktemp "${TMPDIR:-/tmp}/getriebe-diagrams.XXXXXX")"
 trap 'rm -f "$out"' EXIT
 
 failed=0
@@ -103,7 +103,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       inside=true
       start=$number
       echo '```mermaid'
-      if ! "$STATURC" diagram "$root/examples/$file"; then
+      if ! "$GETRIEBEC" diagram "$root/examples/$file"; then
         echo "error: examples/README.md:$number: cannot draw $file" >&2
         failed=1
       fi

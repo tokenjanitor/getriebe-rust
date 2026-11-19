@@ -6,7 +6,7 @@ source "$(dirname "$0")/lib.sh"
 use_pinned_toolchain
 
 bench() {
-  cargo bench --quiet -p statur-store --bench reference -- "$@"
+  cargo bench --quiet -p getriebe-store --bench reference -- "$@"
 }
 
 for arg in "$@"; do

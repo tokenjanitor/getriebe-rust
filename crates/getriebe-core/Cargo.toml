@@ -1,0 +1,17 @@
+[package]
+name = "getriebe-core"
+description = "Net core of Getriebe: marking, enabling, firing and journal replay, without I/O, verified with Verus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vstd.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints]
+workspace = true

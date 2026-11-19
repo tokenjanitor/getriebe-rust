@@ -75,11 +75,11 @@ use_quint() {
 
 # --- Runs and their records -----------------------------------------------------------------------------------------
 #
-# Every stage records its steps and measurements in $STATUR_STATE/history.tsv, one line each, so that budgets can be
+# Every stage records its steps and measurements in $GETRIEBE_STATE/history.tsv, one line each, so that budgets can be
 # followed over time. S2 and S3 also write a report folder per run, with report.md and one log per step, and point
-# $STATUR_STATE/reports/latest-<stage> at it. STATUR_STATE=none records nothing.
+# $GETRIEBE_STATE/reports/latest-<stage> at it. GETRIEBE_STATE=none records nothing.
 
-STATUR_STATE="${STATUR_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/statur}"
+GETRIEBE_STATE="${GETRIEBE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/getriebe}"
 STAGE=""
 STAGE_BUDGET=0
 RUN_ID=""
@@ -100,13 +100,13 @@ begin_stage() {
   RUN_ID="$STAGE-$(date +%Y%m%d-%H%M%S)"
   COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   [ -z "$(git status --porcelain 2>/dev/null)" ] || COMMIT="$COMMIT+"
-  RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/statur-$STAGE.XXXXXX")"
+  RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/getriebe-$STAGE.XXXXXX")"
   trap 'rm -rf "$RUN_TMP"' EXIT
   : > "$RUN_TMP/metrics"
   if [ "${3:-}" = --report ]; then
     KEEP_GOING=true
-    if [ "$STATUR_STATE" != none ]; then
-      RUN_DIR="$STATUR_STATE/reports/$RUN_ID"
+    if [ "$GETRIEBE_STATE" != none ]; then
+      RUN_DIR="$GETRIEBE_STATE/reports/$RUN_ID"
       mkdir -p "$RUN_DIR"
       echo "==> $STAGE: report in $RUN_DIR"
     fi
@@ -182,7 +182,7 @@ finish_stage() {
   if [ "$total" -gt "$STAGE_BUDGET" ]; then
     echo "warning: $STAGE took ${total}s, over its budget of ${STAGE_BUDGET}s" >&2
   fi
-  if [ "$STATUR_STATE" != none ]; then
+  if [ "$GETRIEBE_STATE" != none ]; then
     record_history "$total" "$result"
     [ -z "$RUN_DIR" ] || write_report "$total" "$result"
   fi
@@ -191,8 +191,8 @@ finish_stage() {
 }
 
 record_history() {
-  local file="$STATUR_STATE/history.tsv" line name res secs budget value limit
-  mkdir -p "$STATUR_STATE"
+  local file="$GETRIEBE_STATE/history.tsv" line name res secs budget value limit
+  mkdir -p "$GETRIEBE_STATE"
   [ -s "$file" ] || printf 'started\tstage\trun\tcommit\tkind\tname\tvalue\tlimit\tresult\n' > "$file"
   {
     for line in ${GATE_STEPS[@]+"${GATE_STEPS[@]}"}; do
@@ -248,7 +248,7 @@ write_report() {
       cat "$RUN_DIR/sections.md"
     fi
   } > "$file"
-  ln -sfn "$RUN_ID" "$STATUR_STATE/reports/latest-$STAGE"
+  ln -sfn "$RUN_ID" "$GETRIEBE_STATE/reports/latest-$STAGE"
   echo "==> report: $file"
 }
 

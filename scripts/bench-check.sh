@@ -7,4 +7,4 @@ use_pinned_toolchain
 
 print_machine
 
-cargo bench --quiet -p statur-check --bench states -- "$@"
+cargo bench --quiet -p getriebe-check --bench states -- "$@"

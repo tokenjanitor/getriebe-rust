@@ -49,6 +49,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "getriebe-check"
+version = "0.1.0"
+dependencies = [
+ "getriebe-compiler",
+ "getriebe-core",
+ "getriebe-store",
+]
+
+[[package]]
+name = "getriebe-compiler"
+version = "0.1.0"
+dependencies = [
+ "getriebe-check",
+ "getriebe-core",
+ "getriebe-store",
+]
+
+[[package]]
+name = "getriebe-core"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
+name = "getriebe-shell"
+version = "0.1.0"
+dependencies = [
+ "getriebe-check",
+ "getriebe-compiler",
+ "getriebe-core",
+ "getriebe-store",
+]
+
+[[package]]
+name = "getriebe-store"
+version = "0.1.0"
+dependencies = [
+ "getriebe-core",
+ "rusqlite",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -123,49 +166,6 @@ name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
-
-[[package]]
-name = "statur-check"
-version = "0.1.0"
-dependencies = [
- "statur-compiler",
- "statur-core",
- "statur-store",
-]
-
-[[package]]
-name = "statur-compiler"
-version = "0.1.0"
-dependencies = [
- "statur-check",
- "statur-core",
- "statur-store",
-]
-
-[[package]]
-name = "statur-core"
-version = "0.1.0"
-dependencies = [
- "vstd",
-]
-
-[[package]]
-name = "statur-shell"
-version = "0.1.0"
-dependencies = [
- "statur-check",
- "statur-compiler",
- "statur-core",
- "statur-store",
-]
-
-[[package]]
-name = "statur-store"
-version = "0.1.0"
-dependencies = [
- "rusqlite",
- "statur-core",
-]
 
 [[package]]
 name = "syn"

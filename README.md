@@ -1,4 +1,4 @@
-# Statur
+# Getriebe
 
 A small, persistent workflow engine prototype with durable execution, Petri-net-style semantics and a formally
 verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadmap.md) shows the plan and
@@ -8,11 +8,11 @@ verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadm
 
 | Path | Content |
 |---|---|
-| `crates/statur-core` | net core: pure, synchronous, verified with Verus |
-| `crates/statur-store` | store: embedded SQLite store with its store thread, and in-memory model store |
-| `crates/statur-shell` | shell: state machine with scheduler, ready hints and firing protocol, driven by threads |
-| `crates/statur-compiler` | compiler: reads the text notation into process graphs, checks them, draws them as Mermaid diagrams and translates them into nets with their descriptions, ready to deploy; binary `staturc` |
-| `crates/statur-check` | model check: explores every run of a deployed process on the reference stepper and reports soundness per property |
+| `crates/getriebe-core` | net core: pure, synchronous, verified with Verus |
+| `crates/getriebe-store` | store: embedded SQLite store with its store thread, and in-memory model store |
+| `crates/getriebe-shell` | shell: state machine with scheduler, ready hints and firing protocol, driven by threads |
+| `crates/getriebe-compiler` | compiler: reads the text notation into process graphs, checks them, draws them as Mermaid diagrams and translates them into nets with their descriptions, ready to deploy; binary `getriebec` |
+| `crates/getriebe-check` | model check: explores every run of a deployed process on the reference stepper and reports soundness per property |
 | `docs/` | specification with requirement ids, ADRs, constructs, architecture, roadmap |
 | `examples/` | example process models |
 | `models/quint` | protocol model of shell, store, workers and crashes, model-checked with Quint and TLC |
@@ -34,25 +34,25 @@ Commands, run from any directory. The stages and their rules are described in [d
 | Command | Purpose | Budget |
 |---|---|---|
 | `scripts/s0.sh` | S0, quick local gate: status check, format, clippy, build, tests | 30 s |
-| `scripts/s1.sh` | S1, merge gate: the S0 checks, plus verification of `statur-core` and the quick checks of the protocol model if the branch touches them (`--verify`, `--quint`, `--all` force them) | 5 min |
+| `scripts/s1.sh` | S1, merge gate: the S0 checks, plus verification of `getriebe-core` and the quick checks of the protocol model if the branch touches them (`--verify`, `--quint`, `--all` force them) | 5 min |
 | `scripts/s2.sh` | S2, nightly stage: verification from nothing and with other solver seeds, slow tests, model checking, short benchmark; `--weekly` checks the model exhaustively | 1 h, weekly 3 h |
 | `scripts/s3.sh` | S3, data for a checkpoint: trusted shortcuts, tool versions, licenses, full benchmark, probe upgrades | 15 min |
 | `scripts/doctor.sh [stage]` | names what a stage needs and is missing | |
-| `scripts/verify.sh` | verifies `statur-core` with Verus | 2 min |
+| `scripts/verify.sh` | verifies `getriebe-core` with Verus | 2 min |
 | `scripts/check-status.sh` | checks `docs/spec/status.md` against the specification | |
 | `scripts/trusted.sh` | lists the trusted shortcuts of the net core | |
 | `scripts/diagrams.sh` | writes the diagrams of the example files into `examples/README.md`; `--check` only compares | |
 | `scripts/bench.sh` | reference benchmark ([docs/benchmark.md](docs/benchmark.md)); `--quick` for a short run | about 5 min |
 | `scripts/bench-check.sh` | measurement of the model check ([docs/benchmark.md](docs/benchmark.md#model-check)); `--quick` for a short run | about 12 min |
 
-Slow tests (for example the long crash tests of `statur-store`) are marked `#[ignore]` and run in S2, or by hand with
+Slow tests (for example the long crash tests of `getriebe-store`) are marked `#[ignore]` and run in S2, or by hand with
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.
 
 The protocol model has its own checks, `models/quint/check.sh quick` (in S1) and `models/quint/check.sh full` (in the
 weekly S2); they need Node.js and Java 17 or later, see [models/quint/README.md](models/quint/README.md).
 
 Budgets assume a warm build cache; the stages print their times, warn when a budget is exceeded and record every run
-in `~/.local/state/statur/history.tsv`. The first run downloads and builds the dependencies and takes longer.
+in `~/.local/state/getriebe/history.tsv`. The first run downloads and builds the dependencies and takes longer.
 
 ## License
 
@@ -63,15 +63,15 @@ in the Apache-2.0 license, shall be dual licensed as above, without any addition
 
 ## Checking a process model
 
-`cargo run -p statur-compiler --bin staturc -- check <file.statur>...` checks a bundle structurally, translates it,
+`cargo run -p getriebe-compiler --bin getriebec -- check <file.getriebe>...` checks a bundle structurally, translates it,
 then checks each process model. The default profile is `quick` and every property uses `warn`: findings are reported
 with source locations and node-id traces, and the command accepts the bundle. `--no-sound` runs only the structural
 checks. A checker error is reported separately from model findings and exits with code 2.
 
 ```sh
-staturc check --profile standard --policy enforce model.statur
-staturc check --policy P-COMPLETE=enforce --policy P-LIVE=warn model.statur
-staturc check --no-sound model.statur
+getriebec check --profile standard --policy enforce model.getriebe
+getriebec check --policy P-COMPLETE=enforce --policy P-LIVE=warn model.getriebe
+getriebec check --no-sound model.getriebe
 ```
 
 `--profile` accepts `quick`, `standard` and `thorough`; `--policy` accepts `enforce`, `warn` and `skip`, for all
@@ -84,10 +84,10 @@ it applies to every process in the bundle, and a name absent from a process is a
 assumptions. Without this option, unset control variables are included among the initial states. An effect result
 may still leave a variable unset: supplying start data does not promise that a later result writes it.
 
-Library callers receive the report as data from `statur_check::check`, including counterexamples replayed through
+Library callers receive the report as data from `getriebe_check::check`, including counterexamples replayed through
 the reference stepper before they are returned. `Report::diagnostics(process)` maps findings to source nodes,
 severities and located steps; `Report::source_text(process)` renders them with the assumptions and end states.
 Rendering a nonterminating loop diagnosis reconstructs the reachable graph from the recorded state to identify
 transitions on cycles; quiet stuck states need no such search.
-`statur_check::replay` also validates an existing counterexample against its process and configuration; it confirms
+`getriebe_check::replay` also validates an existing counterexample against its process and configuration; it confirms
 the abstract run, not the existence of concrete data for an unknown guard.

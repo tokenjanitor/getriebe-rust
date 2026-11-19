@@ -1,7 +1,7 @@
 # Model-check catalogue
 
 The baseline cases below are exercised by `known_flaws` in
-[the compiler catalogue tests](../crates/statur-compiler/src/soundness_catalog.rs). Tests assert the three verdicts,
+[the compiler catalogue tests](../crates/getriebe-compiler/src/soundness_catalog.rs). Tests assert the three verdicts,
 stable codes, source node ids in the shortest counterexample, and relevant tokens or missing inputs. Every returned
 counterexample has already passed the checker's reference-stepper replay (SOUND-011). These are examples and regression
 evidence for the existing [soundness specification](spec/soundness.md), not additional properties.
@@ -22,7 +22,7 @@ so the other properties are unknown rather than proved (SOUND-006, SOUND-008).
 
 A *dead exit* (one that never fires) differs from an exit that fires and then cannot complete. The existing net-level
 `a_gateway_with_a_dead_exit_is_reported` in
-[model_check.rs](../crates/statur-check/tests/model_check.rs) covers the former: a gateway exit waits for a result that
+[model_check.rs](../crates/getriebe-check/tests/model_check.rs) covers the former: a gateway exit waits for a result that
 no reachable request produces. `P-COMPLETE` and `P-SAFE` hold, `P-LIVE` is violated; `W-SOUND-DEAD` names `exit_c` and
 the other dead transitions, with no counterexample trace, as SOUND-007 specifies. The notation builds gateway timers
 and permits message arrivals as environment moves, so that particular missing-request net is tested directly.
@@ -58,15 +58,15 @@ exposed, and no soundness rule is weakened to make an example pass.
 
 ## Extensions and independent evidence
 
-The same catalogue continues in [cancel.rs](../crates/statur-check/tests/cancel.rs): a boundary path joined with its
+The same catalogue continues in [cancel.rs](../crates/getriebe-check/tests/cancel.rs): a boundary path joined with its
 host, an error path with no completion, a place forgotten by cancel, and the sound neighbours that cancel or catch
-without leaving work behind. [joins.rs](../crates/statur-check/tests/joins.rs) covers missing deliveries, repeated
+without leaving work behind. [joins.rs](../crates/getriebe-check/tests/joins.rs) covers missing deliveries, repeated
 deliveries, missing late or gate tokens, and missing empty tokens of inclusive branches. These tests remain the
 owners of those cases; the baseline catalogue does not redefine their expected behaviour.
 
-[The independent reachability cross-check](../crates/statur-check/tests/cross_check.rs) compares the explorer with a
+[The independent reachability cross-check](../crates/getriebe-check/tests/cross_check.rs) compares the explorer with a
 second checker on nets without data and guards. It is ignored in S0/S1 and runs in S2. A green baseline catalogue is
 not evidence of a new full S2 run. Likewise the
-[deployment acceptance of main example 4](../crates/statur-shell/tests/check.rs) does not itself constitute a complete
+[deployment acceptance of main example 4](../crates/getriebe-shell/tests/check.rs) does not itself constitute a complete
 milestone checkpoint. [Requirement status](spec/status.md) records evidence per requirement; remaining open rows are
 not promoted by a successful example check.
