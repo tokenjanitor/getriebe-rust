@@ -1,4 +1,4 @@
-# Statur
+# Getriebe
 
 A small persistent workflow engine. A Petri-net core executes process models written in a BPMN 2.0 workflow layer.
 

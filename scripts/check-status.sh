@@ -29,7 +29,7 @@ list_files() {
 files=()
 while IFS= read -r f; do
   [ -f "$f" ] && files+=("$f")
-done < <(list_files | grep -E '\.(md|rs|toml|statur|qnt|sh|txt|ya?ml)$' | grep -vxF "$STATUS" | sort)
+done < <(list_files | grep -E '\.(md|rs|toml|getriebe|qnt|sh|txt|ya?ml)$' | grep -vxF "$STATUS" | sort)
 
 awk -v status="$STATUS" '
 function trim(s) { gsub(/^[ \t`]+|[ \t`]+$/, "", s); return s }

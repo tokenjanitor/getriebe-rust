@@ -7,7 +7,7 @@
 # person (or an agent) writes; S3 itself passes or fails only on whether it could collect the data.
 #
 # Options:
-#   --verus <dir>        probe update: verify statur-core with the Verus release in <dir>, already installed
+#   --verus <dir>        probe update: verify getriebe-core with the Verus release in <dir>, already installed
 #   --toolchain <name>   probe update: build, lint and test with this Rust toolchain, already installed with rustup
 #   --no-bench           leave out the benchmark (about five minutes)
 #
@@ -72,7 +72,7 @@ upstream() {
 
 licenses() {
   local previous=""
-  [ ! -f "$STATUR_STATE/reports/latest-S3/deps.tsv" ] || previous="$STATUR_STATE/reports/latest-S3/deps.tsv"
+  [ ! -f "$GETRIEBE_STATE/reports/latest-S3/deps.tsv" ] || previous="$GETRIEBE_STATE/reports/latest-S3/deps.tsv"
   DEPS_TSV="${RUN_DIR:-$RUN_TMP}/deps.tsv" helper "Dependencies and licenses" licenses licenses $previous
 }
 
@@ -83,7 +83,7 @@ benchmark() {
   helper "Benchmark against docs/benchmark.md" bench-compare bench-compare docs/benchmark.md "$RUN_TMP/bench-full.md"
 }
 
-# Verifies statur-core with another Verus release and the Rust toolchain it names, without touching the pins.
+# Verifies getriebe-core with another Verus release and the Rust toolchain it names, without touching the pins.
 probe_verus() {
   local toolchain version
   version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$probe_verus/version.json" | head -1)"
@@ -92,7 +92,7 @@ probe_verus() {
   rustup which --toolchain "$toolchain" cargo >/dev/null 2>&1 ||
     { echo "toolchain $toolchain is not installed (rustup toolchain install $toolchain --component rustc-dev,rust-src,llvm-tools)"; return 1; }
   PATH="$probe_verus:$PATH" RUSTUP_TOOLCHAIN="$toolchain" CARGO_TARGET_DIR="$PROBE_TARGET-verus" \
-    "$(dirname "$(rustup which --toolchain "$toolchain" cargo)")/cargo" verus verify -p statur-core
+    "$(dirname "$(rustup which --toolchain "$toolchain" cargo)")/cargo" verus verify -p getriebe-core
 }
 
 probe_toolchain() {

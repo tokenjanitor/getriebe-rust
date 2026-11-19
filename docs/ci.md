@@ -36,7 +36,7 @@ path filters:
 
 | Check | Budget | Runs if the branch changes | Forced by |
 |---|---|---|---|
-| `verify`: Verus verification of `statur-core` | 2 min | `crates/statur-core/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `verus-version`, `scripts/lib.sh`, `s1.sh`, `verify.sh` | `--verify` |
+| `verify`: Verus verification of `getriebe-core` | 2 min | `crates/getriebe-core/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `verus-version`, `scripts/lib.sh`, `s1.sh`, `verify.sh` | `--verify` |
 | `quint`: `models/quint/check.sh quick` (type check, scenarios, simulation, mutants in the simulator) | 2 min | `models/quint/`, `scripts/lib.sh`, `s1.sh` | `--quint` |
 
 `--all` forces both. The filter compares the branch, including uncommitted and untracked files, with its merge base
@@ -65,13 +65,13 @@ the exit code is 1 if anything did.
 |---|---|---|
 | `doctor` | 30 s | `scripts/doctor.sh s2`; S2 stops here if a tool is missing |
 | `status` … `test` | | the checks of S0 |
-| `verify-fresh` | 2 min | verification of `statur-core` and `vstd` from nothing, in `target/s2-verify` |
-| `verify-seeds` | 5 min | verification of `statur-core` again with solver seeds 1 to 5 (`--seeds <n>`); a failure where the default seed passed is an unstable proof |
+| `verify-fresh` | 2 min | verification of `getriebe-core` and `vstd` from nothing, in `target/s2-verify` |
+| `verify-seeds` | 5 min | verification of `getriebe-core` again with solver seeds 1 to 5 (`--seeds <n>`); a failure where the default seed passed is an unstable proof |
 | `trusted` | 10 s | counts the trusted shortcuts of the net core (`scripts/trusted.sh`) |
 | `diagrams` | 30 s | the diagrams in `examples/README.md` match the example files (`scripts/diagrams.sh --check`) |
 | `slow-tests` | 10 min | `cargo test --release -- --ignored`: the long crash and differential tests, and the cross-check of the model check against a second reachability checker |
 | `quint-quick` | 2 min | `models/quint/check.sh quick` |
-| `model-based-fresh` | 3 min | the fixed traces in `crates/statur-shell/tests/traces`, which run with the tests of S0, are current with the model (`models/quint/traces.sh check`); fresh traces with a random seed are replayed against the shell |
+| `model-based-fresh` | 3 min | the fixed traces in `crates/getriebe-shell/tests/traces`, which run with the tests of S0, are current with the model (`models/quint/traces.sh check`); fresh traces with a random seed are replayed against the shell |
 | `quint-apalache` | 10 min | bounded model checking with Apalache |
 | `quint-tlc` | 30 min | TLC on the configuration `effects`, with liveness; weekly on all configurations (2 h) |
 | `quint-mutants` | 25 min | every mutant violates its property under TLC |
@@ -113,14 +113,14 @@ A value past its limit does not fail the stage; it is a reason for a checkpoint,
 
 ## Records and reports
 
-Every stage appends its steps, measurements and total to `$STATUR_STATE/history.tsv` (default
-`~/.local/state/statur`; `STATUR_STATE=none` records nothing). Each line has the columns `started`, `stage`, `run`,
+Every stage appends its steps, measurements and total to `$GETRIEBE_STATE/history.tsv` (default
+`~/.local/state/getriebe`; `GETRIEBE_STATE=none` records nothing). Each line has the columns `started`, `stage`, `run`,
 `commit` (with `+` for local changes), `kind` (`step`, `metric` or `total`), `name`, `value` (seconds, or the
 measured value), `limit` (the budget, or the limit of a measurement) and `result`.
 
-S2 and S3 also write a folder `$STATUR_STATE/reports/<run>/` with `report.md` (steps, measurements, the last lines of
+S2 and S3 also write a folder `$GETRIEBE_STATE/reports/<run>/` with `report.md` (steps, measurements, the last lines of
 each failed step, and sections such as the benchmark) and one log per step, and point
-`$STATUR_STATE/reports/latest-<stage>` at it. A run whose report is missing stopped before it could write one; its
+`$GETRIEBE_STATE/reports/latest-<stage>` at it. A run whose report is missing stopped before it could write one; its
 output then is all there is.
 
 ## Running a stage

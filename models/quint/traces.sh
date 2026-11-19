@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Traces of the protocol model for the model-based tests of the shell (crates/statur-shell/tests/model_based.rs).
+# Traces of the protocol model for the model-based tests of the shell (crates/getriebe-shell/tests/model_based.rs).
 #
-#   ./traces.sh fixed          rewrite the fixed set in crates/statur-shell/tests/traces
+#   ./traces.sh fixed          rewrite the fixed set in crates/getriebe-shell/tests/traces
 #   ./traces.sh check          check that the fixed set is what `fixed` would write (it is when the model is unchanged)
 #   ./traces.sh <dir> [seed]   write fresh traces into <dir> (a random seed unless given)
 #
@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 QUINT=(npx --no-install quint)
-FIXED=../../crates/statur-shell/tests/traces
+FIXED=../../crates/getriebe-shell/tests/traces
 # The fixed set: its seed and number of simulated runs, chosen so that it takes every kind of step the tests require.
 FIXED_SEED=1
 FIXED_SIM_TRACES=10

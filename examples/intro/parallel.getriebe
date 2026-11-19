@@ -1,0 +1,24 @@
+// Introductory example 2: parallel work. Once the order is paid, packing (an embedded sub-process) and invoicing (a
+// call activity on the process `invoicing`, in invoicing.getriebe) run in parallel; the order is ready to ship when both
+// are done. The call copies `order` into the called process and its `invoice` back.
+process fulfilment
+
+data order: bytes                  // start data
+data invoice: bytes                // written by the call
+
+start      s        "Order paid"
+and        split    "Start work"
+subprocess pack     "Pack"
+  start    ps
+  service  pick     "Pick items"       [in=order]
+  service  box      "Box items"        [in=order]
+  end      pe
+  ps -> pick -> box -> pe
+call       invoice  "Write invoice"    [process=invoicing in=order out=invoice]
+and        join     "Both done"
+end        e        "Ready to ship"
+
+s -> split
+split -> pack -> join
+split -> invoice -> join
+join -> e

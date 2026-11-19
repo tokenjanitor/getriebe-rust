@@ -10,9 +10,9 @@ may also reset places: its firing empties them (NET-010). The places may be inbo
 requests) or ordinary places (the places of a *scope*, which the translation computes, TRANS-005). The other change of a
 marking is a token written into an inbox place from outside (NET-009). The journal records both kinds of change;
 replaying it from the initial marking repeats them.
-The formal definitions are in [spec.rs](../../crates/statur-core/src/spec.rs), the statements in
-[proofs.rs](../../crates/statur-core/src/proofs.rs), and the executable net core in
-[net.rs](../../crates/statur-core/src/net.rs) is proven against the definitions.
+The formal definitions are in [spec.rs](../../crates/getriebe-core/src/spec.rs), the statements in
+[proofs.rs](../../crates/getriebe-core/src/proofs.rs), and the executable net core in
+[net.rs](../../crates/getriebe-core/src/net.rs) is proven against the definitions.
 
 - **NET-001** A net consists of places, transitions and weighted arcs. A marking assigns to every place the tokens it
   holds. Every token has an identity.
@@ -62,8 +62,8 @@ it is nothing but the set of places that a transition resets.
 
 ## Where the statements are proven
 
-All statements of the net core are proven in [proofs.rs](../../crates/statur-core/src/proofs.rs) about the
-definitions in [spec.rs](../../crates/statur-core/src/spec.rs); [status.md](status.md) lists the evidence per id.
+All statements of the net core are proven in [proofs.rs](../../crates/getriebe-core/src/proofs.rs) about the
+definitions in [spec.rs](../../crates/getriebe-core/src/spec.rs); [status.md](status.md) lists the evidence per id.
 
 - Inbox places (NET-006): `well_formed` forbids arcs into inbox places, and `lemma_fire_spares_inbox` shows that a
   firing adds no token to them. `Net::new` checks `well_formed`.

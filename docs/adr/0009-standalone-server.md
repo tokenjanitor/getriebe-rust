@@ -1,10 +1,10 @@
 # The standalone server as an adapter over the library
 
-Statur also runs as a standalone server: a binary in the crate `statur-server` that turns HTTP into calls of the
+Getriebe also runs as a standalone server: a binary in the crate `getriebe-server` that turns HTTP into calls of the
 library. It owns the store file and the shell ([ADR 0006](0006-embedded-store-sqlite.md),
 [ADR 0007](0007-shell-as-sans-io-state-machine.md)), compiles process models, and offers one API to every kind of
-client: a command-line tool, remote handlers, user interfaces and other programs. The libraries `statur-core`,
-`statur-store` and `statur-shell` are kept usable on their own for embedding the engine. The server uses only the
+client: a command-line tool, remote handlers, user interfaces and other programs. The libraries `getriebe-core`,
+`getriebe-store` and `getriebe-shell` are kept usable on their own for embedding the engine. The server uses only the
 interface that an embedding gets, and user interfaces are plain clients of the API, kept outside this repository. What
 the server needs beyond today's library is listed under Consequences; it is not hidden in the server.
 
@@ -48,7 +48,7 @@ the cancellation of M5.
 
 **Access and runtime.** The server listens on the loopback address by default and checks one static token, or none if it
 is switched off; it has no roles, no tenants and no transport encryption. Operation is described in
-[server.md](../server.md). No crate of the workspace except `statur-server` may use an asynchronous runtime or an HTTP
+[server.md](../server.md). No crate of the workspace except `getriebe-server` may use an asynchronous runtime or an HTTP
 library, and the libraries get no new dependency; a driver of the shell on an asynchronous runtime that an embedding
 wants would live in a crate of its own. The shell stays a state machine on threads and channels; the server connects its
 runtime to it with channels, and calls of the library that block on the reply of the store thread run on threads
@@ -125,7 +125,7 @@ the server crate keeps the libraries as light as ADR 0007 wants them.
   a long lease, so a crash is noticed late.
 - One server process owns the store file. Several processes, nodes or a server database need the tier that ADR 0006
   leaves for later.
-- The architecture overview, the readme and `docs/constructs.md` take up `statur-server` and the user task with their
+- The architecture overview, the readme and `docs/constructs.md` take up `getriebe-server` and the user task with their
   first code.
 - Publishing the crates and distributing the server binary is a separate step; the crate boundaries and features are kept
   fit for it.

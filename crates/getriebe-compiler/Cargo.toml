@@ -1,0 +1,20 @@
+[package]
+name = "getriebe-compiler"
+description = "Compiler of Getriebe: parses the text notation into a process graph, checks it and translates it into a net."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "getriebec"
+path = "src/bin/getriebec.rs"
+
+[dependencies]
+getriebe-check = { path = "../getriebe-check" }
+getriebe-core = { path = "../getriebe-core" }
+getriebe-store = { path = "../getriebe-store" }
+
+[lints]
+workspace = true

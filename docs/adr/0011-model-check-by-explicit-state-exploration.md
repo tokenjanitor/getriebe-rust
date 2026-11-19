@@ -1,7 +1,7 @@
 # Model check by explicit-state exploration on the reference stepper
 
 The soundness of a process model (every run can still complete, no place holds more tokens than its capacity, no
-transition is dead) is checked by a component of its own, the crate `statur-check`: a pure function from a deployed
+transition is dead) is checked by a component of its own, the crate `getriebe-check`: a pure function from a deployed
 process and a configuration to a report ([soundness.md](../spec/soundness.md)). It builds the graph of the abstract
 states that the reference stepper reaches ([execution.md](../spec/execution.md)), with the answers of effects, timers
 and messages as moves of the environment, control variables exact and all other data left out, by breadth-first search

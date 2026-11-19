@@ -1,0 +1,25 @@
+[package]
+name = "getriebe-check"
+description = "Model check of Getriebe: explores every run of a deployed process and reports its soundness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getriebe-core = { path = "../getriebe-core" }
+getriebe-store = { path = "../getriebe-store" }
+
+[dev-dependencies]
+# The tests of cancel and failures compile models in the notation; the check itself does not depend on the compiler.
+# The benchmark and the test of the examples compile models too.
+getriebe-compiler = { path = "../getriebe-compiler" }
+
+# The measurement of the model check (docs/benchmark.md), outside the gates: `scripts/bench-check.sh`.
+[[bench]]
+name = "states"
+harness = false
+
+[lints]
+workspace = true

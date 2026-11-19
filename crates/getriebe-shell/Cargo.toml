@@ -1,0 +1,21 @@
+[package]
+name = "getriebe-shell"
+description = "Shell of Getriebe: the scheduler, ready hints and firing workers around the net core and the store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+getriebe-core = { path = "../getriebe-core" }
+getriebe-store = { path = "../getriebe-store" }
+
+[dev-dependencies]
+# Deployment acceptance exercises the real explorer through the embedding trait.
+getriebe-check = { path = "../getriebe-check" }
+# The tests of the introductory examples compile them; the library does not depend on the compiler.
+getriebe-compiler = { path = "../getriebe-compiler" }
+
+[lints]
+workspace = true

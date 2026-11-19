@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SRC="${CORE_SRC:-crates/statur-core/src}"
+SRC="${CORE_SRC:-crates/getriebe-core/src}"
 # Attributes in both spellings (`#[verifier::x]`, `#[verifier(x)]`) and the proof functions that assume a fact.
 PATTERN='#\[verifier(::|\()(external_body|external|external_fn_specification|external_type_specification)[])]|assume_specification|(^|[^A-Za-z0-9_])(assume|admit)[[:space:]]*\('
 
