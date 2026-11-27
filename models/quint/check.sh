@@ -8,7 +8,7 @@
 #   ./check.sh full      apalache, tlc and mutants
 #
 # Requirements: Node.js and `npm ci` in this directory, python3; for Apalache
-# and TLC also Java 17 or later (JAVA_HOME or `java` on PATH), curl, unzip and
+# and TLC also Java 21 or later (JAVA_HOME or `java` on PATH), curl, unzip and
 # shasum or sha256sum. Apalache is downloaded by Quint on first use,
 # tla2tools.jar by this script (checksum below).
 set -euo pipefail

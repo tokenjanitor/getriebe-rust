@@ -71,9 +71,9 @@ fi
 if [ "$level" -ge 2 ]; then
   java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
   if java_version="$("$java_bin" -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p' | head -1)" && [ -n "$java_version" ]; then
-    if [ "$java_version" -ge 17 ]; then ok "Java $java_version"; else fail "Java 17 or later is required, found $java_version"; fi
+    if [ "$java_version" -ge 21 ]; then ok "Java $java_version"; else fail "Java 21 or later is required, found $java_version"; fi
   else
-    fail "Java 17 or later is not found (set JAVA_HOME or put java on PATH)"
+    fail "Java 21 or later is not found (set JAVA_HOME or put java on PATH)"
   fi
   for tool in curl unzip; do
     have "$tool" && ok "$tool" || fail "$tool is not on PATH"

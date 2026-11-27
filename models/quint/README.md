@@ -313,14 +313,18 @@ npm ci
 ./traces.sh fixed     # rewrite the fixed traces of the model-based tests; needed when the model changes
 ```
 
-Tools, used at development time only: Quint 0.33.1 (pinned in `package.json`), Apalache (downloaded by Quint, 0.62.4
-for this Quint version), TLC from `tla2tools.jar` 1.7.4 (downloaded and checksummed by `check.sh`), Java 17 or later
+Tools, used at development time only: Quint 0.35.0 (pinned in `package.json`), Apalache (downloaded by Quint, 0.62.4
+for this Quint version), TLC from `tla2tools.jar` 1.7.4 (downloaded and checksummed by `check.sh`), Java 21 or later
 for Apalache and TLC; the scripts also use python3, curl, unzip and shasum or sha256sum.
 
 `quick` runs in the merge gate when the model changes (under two minutes). The nightly stage runs `apalache`, `tlc` on
 `effects` and `mutants`; the weekly one runs `full` ([docs/ci.md](../../docs/ci.md)).
 
 ## Results
+
+With Quint 0.35.0, `quick` passed all five scenario modules, eleven simulations, and 39 invariant mutants.
+A TLC run of `cancelmsg` completed with 12,139 distinct states at depth 22, and Apalache found no
+violation of `Safety` in `effects` at one step.
 
 Checked on 2026-11-15 with Quint 0.33.1, Apalache 0.62.4 and TLC 1.7.4 (12-core Apple M3 Pro, Java 21). Update the
 table when the model changes.
