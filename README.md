@@ -26,7 +26,7 @@ Requirements:
   if another `cargo` comes first on `PATH`.
 - For verification, the [Verus](https://github.com/verus-lang/verus) release named in `verus-version`, with `verus`
   and `cargo-verus` on `PATH` or `VERUS_DIR` set to the release folder.
-- For the protocol model, Node.js 18 or later (S1 when the model changes, and S2), and Java 17 or later (S2).
+- For the protocol model, Node.js 18 or later (S1 when the model changes, and S2), and Java 21 or later (S2).
   `scripts/doctor.sh <stage>` names what a stage needs and is missing.
 
 Commands, run from any directory. The stages and their rules are described in [docs/ci.md](docs/ci.md).
@@ -49,7 +49,7 @@ Slow tests (for example the long crash tests of `getriebe-store`) are marked `#[
 `cargo test --workspace --release -- --ignored`, using the pinned toolchain.
 
 The protocol model has its own checks, `models/quint/check.sh quick` (in S1) and `models/quint/check.sh full` (in the
-weekly S2); they need Node.js and Java 17 or later, see [models/quint/README.md](models/quint/README.md).
+weekly S2). Both need Node.js. The full check also needs Java 21 or later. See [models/quint/README.md](models/quint/README.md).
 
 Budgets assume a warm build cache; the stages print their times, warn when a budget is exceeded and record every run
 in `~/.local/state/getriebe/history.tsv`. The first run downloads and builds the dependencies and takes longer.

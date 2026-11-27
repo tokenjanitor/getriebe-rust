@@ -137,7 +137,7 @@ scripts/s3.sh --no-bench # checkpoint data without the benchmark
 - S0: rustup with the toolchain and components of `rust-toolchain.toml`.
 - S1: the Verus release of `verus-version` (`verus` and `cargo-verus` on `PATH`, or `VERUS_DIR`), Node.js 18 or later
   with npm, python3.
-- S2: Java 17 or later, curl, unzip, `sha256sum` or `shasum`, and about 20 GB of free disk for the states of TLC.
+- S2: Java 21 or later, curl, unzip, `sha256sum` or `shasum`, and about 20 GB of free disk for the states of TLC.
   Quint downloads Apalache, and `models/quint/check.sh` downloads `tla2tools.jar` (checked against its checksum), on
   first use.
 - S3: access to the GitHub API.
