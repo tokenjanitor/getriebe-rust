@@ -1,5 +1,9 @@
 # Getriebe
 
+> [!NOTE]
+> Development of this Rust prototype is currently paused. My work on Getriebe continues in
+> [Getriebe TypeScript](https://github.com/tokenjanitor/getriebe-ts).
+
 A small, persistent workflow engine prototype with durable execution, Petri-net-style semantics and a formally
 verified core. The repository is in an early stage; [docs/roadmap.md](docs/roadmap.md) shows the plan and
 [docs/architecture.md](docs/architecture.md) the parts.
